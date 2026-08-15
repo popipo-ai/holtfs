@@ -368,7 +368,7 @@ impl WorkspaceFs {
 - **浏览器直传上传流程缺失（阻塞 ADR-0002 落地；归 P2，与 storage s3 同期）**：`StorageAdapter` 已有 `presign_put`（§7），但 L1 只暴露 `read_url`（presign GET），写侧只有「字节流经应用进程」的服务端路径（staging → finalize）。而用户上传是 workspace 文件的主要来源、前端直传是标配。需要设计三步流程并暴露到 L1/SDK：申请 presign PUT 并拿到 staging key → 客户端直传 → 回调 HoltFS 将 staging key 转为 committed revision（含 size/hash 校验与超时回收）。
 - **存量对象 adopt（落地生死线，阻塞 ADR-0002；归 P2）**：现有产品的文件已躺在自己的 bucket 里，若接入要求搬运 TB 级字节则无人会用。需要「按 key 注册」能力——把已存在的对象直接登记为 external revision，只写元数据不搬字节；需明确 hash 与 size 的获取方式（信任调用方声明 vs 后台校验）以及 key 归属冲突的处理。
 - SDK 的第三层事务语义在真实宿主上的体感：staging 可补偿两步提交（§7）在 P4 落地后回访，确认 saga 模式对 Node/Python 用户是否够用，或需要在 SDK 侧补一层 helper（不得违反 §2 硬约束 6）
-- shell 层复用策略（[ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md) `Proposed`）待两个 spike 定论（**归 P0 技术验证**，必须在 P3 shell 开工前出结论）：`spike-brush-parser-ast-rejection.md`（AST 需显式拒绝的节点类型数量与代码量级，确认复用确实省事而非把复杂度从词法搬到 AST 遍历）、`spike-just-bash-ifilesystem-conformance.md`（以 HoltFS 为后端跑通官方 `runIFileSystemConformanceTests`，重点是路径穿越与 null byte 用例）
+- ~~shell 层复用策略~~（[ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md)）**两个 spike 均已出结论（2026-08-15）**：brush-parser AST 拒绝面为 37 个变体的浅模式匹配（GO），just-bash IFileSystem 移植契约测试 10/10 + e2e 9/9（PASS）。ADR-0004 转 `Accepted` 的前置条件已满足，待维护者确认状态变更。
 - **VFS 接口标准化站位**（**归 P4**，sdk-node 排期前定论）：`@cloudflare/dofs` 已发布 VFS 抽象与 `@platformatic/vfs` provider。若 Node 侧 VFS 接口形成事实标准，sdk-node 是否应实现该 provider 接口，把生态站位从"竞争"改为"实现"。→ `spike-platformatic-vfs-provider.md`
 - `holtfs.workspaces` 便利表是否默认启用（或纯外部管理 workspace_id）
 - GitHub org 命名空间：npm scope 用 `@holtfs`（npm 上 `holtfs` 未验证，holt 已验证可用；发布前确认）

@@ -14,12 +14,20 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 
 ## Index
 
+### feat/
+
 | Spec | Type | Status | Description |
 |------|------|--------|-------------|
 | [feat/0001-holtfs-design](./feat/0001-holtfs-design.md) | Design | Draft | HoltFS 总体设计（anchor spec）：定位与差异化论证（库型三护城河）、三层 API、adapter、schema 契约分层、数据模型与业务集成契约、三层事务能力、分期实施 |
 
+### schema/
+
+| Spec | Type | Status | Description |
+|------|------|--------|-------------|
+| [schema/0001-contract](./schema/0001-contract.md) | Design | Active (v1) | Schema 契约 v1：双方言（PG/SQLite）规范 DDL、负载约束语义、版本规则；`holtfs-schema` crate 的 DDL 必须与之逐字一致 |
+
 ## Reading Order
 
 1. `feat/0001-holtfs-design.md` — 项目全貌（背景论证、硬约束、架构、数据模型、分期）
-2. `schema/0001-contract.md`（待 P0 产出）— DB 契约 v1
+2. `schema/0001-contract.md` — DB 契约 v1（含双方言 DDL 与决策记录）
 3. 后续 impl-plan / verification-plan 按序号阅读

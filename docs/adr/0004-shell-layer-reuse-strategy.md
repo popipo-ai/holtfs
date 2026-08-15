@@ -63,4 +63,5 @@ anchor spec §8 原计划自研 shell 解析器（词法/引号/管道/重定向
 
 ## Amendments
 
-（后补，逐条带日期）
+- **2026-08-15**：两个前置 spike 均已完成并给出肯定结论——[`spike-brush-parser-ast-rejection`](../research/spike-brush-parser-ast-rejection.md)（GO：拒绝面为 37 个 AST 变体的浅模式匹配，walker ~150 行）与 [`spike-just-bash-ifilesystem-conformance`](../research/spike-just-bash-ifilesystem-conformance.md)（PASS：HoltFS SQLite 后端通过移植的上游契约测试 10/10 + 端到端 9/9）。一处事实修订：上游**不存在**可复用的 `runIFileSystemConformanceTests` 导出（契约测试硬编码于 `InMemoryFs`），落地时改为「移植上游全部契约用例进 sdk-node CI」。**转 `Accepted` 的前置条件已满足，状态变更留待维护者确认。**
+
