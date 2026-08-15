@@ -349,9 +349,9 @@ impl WorkspaceFs {
 
 | 期 | 内容 | 产出 |
 |---|---|---|
-| P0 | spec + ADR 冻结（树模型/revision 链/三层 API/错误体系/写一致性/schema 契约 `specs/schema/0001-contract.md`）；技术验证：object_store presign、sqlx 双方言、PG15 `NULLS NOT DISTINCT`、SQLite 唯一索引模拟；仓库卫生：`CLAUDE.md`（构建/测试命令）、`CHANGELOG.md`（keep-a-changelog + semver）骨架 | docs/adr/* + CLAUDE.md + CHANGELOG.md |
+| P0 | spec + ADR 冻结（树模型/revision 链/三层 API/错误体系/写一致性/schema 契约 `specs/schema/0001-contract.md`）；技术验证：object_store presign、sqlx 双方言、PG15 `NULLS NOT DISTINCT`、SQLite 唯一索引模拟、**brush-parser AST 拒绝量级、just-bash IFileSystem conformance（§14，阻塞 ADR-0004）**；仓库卫生：`CLAUDE.md`（构建/测试命令）、`CHANGELOG.md`（keep-a-changelog + semver）骨架 | docs/adr/* + CLAUDE.md + CHANGELOG.md |
 | P1 | core + db(sqlite+pg) + storage(memory/local) + L0/L1 + op log + 契约测试套件 | 可跑通的 Rust API |
-| P2 | storage s3 + staging/finalize/孤儿 GC + CLI migrate/doctor/sh/demo | 单二进制 |
+| P2 | storage s3 + staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + CLI migrate/doctor/sh/demo | 单二进制 |
 | P3 | shell L2（含命令注册表）+ 错误 JSON + demo 场景 | shell 可用 |
 | P4 | sdk-node + sdk-python + 发布流水线 + 文档站 | OSS 首发 |
 | P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、审批事件接口、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
@@ -365,11 +365,11 @@ impl WorkspaceFs {
 
 ## 14. 开放问题
 
-- **浏览器直传上传流程缺失（阻塞 ADR-0002 落地）**：`StorageAdapter` 已有 `presign_put`（§7），但 L1 只暴露 `read_url`（presign GET），写侧只有「字节流经应用进程」的服务端路径（staging → finalize）。而用户上传是 workspace 文件的主要来源、前端直传是标配。需要设计三步流程并暴露到 L1/SDK：申请 presign PUT 并拿到 staging key → 客户端直传 → 回调 HoltFS 将 staging key 转为 committed revision（含 size/hash 校验与超时回收）。
-- **存量对象 adopt（落地生死线，阻塞 ADR-0002）**：现有产品的文件已躺在自己的 bucket 里，若接入要求搬运 TB 级字节则无人会用。需要「按 key 注册」能力——把已存在的对象直接登记为 external revision，只写元数据不搬字节；需明确 hash 与 size 的获取方式（信任调用方声明 vs 后台校验）以及 key 归属冲突的处理。
+- **浏览器直传上传流程缺失（阻塞 ADR-0002 落地；归 P2，与 storage s3 同期）**：`StorageAdapter` 已有 `presign_put`（§7），但 L1 只暴露 `read_url`（presign GET），写侧只有「字节流经应用进程」的服务端路径（staging → finalize）。而用户上传是 workspace 文件的主要来源、前端直传是标配。需要设计三步流程并暴露到 L1/SDK：申请 presign PUT 并拿到 staging key → 客户端直传 → 回调 HoltFS 将 staging key 转为 committed revision（含 size/hash 校验与超时回收）。
+- **存量对象 adopt（落地生死线，阻塞 ADR-0002；归 P2）**：现有产品的文件已躺在自己的 bucket 里，若接入要求搬运 TB 级字节则无人会用。需要「按 key 注册」能力——把已存在的对象直接登记为 external revision，只写元数据不搬字节；需明确 hash 与 size 的获取方式（信任调用方声明 vs 后台校验）以及 key 归属冲突的处理。
 - SDK 的第三层事务语义在真实宿主上的体感：staging 可补偿两步提交（§7）在 P4 落地后回访，确认 saga 模式对 Node/Python 用户是否够用，或需要在 SDK 侧补一层 helper（不得违反 §2 硬约束 6）
-- shell 层复用策略（[ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md) `Proposed`）待两个 spike 定论：`spike-brush-parser-ast-rejection.md`（AST 需显式拒绝的节点类型数量与代码量级，确认复用确实省事而非把复杂度从词法搬到 AST 遍历）、`spike-just-bash-ifilesystem-conformance.md`（以 HoltFS 为后端跑通官方 `runIFileSystemConformanceTests`，重点是路径穿越与 null byte 用例）
-- **VFS 接口标准化站位**：`@cloudflare/dofs` 已发布 VFS 抽象与 `@platformatic/vfs` provider。若 Node 侧 VFS 接口形成事实标准，sdk-node 是否应实现该 provider 接口，把生态站位从"竞争"改为"实现"。→ `spike-platformatic-vfs-provider.md`
+- shell 层复用策略（[ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md) `Proposed`）待两个 spike 定论（**归 P0 技术验证**，必须在 P3 shell 开工前出结论）：`spike-brush-parser-ast-rejection.md`（AST 需显式拒绝的节点类型数量与代码量级，确认复用确实省事而非把复杂度从词法搬到 AST 遍历）、`spike-just-bash-ifilesystem-conformance.md`（以 HoltFS 为后端跑通官方 `runIFileSystemConformanceTests`，重点是路径穿越与 null byte 用例）
+- **VFS 接口标准化站位**（**归 P4**，sdk-node 排期前定论）：`@cloudflare/dofs` 已发布 VFS 抽象与 `@platformatic/vfs` provider。若 Node 侧 VFS 接口形成事实标准，sdk-node 是否应实现该 provider 接口，把生态站位从"竞争"改为"实现"。→ `spike-platformatic-vfs-provider.md`
 - `holtfs.workspaces` 便利表是否默认启用（或纯外部管理 workspace_id）
 - GitHub org 命名空间：npm scope 用 `@holtfs`（npm 上 `holtfs` 未验证，holt 已验证可用；发布前确认）
 - BYO-schema 用户的契约验证体验：`doctor --check-schema` 在 P2 落地后回访，确认 conformance 报告是否足以替代迁移工具

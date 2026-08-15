@@ -16,7 +16,7 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 
 | Spec | Type | Status | Description |
 |------|------|--------|-------------|
-| [feat/0001-holtfs-design](./feat/0001-holtfs-design.md) | Design | Draft | HoltFS 总体设计：三层 API、adapter、schema 契约分层、数据模型、分期实施 |
+| [feat/0001-holtfs-design](./feat/0001-holtfs-design.md) | Design | Draft | HoltFS 总体设计（anchor spec）：定位与差异化论证（库型三护城河）、三层 API、adapter、schema 契约分层、数据模型与业务集成契约、三层事务能力、分期实施 |
 
 ## Reading Order
 
