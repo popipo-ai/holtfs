@@ -1,0 +1,8 @@
+[default.extend-words]
+holtfs = "holtfs"
+HoltFS = "HoltFS"
+# UUID-like example tokens in spec files
+ba = "ba"
+
+[files]
+extend-exclude = ["CHANGELOG.md", "vendors/*", "Cargo.lock"]

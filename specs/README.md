@@ -1,0 +1,25 @@
+# Specs
+
+HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消费代码。
+
+## 约定
+
+- **Feature specs**：`feat/{NNNN}-{feature-name}-{type}.md`
+  - `NNNN`：零填充序号，按构建顺序分配（新 spec 取当前最大序号 +1）
+  - `type`：`prd` | `design` | `impl-plan` | `verification-plan` | `review`
+  - 保留号段：`9000-deferred-findings-review.md` 为 deferred-findings backlog（由 impl skill 按需创建）
+- **Schema contracts**：`schema/{NNNN}-{name}.md` —— DB 契约的唯一事实源；`holtfs-schema` crate 的 DDL 必须与之同步
+- **Anchor spec**：`feat/0001-holtfs-design.md` 定义项目总体架构；新 spec 必须与之对齐或显式修订
+- **Status**：`Draft` → `Implemented`（或 `Superseded`）；变更时更新本索引
+
+## Index
+
+| Spec | Type | Status | Description |
+|------|------|--------|-------------|
+| [feat/0001-holtfs-design](./feat/0001-holtfs-design.md) | Design | Draft | HoltFS 总体设计：三层 API、adapter、schema 契约分层、数据模型、分期实施 |
+
+## Reading Order
+
+1. `feat/0001-holtfs-design.md` — 项目全貌（背景论证、硬约束、架构、数据模型、分期）
+2. `schema/0001-contract.md`（待 P0 产出）— DB 契约 v1
+3. 后续 impl-plan / verification-plan 按序号阅读

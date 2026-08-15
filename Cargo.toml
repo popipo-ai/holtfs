@@ -1,0 +1,59 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["popipo-ai"]
+repository = "https://github.com/popipo-ai/holtfs"
+homepage = "https://github.com/popipo-ai/holtfs"
+description = "Agent workspace filesystem: file tree in your DB, bytes in your object storage, shell-grade API"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+collapsible_if = "allow"
+
+[workspace.dependencies]
+# Internal crates
+holtfs-core = { version = "0.1.0", path = "crates/core" }
+holtfs-db = { version = "0.1.0", path = "crates/db" }
+holtfs-schema = { version = "0.1.0", path = "crates/schema" }
+holtfs-storage = { version = "0.1.0", path = "crates/storage" }
+holtfs-shell = { version = "0.1.0", path = "crates/shell" }
+
+# Async runtime & utilities
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "process", "sync", "time"] }
+async-trait = "0.1"
+futures = "0.3"
+bytes = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Serialization & data types
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Database (P1)
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "sqlite", "uuid", "chrono", "json"] }
+
+# Object storage (P2)
+object_store = { version = "0.12", features = ["aws", "fs"] }
+
+# CLI (P2)
+clap = { version = "4", features = ["derive", "env"] }

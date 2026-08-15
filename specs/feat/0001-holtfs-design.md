@@ -1,0 +1,360 @@
+# HoltFS — 设计文档
+
+> 状态：初版方案（2026-08-15）
+> 仓库：git@github.com:popipo-ai/holtfs.git
+> 命名：holt（古英语「小树林」）+ fs —— 每个 workspace 是一片小树林。
+
+## 0. TL;DR
+
+HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定 schema 的文件树存 DB、文件字节存对象存储、操作走分层 API（op → 语义接口 → shell）、全程 op log 可审计。主体 Rust，SDK 覆盖 Node/Python，`open({ db, storage })` 之后任何 agent/应用就拥有一个带版本、可审计、shell 可操作的 workspace 文件系统。
+
+## 1. 背景与论证（为什么成立）
+
+- **模型侧**：shell/FS 是 LLM 训练分布中密度最高的操作范式，且各家 agent 的 post-training 都在向 bash 环境收敛。给 agent bespoke JSON tools 是逆分布作战；给 shell+FS 是借整个人类软件史的杠杆（Vercel just-bash、Anthropic code-mode 均为官方背书）。
+- **工程侧**：web 项目的 agent 困在工具膨胀（N 个 bespoke tool、不可组合、选择准确率低）。FS 抽象把工具收敛成一套动词（ls/cat/grep/find/mv）× 一个命名空间，组合性来自管道。
+- **历史教训**：FS-on-DB 的坟场（WinFS/mysqlfs）死于追求完整 POSIX 写语义。本项目的收敛：**写路径为受限 op 集（整体覆写/追加/软删除/移动），对象存储经 DB 索引入树，不追求通用**。
+- **市场对照**：TigerFS（Timescale）验证了 DB-as-FS for agents，但不做对象存储、不做 op 监管、抽象过重（通用表挂载超出需求）、单作者 monolith；AgentFS（Turso）管 agent 自身状态而非业务 workspace。**「固定 schema 的 workspace 文件树 + 对象存储 + 分层 API + op 监管」这个组合目前无直接竞品。**（参考项目完整清单与致谢见附录 B）
+
+**目标业务场景**：workspace == 用户的项目空间；文件需要稳定身份 + 内容版本链（revision）；文本可变、媒体不可变且字节在对象存储；写操作需要 actor（session/turn 级溯源）、乐观并发冲突检测、软删除、staging 两阶段提交（sandbox writeback / review 场景）。参考项目见附录 B。
+
+## 2. 硬约束（已拍板）
+
+1. 主体 **Rust**；SDK 做语言支持（Rust crate + Node/TS napi-rs + Python PyO3）
+2. DB 与对象存储均为**多后端 adapter**
+3. **分层 API**：op 原语层 → 语义化接口（read/write/move…）→ shell 封装；「抽象命令层」= shell 层
+4. **独立开源项目**，独立发布与演进；任何 agent 宿主都是平等 consumer，不绑架设计
+5. 文件树用 **parent_id 邻接表**
+
+## 3. 定位与边界
+
+**v1 边界**：
+- IN：文件树 + revision 版本链、DB/存储多后端 adapter、三层 API（op/语义/shell，shell 含命令注册表）、op log + 幂等键 + CAS + 软删除 + staging 提交、单节点 undo、schema 契约与迁移分层、迁移 CLI、doctor、人用交互 shell、Rust/Node/Python 三 SDK
+- OUT：通用 DB 表挂载（TigerFS 领域）、FUSE、MCP server、多 agent 框架适配（首个宿主先行）、Go SDK（无现实 FFI 路径，HTTP server 留 v2 评估）、审批 webhook（只留事件接口）、savepoint/会话级 undo（v1.1）、SKILL.md（v1.1，见附录 A）、安全策略体系（v1.1，见附录 A）
+
+## 4. 总体架构与 crate 布局
+
+```
+┌─ Consumers ──────────────────────────────────────────┐
+│  agent host (Rust, in-process)  Node/TS (napi)  Python│
+├─ L2 shell: holtfs-shell ─────────────────────────────┤
+│  shell 字符串 → 解析 → L1 调用序列；Unix 对齐的输出    │
+├─ L1 语义接口: holtfs-core ───────────────────────────┤
+│  read/write/edit/mkdir/move/remove/restore/list/     │
+│  find/grep/stat/url/log/undo —— 幂等键/CAS/审计      │
+├─ L0 op 原语: holtfs-core::ops ───────────────────────┤
+│  resolve/create_node/write_revision/move_node/       │
+│  soft_delete/staging_upload/finalize/append_op       │
+├─ Adapters ────────────────────┬──────────────────────┤
+│  holtfs-db: postgres|sqlite   │ holtfs-storage:      │
+│  (sqlx, 语义操作级 trait)      │ s3|local|memory      │
+│  holtfs-schema: 契约+迁移      │ (object_store 底座)  │
+└───────────────────────────────┴──────────────────────┘
+```
+
+```
+Cargo.toml (workspace)
+crates/
+  core/        # holtfs-core：树模型、路径解析、L0 ops、L1 语义接口、op log、FsError、配置
+  db/          # holtfs-db：DbAdapter trait + postgres + sqlite（假设契约已满足，不含迁移逻辑）
+  schema/      # holtfs-schema：双方言规范 DDL + SCHEMA_VERSION + migrate()/status()/verify() API
+  storage/     # holtfs-storage：StorageAdapter trait（object_store 包装）+ staging/GC
+  shell/       # holtfs-shell：shell 解析器、命令注册表、命令集、输出格式
+  cli/         # holtfs-cli：二进制 holtfs（migrate / doctor / sh / demo；migrate/doctor 接线 holtfs-schema）
+  sdk-node/    # napi-rs 绑定 → npm @holtfs/sdk
+  sdk-python/  # PyO3 绑定（maturin）→ PyPI holtfs
+  facade/      # Rust 统一入口 crate `holtfs`，re-export 三层 API + adapters；feature `migrate`（默认开）
+```
+
+## 5. Schema 契约与迁移分层
+
+**核心原则：runtime（core + adapters）只依赖「schema 契约」，不依赖任何 provision 机制；migration 只是满足契约的一种方式。** 依赖方向不可反转——DbAdapter 的 op 层方法（`resolve_path`/`create_node`/…）只关心「存在符合契约形状的表」，不关心表是谁建的。
+
+### 5.1 契约是规定性的、版本化的制品
+
+- 契约的唯一事实源是 `specs/schema/0001-contract.md`（P0 产出），DDL 文件与之对应评审
+- 契约是**规定性**的：列类型、约束、索引都对查询生成有承载作用——例如 `UNIQUE (workspace_id, parent_id, name)` 是 `create_node` 幂等语义的安全网，缺了不是「慢一点」而是「语义错」。「符合契约的任意 DB」指形状精确匹配，不是宽松兼容
+- 契约版本为整数递增；runtime 要求最低版本 N。 additive 变更（如新增可空列）也升版本，但 runtime 只检查 `>= N`，天然向后兼容
+
+### 5.2 一张表服务两侧
+
+`holtfs.schema_migrations(version INT PRIMARY KEY, applied_at TIMESTAMPTZ, checksum TEXT)` 同时用于：迁移工具记账（哪些版本已应用、漂移校验）；runtime 只读检查（`SELECT max(version)`，单表即可，不引入第二张元表）。
+
+### 5.3 runtime 的契约检查
+
+`open()` 默认要求契约版本 ≥ N，不满足则返回结构化错误并提示两条路：「跑 `holtfs migrate up`」或「按契约 vN 自行建表」。BYO-schema 用户可配置关闭检查（或手动插入版本行）。检查是**只读**的——runtime 永远不执行 DDL。
+
+### 5.4 迁移是上层独立功能
+
+- `holtfs-schema` crate（见 §4）：内嵌双方言规范 DDL（`migrations/postgres/`、`migrations/sqlite/`）+ `SCHEMA_VERSION` 常量 + `migrate()/status()/verify()` API
+- `holtfs-db`（postgres/sqlite adapter）**不含迁移逻辑**，假设契约已满足；其契约测试以 dev-dependency 方式用 holtfs-schema provisioning 测试库——测试消费的 DDL 与用户得到的完全一致
+- facade crate 提供 feature `migrate`（默认开）：`open_with_migration(config)` = `ensure_schema()` + `open()` 的显式组合。组合放在 facade，不纠缠进 core——从零用户 DX 不退化，存量用户零侵入
+- schema 命名空间可配（`DbConfig.schema`，默认 `"holtfs"`），成本极低（adapter 拼标识符时用配置值），让「跑在别人的 DB 上」真实可行。**明确不做**列名/表名全映射（ORM 式 BYO-schema）——SQL 生成全面动态化的复杂度爆炸换不来现实收益
+
+### 5.5 doctor 让契约分层闭环
+
+`holtfs doctor --check-schema`：对迁移用户是 drift 检测（表是否被外人动过、checksum 是否对得上）；对 BYO-schema 用户是 conformance 验证（逐列/约束/索引核对，不要求存在 migrations 表）。没有它，BYO 用户的手写 schema 出偏差时只能在运行期踩坑。
+
+## 6. 数据模型（Schema 契约 v1，`holtfs` 独立 schema）
+
+**关键决策：file/revision 两表**（而非单表内联内容）。理由：
+- revision 链天然就是 history/undo 的 before-state，undo = 追加指向旧内容的新 revision——**无需触发器抄表、无需 TimescaleDB**；
+- `status = staging|committed|abandoned` 原生支持「多步写入后一次原子提交」（sandbox writeback / agent review 场景）；
+- 乐观并发用 `base_revision_id`（写时声明基于哪个版本，冲突即 CAS 失败），比 int version 表达能力更强。
+
+```sql
+CREATE SCHEMA holtfs;
+
+CREATE TABLE holtfs.workspaces (           -- 便利表；core API 只依赖 workspace_id
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_id TEXT, name TEXT, metadata JSONB DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE holtfs.nodes (                -- 稳定身份 + 树结构
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id  UUID NOT NULL,
+    parent_id     UUID REFERENCES holtfs.nodes(id) ON DELETE RESTRICT,
+    name          TEXT NOT NULL CHECK (name <> '' AND name NOT LIKE '%/%'),
+    kind          TEXT NOT NULL CHECK (kind IN ('file','directory')),
+    current_revision_id UUID,
+    deleted_at    TIMESTAMPTZ,                          -- 软删除
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    modified_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (workspace_id, parent_id, name) NULLS NOT DISTINCT   -- PG15+，doctor 检测
+);
+CREATE INDEX ON holtfs.nodes (workspace_id, parent_id) WHERE deleted_at IS NULL;
+
+CREATE TABLE holtfs.revisions (            -- 不可变内容版本链
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    node_id       UUID NOT NULL REFERENCES holtfs.nodes(id),
+    base_revision_id UUID,                              -- 乐观并发边界
+    storage       TEXT NOT NULL CHECK (storage IN ('inline','external')),
+    content_text  TEXT,                                 -- inline 正文（≤ inline_threshold）
+    content_key   TEXT,                                 -- 对象存储 key（非 URL）
+    content_hash  TEXT NOT NULL,                        -- sha256：去重/校验
+    size_bytes    BIGINT NOT NULL,
+    mime_type     TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'committed'
+                  CHECK (status IN ('committed','staging','abandoned')),
+    actor         TEXT,                                 -- 如 "agent:<session>/<turn>"
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ON holtfs.revisions (node_id, created_at DESC) WHERE status = 'committed';
+-- pg_trgm 可选索引（inline grep 下推），缺失时降级 ILIKE
+
+CREATE TABLE holtfs.op_log (               -- 审计 + 幂等
+    log_id          UUID PRIMARY KEY,                   -- UUIDv7 时间有序
+    workspace_id    UUID NOT NULL,
+    node_id         UUID,
+    op              TEXT NOT NULL CHECK (op IN
+                    ('create','write','mkdir','move','delete','restore','commit','undo')),
+    actor           TEXT,
+    idempotency_key TEXT UNIQUE,                        -- 重复提交返回首次结果
+    from_revision_id UUID, to_revision_id UUID,
+    detail          JSONB DEFAULT '{}',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+**迁移**：规范 DDL 内嵌于 holtfs-schema crate（`migrations/postgres/`、`migrations/sqlite/`），`holtfs.schema_migrations` 单表记账 + runtime 只读检查（见 §5）；`holtfs migrate up/status` 幂等、`--dry-run`；PG 与 SQLite 双方言（SQLite 用部分唯一索引模拟 `NULLS NOT DISTINCT`）。
+
+## 7. Adapter 设计
+
+**全异步规则（day 1 执行）**：DbAdapter 与 StorageAdapter 一律 `async_trait`，**禁止同步阻塞方法，任何实现不得 `block_on`**——host 可能在 Tokio 等运行时内调用，同步阻塞会卡死整个 executor。此规则写入两个 trait 的文档注释与 crate README。
+
+### DbAdapter（语义操作级 trait，不暴露裸 SQL；不含迁移逻辑——契约由 holtfs-schema 满足，见 §5；各方言自行实现 recursive CTE 与 `NULLS NOT DISTINCT` 差异）
+
+```rust
+#[async_trait]
+pub trait DbAdapter: Send + Sync {
+    // 解析与读
+    async fn resolve_path(&self, ws: Uuid, path: &str) -> Result<Node, FsError>;
+    async fn get_node(&self, ws: Uuid, id: Uuid) -> Result<Node, FsError>;
+    async fn list_children(&self, ws: Uuid, parent: Option<Uuid>) -> Result<Vec<Node>, FsError>;
+    async fn read_current(&self, node: &Node) -> Result<Revision, FsError>;
+    // 写（单 op = 单事务）
+    async fn create_node(&self, ws: Uuid, parent: Option<Uuid>, name: &str,
+                         kind: NodeKind, rev: NewRevision, ctx: OpCtx) -> Result<Node, FsError>;
+    async fn write_revision(&self, node: Uuid, rev: NewRevision,
+                            base: Option<Uuid>, ctx: OpCtx) -> Result<Revision, FsError>;  // CAS
+    async fn move_node(&self, node: Uuid, new_parent: Option<Uuid>, new_name: &str,
+                       ctx: OpCtx) -> Result<Node, FsError>;
+    async fn soft_delete(&self, node: Uuid, recursive: bool, ctx: OpCtx) -> Result<u64, FsError>;
+    async fn restore(&self, node: Uuid, ctx: OpCtx) -> Result<(), FsError>;
+    // staging 提交
+    async fn stage(&self, ops: Vec<StagedOp>, ctx: OpCtx) -> Result<Uuid, FsError>;
+    async fn commit_staged(&self, txn: Uuid, ctx: OpCtx) -> Result<Vec<Revision>, FsError>;
+    // 检索
+    async fn find(&self, ws: Uuid, under: Option<Uuid>, glob: &str) -> Result<Vec<Node>, FsError>;
+    async fn grep(&self, ws: Uuid, under: Option<Uuid>, pattern: &str) -> Result<Vec<GrepHit>, FsError>;
+    // 审计
+    async fn append_op(&self, entry: OpEntry) -> Result<()>;
+    async fn query_ops(&self, ws: Uuid, filter: OpFilter) -> Result<Vec<OpEntry>, FsError>;
+}
+```
+
+后端：**postgres**（主目标，Supabase 兼容，sqlx；要求 PG15+，doctor 检测）、**sqlite**（dev/test/嵌入式）。`OpCtx` 携带 actor/session/turn/idempotency_key。
+
+### StorageAdapter（基于 `object_store` crate 包装）
+
+```rust
+#[async_trait]
+pub trait StorageAdapter: Send + Sync {
+    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError>;
+    async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, FsError>;
+    async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
+    async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
+    async fn delete(&self, key: &str) -> Result<(), FsError>;
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, FsError>;   // 孤儿 GC
+}
+```
+
+后端：s3（endpoint/region/path-style 可配 → AWS/R2/MinIO/OSS/Supabase Storage 全覆盖）、local-fs、memory。object_store 不覆盖的厂商特殊语义时允许自实现 trait。
+
+**写一致性**（external 内容）：`staging/<uuid>` 上传 → 同事务写 revision（content_key 指向 staging key）→ 后台 finalize（rename 到 `content/<hash>`）→ 孤儿 sweeper（list staging/ 超龄对象删除）。inline 阈值默认 64KB 可配；文本优先 inline（grep 可下推），二进制一律 external。
+
+## 8. 三层 API
+
+### L0 op 原语（`holtfs_core::ops`）
+与 DbAdapter 语义操作对应 + 组合逻辑（staging upload/finalize、孤儿 GC、op log 追加）。错误即结构化 `FsError { code, message, hint, path, constraint, retryable }`。面向需要精细控制的高级用户与自定义上层。
+
+### L1 语义接口（`holtfs_core::fs`，主力 API）
+
+```rust
+impl WorkspaceFs {
+    async fn read(&self, path: &str) -> Result<FileContent, FsError>;        // inline 直给 / external 给 bytes
+    async fn read_url(&self, path: &str, ttl: Duration) -> Result<String, FsError>;
+    async fn write(&self, path: &str, content: Content, opts: WriteOpts) -> Result<Node, FsError>; // 整体覆写, 单 op 原子
+    async fn edit(&self, path: &str, old: &str, new: &str, opts: WriteOpts) -> Result<Node, FsError>;
+    async fn mkdir(&self, path: &str, parents: bool) -> Result<Node, FsError>;
+    async fn r#move(&self, src: &str, dst: &str) -> Result<Node, FsError>;   // 单行 UPDATE, 子树跟随
+    async fn remove(&self, path: &str, recursive: bool) -> Result<u64, FsError>;  // 软删除
+    async fn restore(&self, path: &str) -> Result<(), FsError>;
+    async fn list(&self, path: &str) -> Result<Vec<Node>, FsError>;
+    async fn find(&self, path: &str, glob: &str) -> Result<Vec<Node>, FsError>;
+    async fn grep(&self, path: &str, pattern: &str) -> Result<Vec<GrepHit>, FsError>;
+    async fn stat(&self, path: &str) -> Result<NodeStat, FsError>;
+    async fn log(&self, path: Option<&str>, last: usize) -> Result<Vec<OpEntry>, FsError>;
+    async fn undo(&self, path: &str, to_revision: Uuid) -> Result<Revision, FsError>;
+    async fn stage(&self) -> StagingSession;   // 多步写 → commit()/abort()
+}
+```
+
+`WriteOpts { base_revision: Option<Uuid>, actor, idempotency_key, mime }`。
+
+### L2 shell（`holtfs-shell`，「抽象命令层」本体）
+
+- **命令注册表（day 1 内建）**：所有内置命令经由统一的 `CommandRegistry` 注册与分发，不硬编码 switch——registry 抽象从第一天就是架构的一部分；`register_command(name, impl)` 自定义注册接口预留（v1.1 开放给 host，例如宿主 agent 注册领域命令映射自家工具）。
+- 命令子集：`ls cat stat tree find grep echo(> >>) mv rm mkdir cp url log undo restore head tail wc`；flags 取常用子集（`ls -l/-R`、`grep -r/-n/-i`、`find -name/-type`）。
+- **语义与 Unix 对齐但受限**：写只经 `>`（整体覆写）/`>>`（append，inline 限定）；无部分写；`rm` 即软删除。
+- 管道：内存流式连接；**下推规则**：`grep pattern path` 单命令整条下推为 SQL；含管道的序列第一段下推、后续内存处理。
+- 输出：与 coreutils 对齐（`ls -l` 列格式、`grep -n` 前缀）；**stderr 通道输出单行 JSON 结构化错误**（`{"code":"not_found","hint":"...","path":"..."}`），agent 可机器解析自纠正——TigerFS 的错误只到 errno，这是差异化要点。
+- 解析器自研（词法/引号/管道/重定向，~1k 行），不追求完整 bash 语法。
+- **SKILL.md** 延后至 v1.1（见附录 A）；v1 期 agent 集成方自行编写 prompt 约定。
+
+三层 API 在 Rust/Node/Python 三个 SDK 中全部暴露（shell 以 `fs.shell.exec("ls -la /notes")` 形式）。
+
+## 9. Agent 宿主集成（参考形态）
+
+宿主集成有两种参考形态（集成代码在宿主仓库侧，不属于本项目）：
+- **语义工具映射**：将 L1 命令映射为宿主 agent 的一组结构化工具（list/read/write/edit/grep…），适合对 agent 自由度收紧的场景
+- **shell 直通**：注册单个 shell 工具传入 shell 字符串（`workspace_shell("ls -la /notes")`），适合追求组合表达力的场景
+
+宿主的 actor/session/turn 身份通过 `OpCtx` 传入 op log。本项目只保证 Rust crate 的 API 稳定；agent 面向的 prompt 约定在 v1.1 以 SKILL.md 解决（附录 A）。
+
+## 10. CLI、配置与 DX
+
+**单二进制 `holtfs`**（cargo-dist 预编译发布）：
+- `holtfs migrate up|status --db postgres://... [--dry-run]`（实现来自 holtfs-schema crate，见 §5.4）
+- `holtfs doctor --db ... --storage s3://...`：DB 连通/PG 版本/`NULLS NOT DISTINCT`/trgm/S3 读写/presign/孤儿对象扫描；`--check-schema` 做契约 conformance/drift 验证（见 §5.5）
+- `holtfs sh --db ... --storage ... --workspace <id>`：人用交互 shell（rustyline，tab 补全），agent 视角调试
+- `holtfs demo`：sqlite + memory storage 零依赖演示
+
+**配置**：统一 `FsConfig { db, storage, inline_threshold, limits }`，env 注入（`HOLTFS_DATABASE_URL`、`HOLTFS_S3_*`）+ 代码构造双通道。配额：max_file_size / max_nodes_per_workspace / grep_timeout，默认值 + 可配。
+
+**文档**：mdBook 站（quickstart 主打「Supabase + R2 五分钟」、三层 API 参考、shell 命令参考、安全模型：最小权限 IAM 模板/只读视图/软删除语义、ADR 集）。
+
+## 11. 测试与发布
+
+- **Adapter 契约测试**：同一套行为测试套件参数化跑遍 db{sqlite, pg(testcontainers)} × storage{memory, local, s3(MinIO)} 组合
+- core/shell 单测（memory 后端，零依赖 CI）
+- 发布流水线：GitHub Actions → cargo-dist（CLI 预编译）、napi 预编译 npm 包（@holtfs/sdk）、PyPI maturin wheels（holtfs）、docs.rs + mdBook Pages
+
+## 12. 分期实施
+
+| 期 | 内容 | 产出 |
+|---|---|---|
+| P0 | spec + ADR 冻结（树模型/revision 链/三层 API/错误体系/写一致性/schema 契约 `specs/schema/0001-contract.md`）；技术验证：object_store presign、sqlx 双方言、PG15 `NULLS NOT DISTINCT`、SQLite 唯一索引模拟；仓库卫生：`CLAUDE.md`（构建/测试命令）、`CHANGELOG.md`（keep-a-changelog + semver）骨架 | docs/adr/* + CLAUDE.md + CHANGELOG.md |
+| P1 | core + db(sqlite+pg) + storage(memory/local) + L0/L1 + op log + 契约测试套件 | 可跑通的 Rust API |
+| P2 | storage s3 + staging/finalize/孤儿 GC + CLI migrate/doctor/sh/demo | 单二进制 |
+| P3 | shell L2（含命令注册表）+ 错误 JSON + demo 场景 | shell 可用 |
+| P4 | sdk-node + sdk-python + 发布流水线 + 文档站 | OSS 首发 |
+| P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、审批事件接口、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
+
+## 13. 验证方式
+
+1. `cargo test --workspace`（含契约测试全矩阵）
+2. `holtfs doctor` 对真实 Supabase + R2 通过
+3. 端到端：`holtfs sh` 与 SDK 双通道完成「mkdir→write→grep→mv→rm→restore→undo」全流程
+4. 宿主侧 demo agent 用 shell 工具完成一次真实任务（读 workspace 上下文 → 产出文件 → 可被 grep 检索）
+
+## 14. 开放问题
+
+- license：MIT or Apache-2.0（建议双许可）
+- `holtfs.workspaces` 便利表是否默认启用（或纯外部管理 workspace_id）
+- GitHub org 命名空间：npm scope 用 `@holtfs`（npm 上 `holtfs` 未验证，holt 已验证可用；发布前确认）
+- BYO-schema 用户的契约验证体验：`doctor --check-schema` 在 P2 落地后回访，确认 conformance 报告是否足以替代迁移工具
+
+## 附录 A. 后续设计考虑（已记录，暂不做）
+
+以下来自 just-bash / TigerFS 调研的可借鉴设计，v1 不实现，在此留档备查：
+
+**安全策略体系**（just-bash THREAT_MODEL.md 模式）
+- `THREAT_MODEL.md`：威胁行为者（不可信脚本/恶意数据/被攻陷的协作 agent）、信任边界图、攻击面清单
+- agent 面向错误脱敏（结构化错误不含连接串/bucket/SQL 原文，完整 cause 只进服务端日志）
+- 文件名 flag 注入防护（shell 层对文件参数统一 `--` 分隔）
+- ReDoS 防护（grep 正则限线性语法或复杂度上限）
+
+**skill 文件**（TigerFS skills/ 模式）
+- skills/holtfs/ 模块化布局：SKILL.md（入口+决策表）/ commands.md（shell 子集参考）/ errors.md（错误 JSON schema+自纠正提示）/ recipes.md（场景食谱：存上下文、产出 artifact、staging 提交、undo）
+- frontmatter（name/description）供 agent 自动发现
+
+**L1 读 API 细化**（just-bash fs/interface.ts 模式）
+- `read_text(path) -> String`（校验 UTF-8）/ `read_bytes(path) -> Bytes` 类型层分离，消灭「二进制当文本」bug 类
+- Node/列表项永不携带正文（lazy 内容）：list/stat 只返回元数据，内容 read 时才取——external 大文件的生死线
+
+**FsLimits 集中式限额**（just-bash limits.ts 模式）
+- 单一 `FsLimits` 结构收编全部限额：max_source_bytes / max_pipe_stages / max_output_bytes / max_find_results / max_grep_results / grep_timeout / max_file_size / max_nodes_per_workspace，均有默认值、可在 FsConfig 覆盖
+
+**shell 写模式**（just-bash OverlayFs/CLI 模式）
+- readonly | staging | direct 三模式；`holtfs sh` 默认只读，`--staging` 时写入进 staging session、退出时 commit/abort——「安全试脚本」成为 staging 概念的免费副产品
+
+**测试增强**（just-bash comparison-tests / tigerfs-stress 模式）
+- golden 对比测试：对 GNU coreutils 录制支持子集的输出 fixture，防输出格式漂移
+- 确定性 PRNG 压测 runner：随机 op 序列（种子可复现）+ 树不变量/undo 一致性校验 + 失败 dump
+
+**move/copy 环检测**（just-bash fs/identity.ts 模式）
+- 节点 UUID 天然稳定身份，L1 move/copy 增加祖先链环检测（目标不得位于源子树内）+ 契约测试用例
+
+## 附录 B. 参考项目与致谢
+
+HoltFS 的设计站在这些项目的肩膀上。列出既是致敬，也是后续设计演进的参考档案。
+
+**直接启发**
+
+- **[TigerFS](https://github.com/timescale/tigerfs)**（Timescale/Tiger Data，MIT）——把 PostgreSQL 挂载为文件系统的先行者，证明了「表=目录、行=文件」对 agent 的可行性。其 dot-path 查询下推（`.by/.filter/.order` 编译为单条 SQL）、savepoint/undo 的事务化实现、operation log 的审计设计、以及「给 agent 而不是给人做 DB-as-FS」的定位论证，直接影响了我们的查询下推与 op log 设计。我们没有采用其「通用表挂载」的重抽象，并以 revision 链替代其 TimescaleDB 依赖的 history 方案。
+- **[just-bash](https://github.com/vercel-labs/just-bash)**（Vercel Labs，Apache-2.0）——纯 TypeScript 的 bash 解释器 + 可插拔虚拟文件系统，官方论证了「LLM 原生流利 Unix 命令」这一本项目赖以成立的判断。其 `IFileSystem` 的 `readFile`/`readFileBytes` 类型层分离、`LazyFileEntry` 惰性内容、集中式 `ExecutionLimits`、`THREAT_MODEL.md` 的威胁建模框架、OverlayFs 只读默认 + 写时 overlay、命令注册表、以及对 GNU coreutils 的 golden 对比测试，分别进入了我们的 Day-1 设计与附录 A 备选清单。
+- **[AgentFS](https://github.com/tursodatabase/agentfs)**（Turso）——把 agent 的一切状态（文件、KV、tool-call 审计）收进单个 SQLite 文件，COW overlay 沙箱 + `agentfs diff`/`timeline` 的审计 UX 是标杆。它管 agent 自身状态，我们管业务 workspace，互补不竞争。
+
+**思想渊源**
+
+- **[JuiceFS](https://github.com/juicedata/juicefs)**——「元数据引擎在 DB、字节在对象存储」分层架构的生产级验证者；我们的「对象存储经 DB 索引入树」与其元数据/数据分离同构。
+- **[Mountpoint-s3](https://github.com/awslabs/mountpoint-s3)**（AWS）——「fail early and explicitly」：明确拒绝后端支撑不了的 POSIX 语义，而不是假装支持。我们的受限写 op 集（禁部分写）遵循同一哲学。
+- **[osquery](https://github.com/osquery/osquery) / [Steampipe](https://github.com/turbot/steampipe) / [DuckDB](https://github.com/duckdb/duckdb)**——证明了「一个统一查询接口覆盖异构资源」的巨大价值；它们选了 SQL 作为统一接口，我们基于 LLM 训练分布选了 shell+FS。
+- **Plan 9**——「everything is a file」与 per-process 私有命名空间的源头：命名空间的统一比操作集合的统一更有杠杆。
+
+**同时代的 agent 基础设施**（跟踪用，非直接参考）
+- **[E2B](https://github.com/e2b-dev/E2B) / [Daytona](https://github.com/daytonaio/daytona) / [Modal Sandbox](https://modal.com/)**——agent 沙箱运行时，与 holtfs 正交可组合。
+- **[deepagents](https://github.com/langchain-ai/deepagents)**（LangChain）——虚拟 FS 做 context offloading 的验证。
+
+*致谢：感谢上述项目的作者与维护者。开源社区的先行探索让「agent 时代的文件系统」从狂想变成可工程的命题。*

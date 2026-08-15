@@ -1,0 +1,16 @@
+[package]
+name = "holtfs"
+description = "HoltFS unified facade crate: re-exports the three-layer API and adapters; feature `migrate` composes schema ensure + open"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["migrate"]
+migrate = []

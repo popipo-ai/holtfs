@@ -1,0 +1,16 @@
+[package]
+name = "holtfs-cli"
+description = "HoltFS CLI binary: migrate / doctor / sh / demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "holtfs"
+path = "src/main.rs"
+
+[lints]
+workspace = true

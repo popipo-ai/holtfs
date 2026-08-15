@@ -1,0 +1,117 @@
+# HoltFS — Agent Guide
+
+> 本文件是本仓库 AI agent（以及人类贡献者）的约束性工程规范。`CLAUDE.md` 通过 `@AGENTS.md` 引用本文件。
+
+## Project Rules（HoltFS 特有，优先级最高）
+
+1. **独立发布红线**：仓库任何文件（代码、文档、注释、commit message、测试数据）**不得出现 pir / popipo 字样**（GitHub org URL `popipo-ai` 除外）。本仓库独立开源发布，宿主集成信息不落地于此。
+2. **三层 API 依赖方向不可反转**：`L0 ops → L1 fs → L2 shell`（`holtfs-core` 内部），`shell → core → adapters`（crate 间）。shell 只经 `CommandRegistry` 分发命令，不绕过注册表直连 core。
+3. **Adapter 全异步**：`DbAdapter` / `StorageAdapter` 一律 async，**禁止同步阻塞方法，任何实现不得 `block_on`**。`clippy.toml` 已禁 `std::fs::*`/`std::process::Command` 作为互保。
+4. **迁移只在 `holtfs-schema`**：`holtfs-db` 与 `holtfs-core` 永不执行 DDL；runtime 只读检查契约版本（`SELECT max(version)`）。契约唯一事实源是 `specs/schema/`，DDL 变更必须同步契约文档与 `SCHEMA_VERSION`。
+5. **Adapter 改动必须跑契约测试全矩阵**：db{sqlite, pg} × storage{memory, local, s3} 的行为测试套件参数化全跑，不得只测单后端。
+6. **设计文档锚点**：`specs/feat/0001-holtfs-design.md` 是项目的 anchor spec。代码与它有出入时，要么改代码，要么先改 spec 并在 commit message 说明——不允许静默漂移。
+
+## Core Principles
+
+### Completion Discipline
+
+- **Do Not Stop Early**: If the user's requested outcome is not fully complete, do not stop at a draft, partial pass, or "good enough" result. Continue reviewing and improving until the request is genuinely handled or a concrete blocker requires user input.
+- **Polish Bar**: Before declaring work complete, ask whether the result is fully polished, concrete, correct, complete, and elegant. If there is doubt, review the work again and update it.
+- **Honest Status**: Do not claim a task is finished when it is only a first pass, scaffold, or partial draft. State the remaining gaps and keep working unless the user explicitly asks to pause.
+
+### Code Quality
+
+- **SOLID and DRY Principles**: Maintain clean, maintainable code following SOLID and DRY principles
+- **No Incomplete Code**: Never write TODO comments or temporary solutions. If you encounter such a situation:
+  1. Stop the current task
+  2. Review the problem globally
+  3. Rethink the design and identify the best alternative solutions
+  4. Proceed with the complete solution
+- **Thorough Analysis**: Always perform a comprehensive review and analysis of the problem before starting work
+- Do not suppress dead code, remove them; Unless explicitly requested, do not go through deprecation process, just remove the code that is no longer needed.
+
+### Development Workflow
+
+- **Latest Dependencies**: Always search the web for the latest dependencies or resources and their current usage patterns. If doing a deep research, put the research doc under `./docs/research`. You shall look into that directory before doing researches.
+- **Automation via Makefile**:
+  - Explore existing Makefile targets and use them accordingly
+  - For new automation tasks, always add a Makefile target instead of creating shell scripts
+  - Keep automation consistent and discoverable
+
+## Documentation
+
+For specs, explore `./specs` directory. Specs live at `specs/feat/{NNNN}-{feature-name}-{type}.md` where `NNNN` is a zero-padded sequence (build order within feat) and `type` is one of `prd | design | impl-plan | verification-plan | review`. Schema contract specs live at `specs/schema/`. Every spec must be registered in `./specs/README.md` (index table with status: Draft / Implemented / Superseded).
+
+For docs, explore `./docs` directory and update `./docs/index.md` accordingly. Research memos go to `./docs/research` (see the `research` skill); ADRs go to `./docs/adr` (see `./docs/adr/README.md`). If you generate documentation that wasn't explicitly requested, place it under `./docs` and follow the same rule.
+
+## Toolchain & Build
+
+- Always use Rust 2024 edition with the stable version pinned in `rust-toolchain.toml`.
+- Run Rust verification only when the change is Rust-relevant: Rust source, generated Rust artifacts, `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, Makefile/CI targets that affect Rust, or specs/docs that explicitly change Rust build/test/tooling behavior.
+- For Rust-relevant changes, run `cargo build`, `cargo test`, `cargo +nightly fmt`, and `cargo clippy -- -D warnings` before finishing the task (or the equivalent `make` targets).
+- For changes unrelated to Rust execution or toolchain behavior, such as specs-only, docs-only, or AGENTS-only edits, do not run Rust verification. Run relevant text checks instead, such as `git diff --check`, link checks, or targeted documentation scans, and report Rust verification as not applicable.
+- Use `cargo clippy -- -D warnings -W clippy::pedantic` for stricter linting. Allow specific lints with justification.
+- Run `cargo audit` regularly to check for security vulnerabilities in dependencies.
+- Use `cargo-deny` to enforce license policies and ban specific crates.
+- DO NOT use `cargo clean` at any time. If you indeed need it, ask user for permission.
+
+## Error Handling
+
+- Never use `unwrap()` or `expect()` in production code. Always handle errors properly with `?` operator or explicit match.
+- Use `thiserror` for library error types (with custom error enums). Use `anyhow` for application error handling.
+- Implement proper error context with `.context()` or `.with_context()` when propagating errors.
+- Use `Result<T>` as return type for fallible functions. Never use `Option` to represent errors.
+- For unrecoverable errors in applications, use `panic!`. For libraries, always return `Result`.
+- Define domain-specific error types using enums with `thiserror`. Include source errors with `#[source]`.
+- HoltFS 的 agent 面向错误必须是**结构化**的（`FsError { code, message, hint, path, constraint, retryable }`）——错误格式是 API 契约的一部分，不是实现细节。
+
+## Async & Concurrency
+
+- Use Tokio as async runtime. Always specify features explicitly.
+- Prefer message passing (channels) over shared state. Use `tokio::sync::mpsc` for MPSC, `flume` for faster channels.
+- Use `DashMap` for concurrent HashMap instead of `Mutex<HashMap>` or `RwLock<HashMap>`.
+- Use `ArcSwap` for infrequently updated shared data (e.g., configuration).
+- Always consider using config crate for configuration management. Always use yaml format for configuration.
+- For async traits, use native `async fn` in traits (stable since Rust 1.75). **Exception**: When traits require object safety (used with `dyn Trait` for dynamic dispatch like `Arc<dyn DbAdapter>`), use `async-trait` crate and document the reason in module-level docs.
+- Always handle task panics. Use `tokio::spawn` with proper error handling. Consider `tokio::task::JoinSet` for managing multiple tasks.
+- Avoid blocking operations in async contexts. Use `tokio::task::spawn_blocking` for CPU-intensive or blocking operations.
+- Use structured concurrency patterns. Ensure spawned tasks are awaited or explicitly detached with justification.
+
+## Type Design & API
+
+- Use `typed-builder` crate for builder pattern on structs with more than 5 fields. Use plain `new()` for simple constructors with few arguments.
+- Make types as specific as possible. Prefer `NonZeroU32` over `u32` when zero is invalid.
+- Implement `Debug` for all types. Use `#[derive(Debug)]` or implement manually with sensitive data redaction (credentials, presigned URLs).
+- Make structs non-exhaustive with `#[non_exhaustive]` for library types to allow future field additions.
+- Use enums for state machines. Prefer type-state pattern for compile-time state enforcement when applicable.
+- Use Rust's type system to make illegal states unrepresentable. Encode invariants in types, not runtime checks.
+- Do not use `Option<T>` when `T` has a default value (e.g. Vec/HashMap/HashSet). Use `Option<T>` only when `T` is truly optional.
+- Always prefer to use From / TryFrom / FromStr traits for type conversion. For parsing a string with certain grammar (e.g. the shell parser in `holtfs-shell`), prefer to use latest version of winnow.
+
+## Safety & Security
+
+Two complementary disciplines. **Safety** is about Rust's memory and concurrency guarantees — keep the soundness contract intact so the compiler can prove correctness. **Security** is about hostile input from the outside world — validate at the boundary, defense in depth, assume any single layer will fail. Treat every value crossing a trust boundary (shell input, file content, paths, env vars, CLI args, deserialization) as hostile until proven otherwise.
+
+### Rust Safety
+
+- **No `unsafe`**: `#![forbid(unsafe_code)]` at the crate root of every holtfs crate. If a dependency genuinely requires it, isolate behind a thin safe wrapper, document every safety invariant.
+- **No panics on external input**: `unwrap()`, `expect()`, `[]` indexing, `unreachable!()`, `todo!()`, `panic!()` reachable from user data is a DoS vector. Use `?`, `.get()`, `try_into()`, explicit `match`.
+- **Checked arithmetic on external values**: Use `checked_*`/`saturating_*` explicitly when arithmetic touches user input (e.g. size_bytes, range reads).
+
+### Input Validation
+
+- **Validate at the boundary**: Run validation immediately at deserialization/parse time, before any business logic touches the value. Once a value enters the domain, it must already be valid.
+- **Reject, don't sanitize**: Prefer rejecting invalid input over cleaning it. Sanitization has bypasses (encoding tricks, double-encoding, Unicode normalization, homoglyphs); rejection has none.
+- **SQL 注入零容忍**：路径、glob、grep pattern 全部参数化绑定，禁止字符串拼接进 SQL。
+- **路径穿越零容忍**：`..`、绝对路径逃逸在 path resolve 边界拒绝。
+
+## Testing
+
+- 每个公开 surface 至少一个 happy-path 与一个 error-path 测试；load-bearing 不变量用 property tests（proptest）。
+- Adapter 契约测试是唯一被允许跳过单测改全矩阵的例外：行为套件必须参数化跑遍全部后端组合。
+- 测试不得依赖执行顺序；外部资源（pg/s3）走 testcontainers，本地 CI 用 sqlite + memory/local storage 保持零依赖。
+
+## Commits
+
+- Conventional Commits（`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `ci:`），CHANGELOG 由 git-cliff 生成。
+- `git add` 用具名路径，不用 `git add -A`。

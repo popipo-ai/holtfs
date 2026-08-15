@@ -1,0 +1,45 @@
+# ADR（Architecture Decision Records）
+
+架构决策记录。每个 ADR 记录一个**负载性**架构决策：决策内容、备选方案、理由、后果。
+
+## 约定
+
+- 命名：`{NNNN}-{kebab-case-title}.md`（四位序号，按时间顺序）
+- Status：`Proposed` → `Accepted`（或 `Superseded by NNNN-xxx`、`Deprecated`）
+- 一旦 Accepted，正文只追加 `Amendments` 小节，不改写历史结论；推翻旧决策 = 新 ADR + 旧 ADR 标记 Superseded
+
+## 模板
+
+```markdown
+# ADR-NNNN: <标题>
+
+**Status:** Proposed | Accepted | Superseded by [ADR-XXXX](xxxx-....md)
+**Date:** YYYY-MM-DD
+
+## Context
+
+什么力量在拉扯这个决策（约束、需求、先例）。写清楚「不决策会怎样」。
+
+## Decision
+
+我们做什么。具体到可以机械检查的程度。
+
+## Consequences
+
+### Benefits
+### Costs / Risks
+
+## Alternatives Considered
+
+每个备选：一句话 + 拒绝理由。
+
+## Amendments
+
+（后补，逐条带日期）
+```
+
+## Index
+
+| ADR | Status | Title |
+|-----|--------|-------|
+| —   | —      | （首批 ADR 于 P0 产出：parent_id 树模型、file/revision 两表、三层 API、受限写 op、对象存储 DB 索引、schema 契约分层） |
