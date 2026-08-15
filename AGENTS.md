@@ -9,7 +9,10 @@
 3. **Adapter 全异步**：`DbAdapter` / `StorageAdapter` 一律 async，**禁止同步阻塞方法，任何实现不得 `block_on`**。`clippy.toml` 已禁 `std::fs::*`/`std::process::Command` 作为互保。
 4. **迁移只在 `holtfs-schema`**：`holtfs-db` 与 `holtfs-core` 永不执行 DDL；runtime 只读检查契约版本（`SELECT max(version)`）。契约唯一事实源是 `specs/schema/`，DDL 变更必须同步契约文档与 `SCHEMA_VERSION`。
 5. **Adapter 改动必须跑契约测试全矩阵**：db{sqlite, pg} × storage{memory, local, s3} 的行为测试套件参数化全跑，不得只测单后端。
-6. **设计文档锚点**：`specs/feat/0001-holtfs-design.md` 是项目的 anchor spec。代码与它有出入时，要么改代码，要么先改 spec 并在 commit message 说明——不允许静默漂移。
+6. **设计文档锚点与 ADR 效力**：`specs/feat/0001-holtfs-design.md` 是项目的 anchor spec。代码与它有出入时，要么改代码，要么先改 spec 并在 commit message 说明——不允许静默漂移。`Accepted` 状态的 ADR（`docs/adr/`）具有同等约束力：推翻旧决策 = 新 ADR + 旧 ADR 标记 `Superseded`，不得改写既有 ADR 的历史结论。
+7. **表所有权边界**：fs 相关表（`nodes` / `revisions` / `op_log` / `workspaces`）位于 `holtfs` schema 内并由 HoltFS 独占，**永不读写该 schema 之外的任何表，永不提供访问宿主业务表的 API**。最易发生的无意违反是「为一个报表顺手 join 业务表」——一旦破例，「宿主可只授予 `holtfs` schema 权限」这条安全承诺立即作废，prompt injection 的可触及边界随之扩大到整个业务库。注意事务共享不算违反：`OpCtx.tx` 在宿主连接上写的仍然只是自己的表（PG 事务边界是连接级，表所有权是表级）。见 [ADR-0003](docs/adr/0003-table-ownership-boundary.md)。
+8. **`DbAdapter` object-safety 不变量**：`Arc<dyn DbAdapter>` 是架构约束，**trait 方法禁止引入任何泛型参数**——包括「让方法接受泛型 sqlx `Executor`」这种最直觉的写法，实测触发 `E0038: not dyn compatible`。宿主事务一律经 `OpCtx.tx: Option<&mut (dyn Any + Send)>` 传入并在 adapter 内 downcast，方言不匹配返回结构化 `dialect_mismatch` 错误。CI 需有编译期断言测试钉死该不变量。见 [spike-external-transaction-handle](docs/research/spike-external-transaction-handle.md)。
+9. **形态与写语义红线**：HoltFS 是库（`sandbox in agent`），**永不提供 FUSE / NFS / CSI 挂载形态**，也**不执行任何用户代码**——它是能力沙箱（限制 API 表面），不是执行沙箱（隔离代码执行）。写路径恒为受限 op 集（整体覆写 / 追加 / 软删除 / 移动），**不得为追求 POSIX 完整性引入部分写、随机写或文件锁**：受限是语义安全网，不是尚未完成的功能。见 [ADR-0001](docs/adr/0001-library-not-mount.md)。
 
 ## Core Principles
 

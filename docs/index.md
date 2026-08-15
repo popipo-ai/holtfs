@@ -4,7 +4,16 @@
 
 ## ADR（Architecture Decision Records）
 
-见 [`adr/README.md`](./adr/README.md)。P0 期间产出首批 ADR（树模型、revision 链、三层 API、错误体系、写一致性）。
+见 [`adr/README.md`](./adr/README.md)。
+
+| ADR | Status | Title |
+|-----|--------|-------|
+| [0001](./adr/0001-library-not-mount.md) | Accepted | 交付为进程内库，而非可挂载文件系统 |
+| [0002](./adr/0002-direct-use-not-sync.md) | Accepted | 业务侧直接使用 HoltFS，不与外部文件系统做同步 |
+| [0003](./adr/0003-table-ownership-boundary.md) | Accepted | 表所有权边界——HoltFS 只碰 `holtfs` schema |
+| [0004](./adr/0004-shell-layer-reuse-strategy.md) | Proposed | L2 shell 层的复用策略（待两个 spike 定论） |
+
+P0 仍需补齐：树模型、revision 链、三层 API、错误体系、写一致性、schema 契约分层。
 
 ## Research
 
@@ -13,3 +22,5 @@
 | Memo | Date | Topic |
 |------|------|-------|
 | [study-tigerfs-just-bash-agentfs](./research/2026-08-15-tigerfs-just-bash-agentfs-research.md) | 2026-08-15 | 三个参考项目的深度调研：TigerFS / just-bash / AgentFS 的设计借鉴与回避 |
+| [survey-agent-workspace-landscape-2026-08](./research/survey-agent-workspace-landscape-2026-08.md) | 2026-08-15 | 竞争格局重校准：S3 Files / `@cloudflare/computer` / Vercel Drives 进场后，HoltFS 仅剩三条结构性独占能力（同事务域、行级多租户、无沙箱库形态） |
+| [spike-external-transaction-handle](./research/spike-external-transaction-handle.md) | 2026-08-15 | GO-with-amendments：`OpCtx.tx: Option<&mut (dyn Any + Send)>` 可在保住 `Arc<dyn DbAdapter>` 的前提下让宿主事务贯穿回滚；泛型 executor 触发 E0038；SDK 侧拿不到同事务域 |
