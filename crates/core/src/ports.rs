@@ -133,11 +133,12 @@ pub trait DbAdapter: Send + Sync {
     async fn restore(&self, node: Uuid, ctx: crate::types::OpCtx<'_>) -> Result<(), FsError>;
 
     /// Create an open staging session. A repeated workspace idempotency key replays the
-    /// original session when the expiry fingerprint is identical.
+    /// original session when the TTL fingerprint is identical; the first call fixes its absolute
+    /// deadline.
     async fn begin_staging(
         &self,
         ws: Uuid,
-        expires_at: DateTime<Utc>,
+        ttl: Duration,
         ctx: crate::types::OpCtx<'_>,
     ) -> Result<StagingSessionInfo, FsError>;
 

@@ -3,8 +3,8 @@
 //! 职责（见 `specs/feat/0001-holtfs-design.md` §8）：
 //! - 树模型与路径解析（parent_id 邻接表）
 //! - L0 op 原语（[`ops`]）：组合 port 的编排（inline/external 分流、hash 先行）
-//! - L1 语义接口（[`fs`]）：`WorkspaceFs` —— read/write/mkdir/move/remove/list/
-//!   find/grep/stat/url/log/undo + `with_tx` 同事务域门面
+//! - L1 语义接口（[`fs`]）：`WorkspaceFs` —— tree/revision 操作与 staging/upload/adopt/GC
+//!   lifecycle；`with_tx` 提供单 op 同事务域门面
 //! - op log 审计、结构化错误 [`FsError`]、配置 [`FsConfig`]
 //!
 //! 依赖方向（不可反转）：port trait（[`ports::DbAdapter`] / [`ports::StorageAdapter`]）
@@ -16,6 +16,7 @@
 pub mod config;
 pub mod error;
 pub mod fs;
+mod lifecycle;
 pub mod ops;
 pub mod path;
 pub mod ports;
@@ -26,12 +27,14 @@ pub use config::{
 };
 pub use error::{ErrorCode, FsError};
 pub use fs::{FileContent, NodeStat, ScopedFs, WorkspaceFs, WriteOpts};
+pub use lifecycle::StagingSession;
 pub use path::{MAX_SEGMENT_LEN, WorkspacePath, validate_name_glob};
 pub use ports::{ByteStream, DbAdapter, ObjectInfoStream, StorageAdapter, StorageCaps};
 pub use types::{
     Actor, AdoptMode, ContentDigest, ContentOwnership, DbReadCtx, Dialect, GcFailure, GcOptions,
-    GcReport, GrepHit, IntegrityStatus, NewRevision, NewUpload, Node, NodeEntry, NodeKind,
-    ObjectInfo, ObjectLease, OpCtx, OpEntry, OpFilter, OpKind, Revision, RevisionContent,
-    RevisionStatus, StagedCommit, StagedOp, StagedOpRecord, StagedOpResult, StagingSessionInfo,
-    StagingStatus, Storage, UploadCommit, UploadRequest, UploadStatus, UploadTicket,
+    GcReport, GrepHit, IntegrityStatus, MAX_REFERENCE_KEY_BATCH, NewRevision, NewUpload, Node,
+    NodeEntry, NodeKind, ObjectInfo, ObjectLease, OpCtx, OpEntry, OpFilter, OpKind, Revision,
+    RevisionContent, RevisionStatus, StagedCommit, StagedOp, StagedOpRecord, StagedOpResult,
+    StagingSessionInfo, StagingStatus, Storage, UploadCommit, UploadRequest, UploadStatus,
+    UploadTicket,
 };

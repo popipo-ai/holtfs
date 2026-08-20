@@ -236,7 +236,7 @@ pub trait DbAdapter: Send + Sync {
     async fn soft_delete(&self, node: Uuid, recursive: bool, ctx: OpCtx<'_>) -> Result<u64, FsError>;
     async fn restore(&self, node: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError>;
     // staging 提交
-    async fn begin_staging(&self, ws: Uuid, expires_at: DateTime<Utc>,
+    async fn begin_staging(&self, ws: Uuid, ttl: Duration,
                            ctx: OpCtx<'_>) -> Result<StagingSessionInfo, FsError>;
     async fn get_staging(&self, session: Uuid,
                          read: DbReadCtx<'_>) -> Result<StagingSessionInfo, FsError>;
@@ -341,9 +341,11 @@ pub trait StorageAdapter: Send + Sync {
 
 `ByteStream` / `ObjectInfoStream` 是 `Send + 'static` 的 owned stream；调用方不需要在消费期间借用 adapter。`get` / `list` 只是显式携带上限的 convenience 聚合 API，超过上限返回 `quota_exceeded`。孤儿 GC 必须直接消费 `list_stream` 并分批查询引用，禁止调用 `list` 收集整个 bucket。
 
-**写一致性（external 内容，服务端路径）**：**hash 先行，直写终态 key**——先计算内容 sha256，把字节写入内容寻址终态 key（`content/<sha256>`，对象级原子 put，重复写幂等），然后在**单个 DB 事务**内提交 revision 行（含 content_key 指向终态 key）+ op log 行 + 幂等键占位。DB 提交失败时对象成为孤儿，由孤儿 sweeper（P2）回收；不存在「committed revision 指向暂态 key 被移走」的窗口。浏览器直传的 staging 流程（presign PUT 到 staging key → 客户端直传 → 回调校验并转 committed）归 P2，以显式幂等的状态转换实现（§14）。
+**写一致性（external 内容，服务端路径）**：**hash 先行，直写终态 key**——先计算内容 sha256，取得有界 object lease，再把字节写入内容寻址终态 key（`content/<sha256>`，对象级原子 put，重复写幂等），然后在**单个 DB 事务**内提交 revision 行（含 content_key 指向终态 key）+ op log 行 + 幂等键占位；自治事务提交后尽力释放 lease，宿主事务中的 lease 随宿主提交并自然过期。DB 提交失败时对象成为受 lease/grace 保护的孤儿，由孤儿 sweeper（P2）回收；不存在「committed revision 指向暂态 key 被移走」的窗口。浏览器直传的 staging 流程（presign PUT 到 staging key → 客户端直传 → 回调校验并转 committed）归 P2，以显式幂等的状态转换实现（§14）。
 
 **幂等与审计的原子性规则**：写 adapter 方法必须在**同一个 DB 事务**内完成——幂等指纹检查（同键同指纹→返回首次结果；同键不同指纹→`idempotency_conflict`）→ 数据变更（树/revision）→ op log 写入。core 不在操作完成后单独补写日志，避免「数据已改但日志缺失」的崩溃窗口。
+
+L1 的 path-based file write/adopt 使用 core 生成且调用方不可伪造的语义指纹（workspace + path + revision request），因此首次调用走 `create_node`、重试因节点已存在改走 `write_revision` 时仍视为同一请求；adapter 自身的低层指纹继续覆盖直接 port 调用。
 
 同一 workspace 的树结构变更必须串行化：SQLite 自治写使用 `BEGIN IMMEDIATE`，PG 使用 transaction advisory lock。该锁覆盖 parent/kind/workspace 校验与 create/move/delete/restore 的实际更新，避免递归删除的 CTE 快照与并发创建交错后留下存活孤儿；revision CAS 仍可按节点并发。
 
@@ -358,27 +360,27 @@ pub trait StorageAdapter: Send + Sync {
 
 ```rust
 impl WorkspaceFs {
-    async fn read(&self, path: &str) -> Result<FileContent, FsError>;        // inline 直给 / external 给 bytes
-    async fn read_url(&self, path: &str, ttl: Duration) -> Result<String, FsError>;
-    async fn write(&self, path: &str, content: Content, opts: WriteOpts) -> Result<Node, FsError>; // 整体覆写, 单 op 原子
-    async fn edit(&self, path: &str, old: &str, new: &str, opts: WriteOpts) -> Result<Node, FsError>;
-    async fn mkdir(&self, path: &str, parents: bool) -> Result<Node, FsError>;
-    async fn r#move(&self, src: &str, dst: &str) -> Result<Node, FsError>;   // 单行 UPDATE, 子树跟随
-    async fn remove(&self, path: &str, recursive: bool) -> Result<u64, FsError>;  // 软删除
-    async fn restore(&self, path: &str) -> Result<(), FsError>;
-    async fn list(&self, path: &str) -> Result<Vec<Node>, FsError>;
-    async fn find(&self, path: &str, glob: &str) -> Result<Vec<Node>, FsError>;
-    async fn grep(&self, path: &str, pattern: &str) -> Result<Vec<GrepHit>, FsError>;
-    async fn stat(&self, path: &str) -> Result<NodeStat, FsError>;
-    async fn log(&self, path: Option<&str>, last: usize) -> Result<Vec<OpEntry>, FsError>;
-    async fn undo(&self, path: &str, to_revision: Uuid) -> Result<Revision, FsError>;
+    async fn read(&self, path: &WorkspacePath) -> Result<FileContent, FsError>;
+    async fn read_url(&self, path: &WorkspacePath, ttl: Duration) -> Result<String, FsError>;
+    async fn write(&self, path: &WorkspacePath, content: Bytes, opts: WriteOpts) -> Result<Node, FsError>;
+    async fn edit(&self, path: &WorkspacePath, old: &str, new: &str, opts: WriteOpts) -> Result<Node, FsError>;
+    async fn mkdir(&self, path: &WorkspacePath, parents: bool) -> Result<Node, FsError>;
+    async fn r#move(&self, src: &WorkspacePath, dst: &WorkspacePath) -> Result<Node, FsError>;
+    async fn remove(&self, path: &WorkspacePath, recursive: bool) -> Result<u64, FsError>;
+    async fn restore(&self, path: &WorkspacePath) -> Result<(), FsError>;
+    async fn list(&self, path: &WorkspacePath) -> Result<Vec<NodeEntry>, FsError>;
+    async fn find(&self, path: &WorkspacePath, glob: &str) -> Result<Vec<NodeEntry>, FsError>;
+    async fn grep(&self, path: &WorkspacePath, pattern: &str, ignore_case: bool) -> Result<Vec<GrepHit>, FsError>;
+    async fn stat(&self, path: &WorkspacePath) -> Result<NodeStat, FsError>;
+    async fn log(&self, path: Option<&WorkspacePath>, last: u32) -> Result<Vec<OpEntry>, FsError>;
+    async fn undo(&self, path: &WorkspacePath, to_revision: Uuid) -> Result<Revision, FsError>;
     async fn stage(&self, ttl: Duration, idempotency_key: Option<&str>)
                    -> Result<StagingSession, FsError>;   // 持久多步写 → commit()/abort()
-    async fn request_upload(&self, path: &str, sha256: &str, size: u64,
+    async fn request_upload(&self, path: &WorkspacePath, sha256: &str, size: u64,
                             mime: &str, ttl: Duration, opts: WriteOpts)
                             -> Result<UploadTicket, FsError>;
     async fn finalize_upload(&self, upload: Uuid) -> Result<Node, FsError>;
-    async fn adopt(&self, path: &str, key: &str, mode: AdoptMode,
+    async fn adopt(&self, path: &WorkspacePath, key: &str, mode: AdoptMode,
                    opts: WriteOpts) -> Result<Node, FsError>;
     async fn gc_orphans(&self, options: GcOptions) -> Result<GcReport, FsError>;
 
@@ -386,11 +388,23 @@ impl WorkspaceFs {
     /// 宿主传解引用后的方言连接（`&mut *tx`）。
     fn with_tx<'t>(&self, tx: &'t mut (dyn Any + Send)) -> ScopedFs<'t>;
 }
+
+impl StagingSession {
+    async fn write(&self, path: &WorkspacePath, content: Bytes, opts: WriteOpts) -> Result<StagedOpRecord, FsError>;
+    async fn edit(&self, path: &WorkspacePath, old: &str, new: &str, opts: WriteOpts) -> Result<StagedOpRecord, FsError>;
+    async fn mkdir(&self, path: &WorkspacePath, parents: bool) -> Result<StagedOpRecord, FsError>;
+    async fn r#move(&self, src: &WorkspacePath, dst: &WorkspacePath) -> Result<StagedOpRecord, FsError>;
+    async fn remove(&self, path: &WorkspacePath, recursive: bool) -> Result<StagedOpRecord, FsError>;
+    async fn restore(&self, path: &WorkspacePath) -> Result<StagedOpRecord, FsError>;
+    async fn commit(&self) -> Result<StagedCommit, FsError>;
+    async fn abort(&self) -> Result<(), FsError>;
+}
 ```
 
-`WriteOpts { base_revision: Option<Uuid>, actor, idempotency_key, mime }`。
+`WriteOpts { base_revision_id: Option<Uuid>, mime_type: Option<String>, idempotency_key: Option<String> }`；actor 在构造 `WorkspaceFs` 时绑定。
+`NodeStat` 对文件同时返回当前 revision id、size、MIME、`integrity_status` 与 `content_ownership`，使调用方能区分 adopt 的 `verified|declared` 与 `borrowed`；目录的 revision/provenance 字段为 `None`。
 
-`ScopedFs` 是「同事务域」（§1 差异化第 1 条）在主力 API 上的门面：`dyn Any` 是 adapter 层的实现细节，**不上浮到 L1/L2 用户面**——宿主看到的是一个与 `WorkspaceFs` 同形的对象，区别仅在于事务归属。
+`ScopedFs` 是「同事务域」（§1 差异化第 1 条）在单 op API 上的门面：`dyn Any` 是 adapter 层的实现细节，**不上浮到 L1/L2 用户面**。它覆盖 read/write/edit/mkdir/move/remove/restore/list/find/grep/stat/log/undo；staging、浏览器上传、adopt 与 GC 是跨多个 DB/object-store 步骤的持久协调器，只由 `WorkspaceFs` 提供，不持有或跨 await 延长宿主事务。
 
 ### L2 shell（`holtfs-shell`，「抽象命令层」本体）
 

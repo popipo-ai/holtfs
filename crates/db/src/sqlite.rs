@@ -814,14 +814,19 @@ impl DbAdapter for SqliteAdapter {
         let revision_fp = rev
             .as_ref()
             .map_or_else(|| "none".to_string(), NewRevision::request_fingerprint);
-        let fp = fingerprint(&[
-            ("op", "create"),
-            ("ws", &ws_s),
-            ("parent", parent_s.as_deref().unwrap_or("")),
-            ("name", name),
-            ("kind", kind.as_str()),
-            ("revision", &revision_fp),
-        ]);
+        let fp = ctx.semantic_fingerprint().map_or_else(
+            || {
+                fingerprint(&[
+                    ("op", "create"),
+                    ("ws", &ws_s),
+                    ("parent", parent_s.as_deref().unwrap_or("")),
+                    ("name", name),
+                    ("kind", kind.as_str()),
+                    ("revision", &revision_fp),
+                ])
+            },
+            str::to_string,
+        );
         let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
 
         // 幂等：同键同指纹 → 读回首次创建的节点（目录也没有 revision）。
@@ -953,11 +958,16 @@ impl DbAdapter for SqliteAdapter {
         rev.validate_committed()?;
         let node_s = node.to_string();
         let revision_fp = rev.request_fingerprint();
-        let fp = fingerprint(&[
-            ("op", rev.operation.as_str()),
-            ("node", &node_s),
-            ("revision", &revision_fp),
-        ]);
+        let fp = ctx.semantic_fingerprint().map_or_else(
+            || {
+                fingerprint(&[
+                    ("op", rev.operation.as_str()),
+                    ("node", &node_s),
+                    ("revision", &revision_fp),
+                ])
+            },
+            str::to_string,
+        );
         let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
 
         // 读当前节点（CAS 与幂等都需要 workspace_id 与当前指针）
@@ -1347,22 +1357,14 @@ impl DbAdapter for SqliteAdapter {
     async fn begin_staging(
         &self,
         ws: Uuid,
-        expires_at: chrono::DateTime<chrono::Utc>,
+        ttl: std::time::Duration,
         ctx: OpCtx<'_>,
     ) -> Result<StagingSessionInfo, FsError> {
-        if expires_at <= chrono::Utc::now() {
-            return Err(FsError::new(
-                ErrorCode::InvalidInput,
-                "staging expiry must be in the future",
-            ));
-        }
+        let workspace_id = ws;
         let ws = ws.to_string();
-        let request_fingerprint = serde_json::json!({
-            "expires_at": expires_at,
-            "workspace": ws,
-        })
-        .to_string();
         let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let (created_at, expires_at, request_fingerprint) =
+            crate::staging::staging_window(workspace_id, ttl)?;
         if let Some(key) = ctx.idempotency_key.as_deref() {
             if let Some(row) = sqlx::query(
                 "SELECT * FROM holtfs_staging_sessions
@@ -1383,7 +1385,7 @@ impl DbAdapter for SqliteAdapter {
             }
         }
         let id = Uuid::now_v7().to_string();
-        let created_at = now_rfc3339();
+        let created_at = created_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         sqlx::query(
             "INSERT INTO holtfs_staging_sessions
              (id,workspace_id,status,actor,idempotency_key,request_fingerprint,expires_at,
@@ -2012,12 +2014,12 @@ impl DbAdapter for SqliteAdapter {
         now: chrono::DateTime<chrono::Utc>,
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<String>, FsError> {
-        if keys.len() > crate::staging::MAX_REFERENCE_KEY_BATCH {
+        if keys.len() > holtfs_core::MAX_REFERENCE_KEY_BATCH {
             return Err(FsError::new(
                 ErrorCode::InvalidInput,
                 format!(
                     "object reference batch exceeds {} keys",
-                    crate::staging::MAX_REFERENCE_KEY_BATCH
+                    holtfs_core::MAX_REFERENCE_KEY_BATCH
                 ),
             ));
         }
@@ -2035,9 +2037,17 @@ impl DbAdapter for SqliteAdapter {
                      WHERE r.status='committed' AND r.content_key=c.key)
              OR EXISTS (SELECT 1 FROM holtfs_staged_ops o
                         JOIN holtfs_staging_sessions s ON s.id=o.session_id
-                        WHERE s.status='open' AND o.content_key=c.key)
+                        WHERE s.status='open' AND s.expires_at > ",
+        );
+        query.push_bind(now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
+        query.push(
+            " AND o.content_key=c.key)
              OR EXISTS (SELECT 1 FROM holtfs_upload_requests u
-                        WHERE u.status='pending' AND u.staging_key=c.key)
+                        WHERE u.status='pending' AND u.expires_at > ",
+        );
+        query.push_bind(now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
+        query.push(
+            " AND u.staging_key=c.key)
              OR EXISTS (SELECT 1 FROM holtfs_object_leases l
                         WHERE l.content_key=c.key AND l.expires_at > ",
         );

@@ -59,21 +59,21 @@ Exit gate：三后端跑同一 head/copy/stream/list-stream 契约；S3 在 MinI
 | 2.2.2 ✅ | PostgreSQL 状态机：session row `FOR UPDATE` + workspace advisory lock；与 SQLite 同一转换/错误/重放语义 | `holtfs-db/src/postgres.rs` |
 | 2.2.3 ✅ | commit 每个 staged op 使用稳定内部幂等键并写原操作 log；末尾追加一条 `commit` marker。abort/expiry 记录在 session/upload 自身，不伪造文件 op | `holtfs-db` |
 | 2.2.4 ✅ | upload finalize 与 upload status/result 在同一 DB 事务；并发 finalize 恰一执行、其余返回首次结果 | `holtfs-db` |
-| 2.2.5 ✅ | 候选 key 引用查询覆盖 committed revision、open staged op、pending upload、未过期 lease；全部参数化绑定、固定批大小 | `holtfs-db` |
+| 2.2.5 ✅ | 候选 key 引用查询覆盖 committed revision、未过期 open staged op、未过期 pending upload、未过期 lease；全部参数化绑定、固定批大小 | `holtfs-db` |
 
 Exit gate：staged 新节点在 commit 前不可见；多 op 中任一 CAS/路径/配额失败时 nodes/revisions/op_log 零部分提交且 session 仍 open；commit/abort/finalize 幂等；双方言共用同一行为测试函数。
 
-## 5. Phase 2.3 — L0/L1 staging、直传、adopt 与 GC
+## 5. Phase 2.3 — L0/L1 staging、直传、adopt 与 GC ✅
 
-### 5.1 StagingSession
+### 5.1 StagingSession ✅
 
 `WorkspaceFs::stage(ttl, idempotency_key)` 创建持久 session；返回的 `StagingSession` 提供 `write/edit/mkdir/move/remove/restore`、`commit`、`abort`。每个追加 op 带稳定 `op_id`；edit 在追加时读取当前正文并把当前 revision 钉成 CAS base。external 内容先取得 object lease，再写 `content/<sha256>`，append 成功后释放 lease；失败租约自然过期。
 
-### 5.2 Browser upload
+### 5.2 Browser upload ✅
 
 `request_upload(path, expected_sha256, expected_size, mime, ttl, opts)` 先写 pending request，再返回 presigned PUT ticket。`finalize_upload(id)` 流式重算 hash/size，copy 到 `content/<sha256>`，在 lease 保护下提交 DB，随后尽力删除 staging key；清理失败由 GC 收敛，不能把已提交结果改报失败。memory/local 返回结构化 `unsupported`。
 
-### 5.3 Adopt
+### 5.3 Adopt ✅
 
 `adopt(path, key, mode, opts)` 只登记 borrowed external revision，不搬字节，且拒绝 `content/`、`staging/` 保留前缀：
 
@@ -82,11 +82,11 @@ Exit gate：staged 新节点在 commit 前不可见；多 op 中任一 CAS/路�
 
 两种模式都做 CAS、幂等与 op log；borrowed key 永不进入 HoltFS GC 删除候选。
 
-### 5.4 GC
+### 5.4 GC ✅
 
 `gc_orphans(options)` 流式扫描两个保留前缀，先按 last_modified + grace 筛选，再分批问 DB 引用，最后逐项删除。失败记录进 report 并继续。`orphan_grace` 必须大于 `operation_timeout`；所有对象写在 lease 或 pending/upload/staged DB 记录保护下。
 
-Exit gate：L1 happy/error path 齐全；hash/size mismatch 不提交 revision；adopt 不复制且读回正常；GC 不删除任何引用/lease/borrowed/in-flight 对象，只删除超过 grace 的真实孤儿。
+Exit gate ✅：L1 happy/error path 齐全；hash/size mismatch 不提交 revision；adopt 不复制且读回正常；GC 不删除任何引用/lease/borrowed/in-flight 对象，只删除超过 grace 的真实孤儿。
 
 ## 6. Phase 2.4 — limits、facade open 与配置
 
