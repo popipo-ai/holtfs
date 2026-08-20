@@ -179,6 +179,13 @@ fn lower_simple(command: SimpleCommand, options: &ParserOptions) -> Result<Invoc
             "start the command with one of the registered command names",
         ));
     };
+    if command_name.is_empty() {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            "shell command name must not be empty",
+        )
+        .with_constraint("shell_source"));
+    }
     if output.is_some() && command_name != "echo" {
         return Err(unsupported(
             "output redirection is supported only for `echo`",
@@ -551,7 +558,13 @@ mod tests {
 
     #[test]
     fn malformed_empty_nul_and_source_quota_are_structured() {
-        for source in ["", "  \n", "echo 'unterminated", "echo \"unterminated"] {
+        for source in [
+            "",
+            "  \n",
+            "''",
+            "echo 'unterminated",
+            "echo \"unterminated",
+        ] {
             let error = parse(source, &defaults()).expect_err("invalid source must fail");
             assert_eq!(error.code, ErrorCode::InvalidInput, "source: {source:?}");
             assert_eq!(error.constraint.as_deref(), Some("shell_source"));

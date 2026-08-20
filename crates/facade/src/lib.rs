@@ -10,6 +10,7 @@ use std::{num::NonZeroU32, sync::Arc};
 
 pub use holtfs_core::*;
 pub use holtfs_db::{PostgresAdapter, SqliteAdapter};
+pub use holtfs_shell::*;
 pub use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
 use sqlx::Connection as _;
 

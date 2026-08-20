@@ -62,13 +62,13 @@ ShellExecution {
 2. `syntax.rs` 定义小型透明 IR；无 DB/storage 依赖。
 3. 固化 spike 的支持/拒绝语料、畸形输入、Unicode/source limit、计数边界与无 panic property tests。
 
-### Phase 3.2 — registry and executor
+### Phase 3.2 — registry and executor ✅
 
 1. `CommandRegistry` 保存命令名到 object-safe async command handler 的映射；内建命令按模块注册。
 2. executor 实现 pipeline、sequence、AND/OR、退出状态与 bounded output；整条 source 在执行前完成语法/限额验证。
 3. 错误只进 `stderr` JSON；成功 stderr 为空；pipeline 任一步结构化失败立即停止。
 
-### Phase 3.3 — built-in commands
+### Phase 3.3 — built-in commands ✅
 
 按“读取/过滤 → 树浏览 → 写入 → 历史”顺序实现全部命令；每个公开命令至少 happy/error path，输出用 golden fixture 钉死。`cp` 只复制文件且为整体写；`echo >>` 只做完整 read + checked concat + write，不引入部分写。
 
