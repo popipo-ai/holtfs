@@ -84,6 +84,35 @@ impl Node {
     pub fn is_deleted(&self) -> bool {
         self.deleted_at.is_some()
     }
+
+    /// 全字段构造（`#[non_exhaustive]` 使外部无法用字面量构造，这是唯一入口）。
+    // Node 有 10 个字段；用全字段 new + allow 而非 TypedBuilder，因为多数字段由 DB
+    // 行映射产生（adapter 侧逐字段给全），builder 的「可选字段」语义在这里是误导。
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        id: Uuid,
+        workspace_id: Uuid,
+        parent_id: Option<Uuid>,
+        name: String,
+        kind: NodeKind,
+        current_revision_id: Option<Uuid>,
+        deleted_at: Option<DateTime<Utc>>,
+        created_at: DateTime<Utc>,
+        modified_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id,
+            workspace_id,
+            parent_id,
+            name,
+            kind,
+            current_revision_id,
+            deleted_at,
+            created_at,
+            modified_at,
+        }
+    }
 }
 
 /// 内容存放位置（契约 `revisions.storage`）。
@@ -103,6 +132,20 @@ impl Storage {
         match self {
             Self::Inline => "inline",
             Self::External => "external",
+        }
+    }
+}
+
+impl TryFrom<&str> for Storage {
+    type Error = crate::error::FsError;
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        match s {
+            "inline" => Ok(Self::Inline),
+            "external" => Ok(Self::External),
+            other => Err(crate::error::FsError::new(
+                crate::error::ErrorCode::Internal,
+                format!("unknown storage kind from database: {other:?}"),
+            )),
         }
     }
 }
@@ -164,6 +207,21 @@ impl RevisionStatus {
     }
 }
 
+impl TryFrom<&str> for RevisionStatus {
+    type Error = crate::error::FsError;
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        match s {
+            "committed" => Ok(Self::Committed),
+            "staging" => Ok(Self::Staging),
+            "abandoned" => Ok(Self::Abandoned),
+            other => Err(crate::error::FsError::new(
+                crate::error::ErrorCode::Internal,
+                format!("unknown revision status from database: {other:?}"),
+            )),
+        }
+    }
+}
+
 impl fmt::Display for RevisionStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -196,6 +254,37 @@ pub struct Revision {
     pub created_at: DateTime<Utc>,
 }
 
+impl Revision {
+    /// 全字段构造。
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        id: Uuid,
+        node_id: Uuid,
+        base_revision_id: Option<Uuid>,
+        content: RevisionContent,
+        content_hash: String,
+        size_bytes: i64,
+        mime_type: String,
+        status: RevisionStatus,
+        actor: Option<String>,
+        created_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id,
+            node_id,
+            base_revision_id,
+            content,
+            content_hash,
+            size_bytes,
+            mime_type,
+            status,
+            actor,
+            created_at,
+        }
+    }
+}
+
 /// 新建 revision 的输入（`create_node` / `write_revision` 的内容部分）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -212,6 +301,92 @@ pub struct NewRevision {
     pub mime_type: String,
     /// 初始状态（通常为 committed；staging 流程 P2 落地）。
     pub status: RevisionStatus,
+}
+
+impl NewRevision {
+    /// 全字段构造。
+    #[must_use]
+    pub fn new(
+        base_revision_id: Option<Uuid>,
+        content: RevisionContent,
+        content_hash: String,
+        size_bytes: i64,
+        mime_type: String,
+        status: RevisionStatus,
+    ) -> Self {
+        Self {
+            base_revision_id,
+            content,
+            content_hash,
+            size_bytes,
+            mime_type,
+            status,
+        }
+    }
+
+    /// inline 文本内容的便捷构造（自动算 hash 与 size）。
+    #[must_use]
+    pub fn inline_text(text: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        use std::fmt::Write as _;
+        let text = text.into();
+        // i64 是 SQLite INTEGER 的宽度；内存字符串长度超 i64::MAX（9 EB）物理不可能，
+        // unwrap_or(i64::MAX) 只是类型收敛而非真实截断。
+        let size = i64::try_from(text.len()).unwrap_or(i64::MAX);
+        let hash = {
+            use sha2::Digest as _;
+            let mut h = sha2::Sha256::new();
+            h.update(text.as_bytes());
+            h.finalize().iter().fold(String::new(), |mut acc, b| {
+                let _ = write!(acc, "{b:02x}");
+                acc
+            })
+        };
+        Self {
+            base_revision_id: None,
+            content: RevisionContent::Inline { text },
+            content_hash: hash,
+            size_bytes: size,
+            mime_type: mime_type.into(),
+            status: RevisionStatus::Committed,
+        }
+    }
+
+    /// 设置 CAS 边界（写路径声明基于哪个版本）。`#[non_exhaustive]` 使跨 crate
+    /// 不能用结构更新语法，这是 CAS 场景的便捷入口。
+    #[must_use]
+    pub fn with_base_revision(mut self, base: Uuid) -> Self {
+        self.base_revision_id = Some(base);
+        self
+    }
+}
+
+/// 数据库方言（用于 `dialect_mismatch` 错误的双方方言名）。
+///
+/// 这是**封闭集合**：新增方言是破坏性变更（所有 match 处编译期暴露），有意不加
+/// `#[non_exhaustive]`——port 的实现方集在 v1 就是 postgres/sqlite 两个。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    /// PostgreSQL（契约要求 ≥ 15）。
+    Postgres,
+    /// SQLite。
+    Sqlite,
+}
+
+impl Dialect {
+    /// 方言的稳定名称。
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Sqlite => "sqlite",
+        }
+    }
+}
+
+impl fmt::Display for Dialect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// 操作种类（契约 `op_log.op`）。
@@ -249,6 +424,26 @@ impl OpKind {
             Self::Restore => "restore",
             Self::Commit => "commit",
             Self::Undo => "undo",
+        }
+    }
+}
+
+impl TryFrom<&str> for OpKind {
+    type Error = crate::error::FsError;
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        match s {
+            "create" => Ok(Self::Create),
+            "write" => Ok(Self::Write),
+            "mkdir" => Ok(Self::Mkdir),
+            "move" => Ok(Self::Move),
+            "delete" => Ok(Self::Delete),
+            "restore" => Ok(Self::Restore),
+            "commit" => Ok(Self::Commit),
+            "undo" => Ok(Self::Undo),
+            other => Err(crate::error::FsError::new(
+                crate::error::ErrorCode::Internal,
+                format!("unknown op kind from database: {other:?}"),
+            )),
         }
     }
 }
@@ -296,6 +491,35 @@ impl OpEntry {
             .get(Self::FINGERPRINT_KEY)
             .and_then(serde_json::Value::as_str)
     }
+
+    /// 全字段构造。
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        log_id: Uuid,
+        workspace_id: Uuid,
+        node_id: Option<Uuid>,
+        op: OpKind,
+        actor: Option<String>,
+        idempotency_key: Option<String>,
+        from_revision_id: Option<Uuid>,
+        to_revision_id: Option<Uuid>,
+        detail: serde_json::Value,
+        created_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            log_id,
+            workspace_id,
+            node_id,
+            op,
+            actor,
+            idempotency_key,
+            from_revision_id,
+            to_revision_id,
+            detail,
+            created_at,
+        }
+    }
 }
 
 /// op_log 查询过滤器。
@@ -310,6 +534,42 @@ pub struct OpFilter {
     pub actor: Option<String>,
     /// 返回条数上限。
     pub limit: Option<u32>,
+}
+
+impl OpFilter {
+    /// 空过滤器。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 按节点过滤。
+    #[must_use]
+    pub fn with_node(mut self, id: Uuid) -> Self {
+        self.node_id = Some(id);
+        self
+    }
+
+    /// 按操作种类过滤。
+    #[must_use]
+    pub fn with_op(mut self, op: OpKind) -> Self {
+        self.op = Some(op);
+        self
+    }
+
+    /// 按操作者过滤。
+    #[must_use]
+    pub fn with_actor(mut self, actor: impl Into<String>) -> Self {
+        self.actor = Some(actor.into());
+        self
+    }
+
+    /// 返回条数上限。
+    #[must_use]
+    pub fn with_limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
 }
 
 /// 操作者身份（写入 `revisions.actor` / `op_log.actor`）。
@@ -430,7 +690,9 @@ pub struct NodeEntry {
     pub path: WorkspacePath,
 }
 
-/// `grep` 命中（file 级；行级细化在 core 的 L1 完成，见设计文档 §7 grep 语义）。
+/// `grep` 命中。**行级粒度**（行号从 1 起）；file 级命中见 [`NodeEntry`]（adapter 的
+/// SQL 下推只到「哪些文件命中」，行号由 core 在读到 inline 内容后计算——见
+/// 设计文档 §7 grep 语义）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct GrepHit {
@@ -440,6 +702,26 @@ pub struct GrepHit {
     pub line_number: u64,
     /// 命中行内容。
     pub line: String,
+}
+
+impl NodeEntry {
+    /// 全字段构造。
+    #[must_use]
+    pub fn new(node: Node, path: WorkspacePath) -> Self {
+        Self { node, path }
+    }
+}
+
+impl GrepHit {
+    /// 全字段构造。
+    #[must_use]
+    pub fn new(node: Node, line_number: u64, line: String) -> Self {
+        Self {
+            node,
+            line_number,
+            line,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! 配置体系（anchor spec §10）。
 //!
-//! 统一 `FsConfig { db, storage, inline_threshold, limits }`。构造双通道：
-//! 代码构造（builder/new）或 env 注入（`HOLTFS_DATABASE_URL`、`HOLTFS_S3_*`）。
+//! 统一 `FsConfig { db, storage, inline_threshold, limits }`。本阶段只提供代码构造
+//! （builder）；env 注入（`HOLTFS_DATABASE_URL`、`HOLTFS_S3_*`）随 facade/CLI 落地（P2）。
 
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ pub struct FsConfig {
 }
 
 /// DB 配置。
-#[derive(Clone, Debug, Serialize, Deserialize, TypedBuilder)]
+#[derive(Clone, Serialize, Deserialize, TypedBuilder)]
 #[non_exhaustive]
 pub struct DbConfig {
     /// 连接串（postgres:// 或 sqlite 路径/`:memory:`）。
@@ -37,6 +37,32 @@ pub struct DbConfig {
     /// 连接池大小。
     #[builder(default = 10)]
     pub pool_size: u32,
+}
+
+impl std::fmt::Debug for DbConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 连接串可能含 postgres://user:password@host/db，Debug 必须脱敏 userinfo。
+        let redacted_url = redact_url_userinfo(&self.url);
+        f.debug_struct("DbConfig")
+            .field("url", &redacted_url)
+            .field("schema", &self.schema)
+            .field("pool_size", &self.pool_size)
+            .finish()
+    }
+}
+
+/// 脱敏 URL 的 userinfo 部分（`scheme://user:pass@host/...` → `scheme://user:***@host/...`）。
+fn redact_url_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let Some(at) = rest.find('@') else {
+        return url.to_string();
+    };
+    let userinfo = &rest[..at];
+    let user = userinfo.split(':').next().unwrap_or("");
+    format!("{}://{}:***@{}", &url[..scheme_end], user, &rest[at + 1..])
 }
 
 /// 对象存储配置。
@@ -153,6 +179,26 @@ mod tests {
             "secret leaked in Debug: {dbg}"
         );
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn db_config_debug_redacts_password() {
+        let cfg = DbConfig::builder()
+            .url("postgres://holtfs:s3cret-pw@db.internal:5432/app")
+            .build();
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("s3cret-pw"),
+            "db password leaked in Debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("holtfs:***@db.internal"),
+            "should keep user+host: {dbg}"
+        );
+
+        // 无凭证的 URL 原样输出
+        let plain = DbConfig::builder().url("sqlite::memory:").build();
+        assert!(format!("{plain:?}").contains("sqlite::memory:"));
     }
 
     #[test]

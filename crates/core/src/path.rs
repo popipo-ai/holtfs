@@ -52,7 +52,7 @@ impl WorkspacePath {
             return Err(Self::reject(
                 input,
                 "path has a trailing `/`",
-                "drop the trailing slash: `/a/b/`, not `/a/b/`",
+                "drop the trailing slash: use `/a/b`, not `/a/b/`",
             ));
         }
         if input != "/" {
@@ -72,10 +72,12 @@ impl WorkspacePath {
                          calling",
                     ));
                 }
-                if seg.len() > MAX_SEGMENT_LEN {
+                // 契约 CHECK 用 length(name)（字符数），此处用 chars().count() 对齐——
+                // 100 字符的 CJK 名（300 字节）在两侧都应合法。
+                if seg.chars().count() > MAX_SEGMENT_LEN {
                     return Err(Self::reject(
                         input,
-                        format!("segment exceeds {MAX_SEGMENT_LEN} bytes"),
+                        format!("segment exceeds {MAX_SEGMENT_LEN} characters"),
                         "shorten the file or directory name",
                     ));
                 }
@@ -143,7 +145,8 @@ impl WorkspacePath {
             || segment == ".."
             || segment.contains('/')
             || segment.contains('\0')
-            || segment.len() > MAX_SEGMENT_LEN
+            || segment.chars().count() > MAX_SEGMENT_LEN
+        // 与契约 length(name) 对齐（字符数）
         {
             return Err(FsError::new(
                 ErrorCode::InvalidPath,
@@ -299,5 +302,51 @@ mod tests {
         let line = err.to_json_line();
         assert!(line.contains("\"invalid_path\""));
         assert!(line.contains("\"hint\""));
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    // 路径边界是安全边界（路径穿越零容忍）——用 proptest 钉住不变量而非枚举用例。
+    proptest! {
+        /// 接受 ⇒ 全部规范不变量成立。
+        #[test]
+        fn accepted_paths_are_canonical(
+            segments in proptest::collection::vec(
+                "[a-zA-Z0-9][a-zA-Z0-9._-]{0,20}", 1..5
+            )
+        ) {
+            let input = format!("/{}", segments.join("/"));
+            let p = WorkspacePath::new(&input).expect("canonical input must parse");
+            // 不变量：以 / 开头、无空段、无 . 或 ..、无 NUL、不以 / 结尾
+            let s = p.as_str();
+            prop_assert!(s.starts_with('/'));
+            prop_assert!(!s.ends_with('/') || s == "/");
+            prop_assert!(s.split('/').skip(1).all(|seg| !seg.is_empty() && seg != "." && seg != ".."));
+            prop_assert!(!s.contains('\0'));
+            prop_assert!(s.split('/').skip(1).all(|seg| seg.chars().count() <= MAX_SEGMENT_LEN));
+            // serde 往返保持值
+            let json = serde_json::to_string(&p).unwrap();
+            let back: WorkspacePath = serde_json::from_str(&json).unwrap();
+            prop_assert_eq!(back, p);
+        }
+
+        /// 含 `..` 或 `.` 段的输入一律拒绝。
+        #[test]
+        fn dot_segments_always_rejected(
+            before in proptest::collection::vec("[a-z]{1,5}", 0..3),
+            dot in proptest::sample::select(vec![".", ".."]),
+            after in proptest::collection::vec("[a-z]{1,5}", 0..3),
+        ) {
+            let mut segs = before.clone();
+            segs.push(dot.to_string());
+            segs.extend(after);
+            let input = format!("/{}", segs.join("/"));
+            prop_assert!(WorkspacePath::new(&input).is_err(), "must reject {input:?}");
+        }
     }
 }

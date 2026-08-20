@@ -21,35 +21,10 @@ use uuid::Uuid;
 use crate::{
     error::FsError,
     path::WorkspacePath,
-    types::{GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpEntry, OpFilter, Revision},
+    types::{
+        Dialect, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpEntry, OpFilter, Revision,
+    },
 };
-
-/// 数据库方言（用于 `dialect_mismatch` 错误的双方方言名）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Dialect {
-    /// PostgreSQL（契约要求 ≥ 15）。
-    Postgres,
-    /// SQLite。
-    Sqlite,
-}
-
-impl Dialect {
-    /// 方言的稳定名称。
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Postgres => "postgres",
-            Self::Sqlite => "sqlite",
-        }
-    }
-}
-
-impl std::fmt::Display for Dialect {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// 数据库 adapter：文件树、revision、op log 的语义操作端口。
 ///
@@ -123,6 +98,11 @@ pub trait DbAdapter: Send + Sync {
     async fn restore(&self, node: Uuid, ctx: crate::types::OpCtx<'_>) -> Result<(), FsError>;
 
     /// 子树 glob 检索（`under: None` 表示整个 workspace）。
+    ///
+    /// **glob 语法约定**（两侧方言必须一致）：`*` 匹配任意段内字符（不含 `/`），
+    /// `**` 匹配任意字符（含 `/`），`?` 匹配单个段内字符；其余字符为字面量。
+    /// core 负责把 glob 翻译成方言 SQL（PG `LIKE`/SQLite `LIKE` 带 `ESCAPE`），
+    /// 参数化绑定，不字符串拼接。
     async fn find(
         &self,
         ws: Uuid,
@@ -130,12 +110,14 @@ pub trait DbAdapter: Send + Sync {
         glob: &str,
     ) -> Result<Vec<NodeEntry>, FsError>;
 
-    /// 大小写敏感的子串匹配（双方言一致语义：PG `position()` / SQLite `instr()`）。
+    /// 子串匹配（双方言一致语义：PG `position()` / SQLite `instr()`）。
+    /// `ignore_case=true` 时两侧都用 `LOWER()` 包裹（`grep -i` 的下推，设计文档 §7）。
     async fn grep(
         &self,
         ws: Uuid,
         under: Option<Uuid>,
         pattern: &str,
+        ignore_case: bool,
     ) -> Result<Vec<GrepHit>, FsError>;
 
     /// 查询操作日志。
@@ -196,5 +178,7 @@ const _: fn() = || {
     assert_obj_safe::<dyn StorageAdapter>();
 };
 
+// 这两个函数体是「`Arc<dyn …>` 必须可构造」的编译期证据本身，永不调用；
+// dead_code 是有意的（AGENTS.md：allow specific lints with justification）。
 #[allow(dead_code)]
 fn _arc_dyn_compiles(_: Arc<dyn DbAdapter>, _: Arc<dyn StorageAdapter>) {}

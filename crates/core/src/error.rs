@@ -40,8 +40,10 @@ pub enum ErrorCode {
     QuotaExceeded,
     /// 上游 DB / 对象存储错误。
     Backend,
-    /// schema 契约版本不满足运行时下限。
-    SchemaVersion,
+    /// schema 契约缺失（未迁移且未关闭检查）。
+    SchemaMissing,
+    /// schema 契约版本低于运行时下限。
+    SchemaVersionTooOld,
     /// 未分类内部错误。
     Internal,
 }
@@ -64,7 +66,8 @@ impl ErrorCode {
             Self::IsDirectory => "is_directory",
             Self::QuotaExceeded => "quota_exceeded",
             Self::Backend => "backend",
-            Self::SchemaVersion => "schema_version",
+            Self::SchemaMissing => "schema_missing",
+            Self::SchemaVersionTooOld => "schema_version_too_old",
             Self::Internal => "internal",
         }
     }
@@ -92,7 +95,8 @@ impl fmt::Display for ErrorCode {
 /// - `hint`：自纠正提示（"use `ls /` to discover available paths"）——L2 差异化要点。
 /// - `path`：相关工作区路径（若有）。
 /// - `constraint`：被违反的 DB 约束名（若有，供宿主调试）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{code}: {message}")]
 #[non_exhaustive]
 pub struct FsError {
     /// 稳定机器码。
@@ -189,6 +193,47 @@ impl FsError {
         ))
     }
 
+    /// `conflict` 快捷构造（CAS 版本不匹配）。
+    #[must_use]
+    pub fn conflict(path: impl Into<String>, detail: impl Into<String>) -> Self {
+        let path = path.into();
+        Self::new(
+            ErrorCode::Conflict,
+            format!("version conflict on {path}: {}", detail.into()),
+        )
+        .with_path(path)
+        .with_hint("re-read the current revision and retry with the fresh base_revision_id")
+    }
+
+    /// `idempotency_conflict` 快捷构造（同键异指纹）。
+    #[must_use]
+    pub fn idempotency_conflict(key: impl Into<String>) -> Self {
+        let key = key.into();
+        Self::new(
+            ErrorCode::IdempotencyConflict,
+            format!("idempotency key reused with a different request: {key}"),
+        )
+        .with_hint(
+            "use a fresh idempotency key for a different request, or reuse the exact same one to \
+             replay",
+        )
+    }
+
+    /// `dialect_mismatch` 快捷构造（宿主事务连接方言 ≠ adapter 方言）。
+    #[must_use]
+    pub fn dialect_mismatch(expected: crate::types::Dialect, actual: &str) -> Self {
+        Self::new(
+            ErrorCode::DialectMismatch,
+            format!(
+                "dialect mismatch: expected {} connection, adapter dialect is {actual}",
+                expected.as_str()
+            ),
+        )
+        .with_hint(
+            "pass a transaction connection matching the adapter's dialect (see OpCtx::in_host_tx)",
+        )
+    }
+
     /// 序列化为单行 JSON（L2 shell 的 stderr 通道格式）。
     ///
     /// serde_json 序列化该结构保证单行（字段值内的换行会被转义）。
@@ -206,20 +251,8 @@ impl FsError {
     }
 }
 
-impl fmt::Display for FsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)?;
-        if let Some(hint) = &self.hint {
-            write!(f, " (hint: {hint})")?;
-        }
-        if let Some(path) = &self.path {
-            write!(f, " [path: {path}]")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for FsError {}
+// thiserror 提供了 Display/Error；以下是手写的 Display 细节由 `#[error(...)]` 模板表达，
+// hint/path 不进入 Display（它们属于结构化通道）。
 
 #[cfg(test)]
 mod tests {

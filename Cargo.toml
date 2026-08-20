@@ -54,6 +54,9 @@ chrono = { version = "0.4", features = ["serde"] }
 # Database (P1)
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "sqlite", "uuid", "chrono", "json", "any"] }
 
+# Testing
+proptest = "1"
+
 # Object storage (P2)
 object_store = { version = "0.12", features = ["aws", "fs"] }
 
