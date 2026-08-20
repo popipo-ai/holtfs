@@ -56,7 +56,7 @@ ShellExecution {
 2. `GrepHit` 增加绝对 `path`；SQLite/PG 在 adapter 内构造路径，六组合契约同步断言。
 3. 新增 `unsupported_syntax` 稳定错误码并更新 JSON snapshot。
 
-### Phase 3.1 — parser boundary
+### Phase 3.1 — parser boundary ✅
 
 1. `parser.rs` 封装 brush parser、word 降级与 brace 二次检测。
 2. `syntax.rs` 定义小型透明 IR；无 DB/storage 依赖。

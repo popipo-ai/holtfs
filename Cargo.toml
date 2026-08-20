@@ -69,3 +69,6 @@ object_store = { version = "0.14.1", features = ["aws", "fs"] }
 # CLI (P2)
 clap = { version = "4.6.6", features = ["derive", "env"] }
 config = { version = "0.15.25", default-features = false, features = ["yaml"] }
+
+# Restricted shell parser (P3; exact pin keeps the exhaustively matched AST stable)
+brush-parser = { version = "=0.4.0", default-features = false }
