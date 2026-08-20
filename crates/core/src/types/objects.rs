@@ -232,6 +232,7 @@ impl NewUpload {
             &self.path,
             &self.staging_key,
             &self.expected_hash,
+            self.expected_size,
             &self.mime_type,
         )
     }
@@ -256,6 +257,7 @@ fn validate_upload_fields(
     path: &WorkspacePath,
     staging_key: &str,
     expected_hash: &str,
+    expected_size: u64,
     mime_type: &str,
 ) -> Result<(), FsError> {
     if path.is_root() {
@@ -275,6 +277,12 @@ fn validate_upload_fields(
         return Err(FsError::new(
             ErrorCode::InvalidInput,
             "upload sha256 must be a lowercase 64-character hex digest",
+        ));
+    }
+    if expected_size > i64::MAX.cast_unsigned() {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            "upload size exceeds the supported i64 range",
         ));
     }
     if mime_type.is_empty() || mime_type.bytes().any(|byte| byte.is_ascii_control()) {
@@ -389,6 +397,7 @@ impl UploadRequest {
             &self.path,
             &self.staging_key,
             &self.expected_hash,
+            self.expected_size,
             &self.mime_type,
         )?;
         if self.expires_at <= self.created_at {

@@ -55,11 +55,11 @@ Exit gate：三后端跑同一 head/copy/stream/list-stream 契约；S3 在 MinI
 
 | # | Deliverable | Lands in |
 |---|---|---|
-| 2.2.1 | SQLite 状态机：`BEGIN IMMEDIATE` 锁 session/workspace；commit 逐 ordinal 复用 P1 写机制的 savepoint，任一失败全回滚 | `holtfs-db/src/sqlite.rs` |
-| 2.2.2 | PostgreSQL 状态机：session row `FOR UPDATE` + workspace advisory lock；与 SQLite 同一转换/错误/重放语义 | `holtfs-db/src/postgres.rs` |
-| 2.2.3 | commit 每个 staged op 使用稳定内部幂等键并写原操作 log；末尾追加一条 `commit` marker。abort/expiry 记录在 session/upload 自身，不伪造文件 op | `holtfs-db` |
-| 2.2.4 | upload finalize 与 upload status/result 在同一 DB 事务；并发 finalize 恰一执行、其余返回首次结果 | `holtfs-db` |
-| 2.2.5 | 候选 key 引用查询覆盖 committed revision、open staged op、pending upload、未过期 lease；全部参数化绑定、固定批大小 | `holtfs-db` |
+| 2.2.1 ✅ | SQLite 状态机：`BEGIN IMMEDIATE` 锁 session/workspace；commit 逐 ordinal 复用 P1 写机制的 savepoint，任一失败全回滚 | `holtfs-db/src/sqlite.rs` |
+| 2.2.2 ✅ | PostgreSQL 状态机：session row `FOR UPDATE` + workspace advisory lock；与 SQLite 同一转换/错误/重放语义 | `holtfs-db/src/postgres.rs` |
+| 2.2.3 ✅ | commit 每个 staged op 使用稳定内部幂等键并写原操作 log；末尾追加一条 `commit` marker。abort/expiry 记录在 session/upload 自身，不伪造文件 op | `holtfs-db` |
+| 2.2.4 ✅ | upload finalize 与 upload status/result 在同一 DB 事务；并发 finalize 恰一执行、其余返回首次结果 | `holtfs-db` |
+| 2.2.5 ✅ | 候选 key 引用查询覆盖 committed revision、open staged op、pending upload、未过期 lease；全部参数化绑定、固定批大小 | `holtfs-db` |
 
 Exit gate：staged 新节点在 commit 前不可见；多 op 中任一 CAS/路径/配额失败时 nodes/revisions/op_log 零部分提交且 session 仍 open；commit/abort/finalize 幂等；双方言共用同一行为测试函数。
 

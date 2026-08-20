@@ -3,7 +3,7 @@
 //! 约束（契约 §5 / AGENTS.md 规则 3、4）：
 //! - 不含迁移逻辑——假设契约已满足（PG ≥ 15，`NULLS NOT DISTINCT`），永不执行 DDL；
 //! - 全异步（sqlx `PgPool`，无 `block_on`）；
-//! - 写方法单事务原子性：幂等指纹检查 → 数据变更 → op log 写入，同一事务；
+//! - 单 op 写入与 staging/upload 终态转换均保持各自的事务原子性；
 //! - `OpCtx.tx` 为 `Some` 时加入宿主事务（downcast 到 `PgConnection`， 方言不匹配返回
 //!   `dialect_mismatch`）。
 //!
@@ -19,13 +19,14 @@ use std::{
 
 use async_trait::async_trait;
 use holtfs_core::{
-    ContentOwnership, DbAdapter, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit, IntegrityStatus,
-    NewRevision, Node, NodeEntry, NodeKind, OpCtx, OpEntry, OpFilter, OpKind, Revision,
-    RevisionContent, RevisionStatus, Storage, WorkspacePath, validate_name_glob,
-    validate_schema_name,
+    Actor, ContentOwnership, DbAdapter, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit,
+    IntegrityStatus, NewRevision, NewUpload, Node, NodeEntry, NodeKind, ObjectLease, OpCtx,
+    OpEntry, OpFilter, OpKind, Revision, RevisionContent, RevisionStatus, StagedCommit, StagedOp,
+    StagedOpRecord, StagingSessionInfo, StagingStatus, Storage, UploadCommit, UploadRequest,
+    UploadStatus, WorkspacePath, validate_name_glob, validate_schema_name,
 };
 use sqlx::{
-    Connection as _, Row as _,
+    Connection as _, Postgres, QueryBuilder, Row as _,
     pool::PoolConnection,
     postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow},
 };
@@ -422,6 +423,183 @@ fn row_to_opentry(r: &PgRow) -> Result<OpEntry, FsError> {
     ))
 }
 
+fn decode_postgres_json<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+    field: &str,
+) -> Result<T, FsError> {
+    serde_json::from_value(value).map_err(|error| {
+        FsError::new(
+            ErrorCode::Internal,
+            format!("invalid {field} JSON in database: {error}"),
+        )
+    })
+}
+
+fn row_to_staging_session(row: &PgRow) -> Result<StagingSessionInfo, FsError> {
+    let result = row
+        .try_get::<Option<serde_json::Value>, _>("result")
+        .map_err(|error| map_db_err("read staging result", &error))?
+        .map(|value| decode_postgres_json::<StagedCommit>(value, "staging result"))
+        .transpose()?;
+    let mut session = StagingSessionInfo::builder()
+        .id(row
+            .try_get("id")
+            .map_err(|error| map_db_err("read staging id", &error))?)
+        .workspace_id(
+            row.try_get("workspace_id")
+                .map_err(|error| map_db_err("read staging workspace", &error))?,
+        )
+        .status(StagingStatus::try_from(
+            row.try_get::<String, _>("status")
+                .map_err(|error| map_db_err("read staging status", &error))?
+                .as_str(),
+        )?)
+        .request_fingerprint(
+            row.try_get("request_fingerprint")
+                .map_err(|error| map_db_err("read staging fingerprint", &error))?,
+        )
+        .expires_at(
+            row.try_get("expires_at")
+                .map_err(|error| map_db_err("read staging expiry", &error))?,
+        )
+        .created_at(
+            row.try_get("created_at")
+                .map_err(|error| map_db_err("read staging creation", &error))?,
+        )
+        .build();
+    session.actor = row
+        .try_get::<Option<String>, _>("actor")
+        .map_err(|error| map_db_err("read staging actor", &error))?
+        .map(Actor::raw);
+    session.idempotency_key = row
+        .try_get("idempotency_key")
+        .map_err(|error| map_db_err("read staging idempotency key", &error))?;
+    session.result = result;
+    session.finalized_at = row
+        .try_get("finalized_at")
+        .map_err(|error| map_db_err("read staging finalized time", &error))?;
+    session.validate()?;
+    Ok(session)
+}
+
+fn row_to_staged_op(row: &PgRow) -> Result<StagedOpRecord, FsError> {
+    let payload = row
+        .try_get::<serde_json::Value, _>("payload")
+        .map_err(|error| map_db_err("read staged payload", &error))?;
+    let mut record = StagedOpRecord::builder()
+        .op_id(
+            row.try_get("op_id")
+                .map_err(|error| map_db_err("read staged op id", &error))?,
+        )
+        .session_id(
+            row.try_get("session_id")
+                .map_err(|error| map_db_err("read staged session id", &error))?,
+        )
+        .ordinal(
+            row.try_get::<i64, _>("ordinal")
+                .map_err(|error| map_db_err("read staged ordinal", &error))?
+                .try_into()
+                .map_err(|error| {
+                    FsError::new(
+                        ErrorCode::Internal,
+                        format!("invalid staged ordinal in database: {error}"),
+                    )
+                })?,
+        )
+        .operation(decode_postgres_json(payload, "staged payload")?)
+        .request_fingerprint(
+            row.try_get("request_fingerprint")
+                .map_err(|error| map_db_err("read staged fingerprint", &error))?,
+        )
+        .created_at(
+            row.try_get("created_at")
+                .map_err(|error| map_db_err("read staged creation", &error))?,
+        )
+        .build();
+    record.content_key = row
+        .try_get("content_key")
+        .map_err(|error| map_db_err("read staged content key", &error))?;
+    record.validate()?;
+    Ok(record)
+}
+
+fn row_to_upload_request(row: &PgRow) -> Result<UploadRequest, FsError> {
+    let result = row
+        .try_get::<Option<serde_json::Value>, _>("result")
+        .map_err(|error| map_db_err("read upload result", &error))?
+        .map(|value| decode_postgres_json::<UploadCommit>(value, "upload result"))
+        .transpose()?;
+    let expected_size = row
+        .try_get::<i64, _>("expected_size")
+        .map_err(|error| map_db_err("read upload size", &error))?
+        .try_into()
+        .map_err(|error| {
+            FsError::new(
+                ErrorCode::Internal,
+                format!("invalid upload size in database: {error}"),
+            )
+        })?;
+    let path: String = row
+        .try_get("path")
+        .map_err(|error| map_db_err("read upload path", &error))?;
+    let mut request = UploadRequest::builder()
+        .id(row
+            .try_get("id")
+            .map_err(|error| map_db_err("read upload id", &error))?)
+        .workspace_id(
+            row.try_get("workspace_id")
+                .map_err(|error| map_db_err("read upload workspace", &error))?,
+        )
+        .path(WorkspacePath::new(&path)?)
+        .staging_key(
+            row.try_get("staging_key")
+                .map_err(|error| map_db_err("read upload staging key", &error))?,
+        )
+        .expected_hash(
+            row.try_get("expected_hash")
+                .map_err(|error| map_db_err("read upload hash", &error))?,
+        )
+        .expected_size(expected_size)
+        .mime_type(
+            row.try_get("mime_type")
+                .map_err(|error| map_db_err("read upload MIME", &error))?,
+        )
+        .status(UploadStatus::try_from(
+            row.try_get::<String, _>("status")
+                .map_err(|error| map_db_err("read upload status", &error))?
+                .as_str(),
+        )?)
+        .request_fingerprint(
+            row.try_get("request_fingerprint")
+                .map_err(|error| map_db_err("read upload fingerprint", &error))?,
+        )
+        .expires_at(
+            row.try_get("expires_at")
+                .map_err(|error| map_db_err("read upload expiry", &error))?,
+        )
+        .created_at(
+            row.try_get("created_at")
+                .map_err(|error| map_db_err("read upload creation", &error))?,
+        )
+        .build();
+    request.base_revision_id = row
+        .try_get("base_revision_id")
+        .map_err(|error| map_db_err("read upload base revision", &error))?;
+    request.actor = row
+        .try_get::<Option<String>, _>("actor")
+        .map_err(|error| map_db_err("read upload actor", &error))?
+        .map(Actor::raw);
+    request.idempotency_key = row
+        .try_get("idempotency_key")
+        .map_err(|error| map_db_err("read upload idempotency key", &error))?;
+    request.result = result;
+    request.finalized_at = row
+        .try_get("finalized_at")
+        .map_err(|error| map_db_err("read upload finalized time", &error))?;
+    request.validate()?;
+    Ok(request)
+}
+
 // ---------- 写路径辅助 ----------
 
 fn fingerprint(pairs: &[(&str, &str)]) -> String {
@@ -537,8 +715,9 @@ async fn log_op(
 
 // ---------- DbAdapter 实现 ----------
 
-// 与 SQLite 实现同构；差异仅在方言层（占位符/原生类型/position()/RETURNING）。
-// 行数超过 100 是 15 个 trait 方法各自带完整事务/幂等/op log 所致。
+// 与 SQLite 实现同构；差异仅在方言层（占位符/原生类型/锁/RETURNING）。
+// impl 覆盖 P1 文件树语义与 P2 状态机；每个方法都显式展示自己的事务、锁、
+// 幂等和 op-log 边界，拆成多个同 trait impl 不被 Rust 允许，故允许 too_many_lines。
 #[allow(clippy::too_many_lines)]
 #[async_trait]
 impl DbAdapter for PostgresAdapter {
@@ -1275,6 +1454,710 @@ impl DbAdapter for PostgresAdapter {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn begin_staging(
+        &self,
+        ws: Uuid,
+        expires_at: chrono::DateTime<chrono::Utc>,
+        ctx: OpCtx<'_>,
+    ) -> Result<StagingSessionInfo, FsError> {
+        if expires_at <= chrono::Utc::now() {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                "staging expiry must be in the future",
+            ));
+        }
+        let request_fingerprint = serde_json::json!({
+            "expires_at": expires_at,
+            "workspace": ws,
+        })
+        .to_string();
+        let table = self.t("staging_sessions");
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
+        if let Some(key) = ctx.idempotency_key.as_deref() {
+            if let Some(row) = sqlx::query(&format!(
+                "SELECT * FROM {table} WHERE workspace_id=$1 AND idempotency_key=$2 FOR UPDATE"
+            ))
+            .bind(ws)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("replay begin staging", &error))?
+            {
+                let session = row_to_staging_session(&row)?;
+                if session.request_fingerprint != request_fingerprint {
+                    return Err(FsError::idempotency_conflict(key));
+                }
+                tx.commit().await?;
+                return Ok(session);
+            }
+        }
+        let id = Uuid::now_v7();
+        let row = sqlx::query(&format!(
+            "INSERT INTO {table}
+             (id,workspace_id,status,actor,idempotency_key,request_fingerprint,expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *"
+        ))
+        .bind(id)
+        .bind(ws)
+        .bind(StagingStatus::Open.as_str())
+        .bind(ctx.actor.as_str())
+        .bind(ctx.idempotency_key.as_deref())
+        .bind(&request_fingerprint)
+        .bind(expires_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| map_db_err("begin staging", &error))?;
+        let session = row_to_staging_session(&row)?;
+        tx.commit().await?;
+        Ok(session)
+    }
+
+    async fn get_staging(
+        &self,
+        session: Uuid,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<StagingSessionInfo, FsError> {
+        let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
+        let row = sqlx::query(&format!(
+            "SELECT * FROM {} WHERE id=$1",
+            self.t("staging_sessions")
+        ))
+        .bind(session)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| map_db_err("get staging session", &error))?
+        .ok_or_else(|| FsError::not_found(format!("staging session {session}")))?;
+        row_to_staging_session(&row)
+    }
+
+    async fn append_staged(
+        &self,
+        session: Uuid,
+        op_id: Uuid,
+        operation: StagedOp,
+        ctx: OpCtx<'_>,
+    ) -> Result<StagedOpRecord, FsError> {
+        operation.validate()?;
+        let fingerprint = operation.request_fingerprint();
+        let sessions = self.t("staging_sessions");
+        let operations = self.t("staged_ops");
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let session_row = sqlx::query(&format!("SELECT * FROM {sessions} WHERE id=$1 FOR UPDATE"))
+            .bind(session)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("lock staging session for append", &error))?
+            .ok_or_else(|| FsError::not_found(format!("staging session {session}")))?;
+        let session_info = row_to_staging_session(&session_row)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("staged-op:{op_id}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("lock staged operation id", &error))?;
+
+        if let Some(row) = sqlx::query(&format!("SELECT * FROM {operations} WHERE op_id=$1"))
+            .bind(op_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("replay staged operation", &error))?
+        {
+            let record = row_to_staged_op(&row)?;
+            if record.session_id != session || record.request_fingerprint != fingerprint {
+                return Err(FsError::idempotency_conflict(op_id.to_string()));
+            }
+            tx.commit().await?;
+            return Ok(record);
+        }
+        if session_info.status != StagingStatus::Open {
+            return Err(FsError::new(
+                ErrorCode::Conflict,
+                format!("staging session {session} is {}", session_info.status),
+            )
+            .with_hint("terminal staging sessions are immutable"));
+        }
+        if session_info.expires_at <= chrono::Utc::now() {
+            return Err(FsError::new(
+                ErrorCode::Conflict,
+                format!("staging session {session} has expired"),
+            )
+            .with_hint("expire or abort the session before starting a replacement"));
+        }
+        let ordinal: i64 = sqlx::query_scalar(&format!(
+            "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM {operations} WHERE session_id=$1"
+        ))
+        .bind(session)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| map_db_err("allocate staged ordinal", &error))?;
+        let payload = serde_json::to_value(&operation).map_err(|error| {
+            FsError::new(
+                ErrorCode::Internal,
+                format!("serialize staged operation: {error}"),
+            )
+        })?;
+        let row = sqlx::query(&format!(
+            "INSERT INTO {operations}
+             (op_id,session_id,ordinal,op,payload,content_key,request_fingerprint)
+             VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *"
+        ))
+        .bind(op_id)
+        .bind(session)
+        .bind(ordinal)
+        .bind(operation.kind().as_str())
+        .bind(payload)
+        .bind(operation.content_key())
+        .bind(&fingerprint)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| map_db_err("append staged operation", &error))?;
+        let record = row_to_staged_op(&row)?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn commit_staged(&self, session: Uuid, ctx: OpCtx<'_>) -> Result<StagedCommit, FsError> {
+        let actor = ctx.actor;
+        let sessions = self.t("staging_sessions");
+        let operations = self.t("staged_ops");
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let session_row = sqlx::query(&format!("SELECT * FROM {sessions} WHERE id=$1 FOR UPDATE"))
+            .bind(session)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("lock staging session for commit", &error))?
+            .ok_or_else(|| FsError::not_found(format!("staging session {session}")))?;
+        let session_info = row_to_staging_session(&session_row)?;
+        if session_info.status == StagingStatus::Committed {
+            let result = session_info.result.ok_or_else(|| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    "committed staging session has no result",
+                )
+            })?;
+            tx.commit().await?;
+            return Ok(result);
+        }
+        if session_info.status != StagingStatus::Open {
+            return Err(FsError::new(
+                ErrorCode::Conflict,
+                format!("staging session {session} is {}", session_info.status),
+            )
+            .with_hint("terminal staging sessions are immutable"));
+        }
+        if session_info.expires_at <= chrono::Utc::now() {
+            return Err(FsError::new(
+                ErrorCode::Conflict,
+                format!("staging session {session} has expired"),
+            )
+            .with_hint("expire the session; expired sessions cannot be committed"));
+        }
+        lock_postgres_workspace_tree(&mut tx, session_info.workspace_id).await?;
+        let rows = sqlx::query(&format!(
+            "SELECT * FROM {operations} WHERE session_id=$1 ORDER BY ordinal, op_id"
+        ))
+        .bind(session)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| map_db_err("read staged operations for commit", &error))?;
+        let mut results = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let record = row_to_staged_op(row)?;
+            let connection: &mut sqlx::postgres::PgConnection = &mut tx;
+            results.push(
+                crate::staging::apply_staged_operation(
+                    self,
+                    session_info.workspace_id,
+                    &actor,
+                    &record,
+                    connection,
+                )
+                .await?,
+            );
+        }
+        let committed_at = chrono::Utc::now();
+        let result = StagedCommit::new(session, results, committed_at);
+        log_op(
+            &mut tx,
+            session_info.workspace_id,
+            None,
+            OpKind::Commit.as_str(),
+            actor.as_str(),
+            None,
+            None,
+            None,
+            serde_json::json!({ "session_id": session, "result": &result }),
+            &self.schema,
+        )
+        .await?;
+        sqlx::query(&format!(
+            "UPDATE {sessions}
+             SET status='committed', result=$1, finalized_at=$2
+             WHERE id=$3 AND status='open'"
+        ))
+        .bind(serde_json::to_value(&result).map_err(|error| {
+            FsError::new(
+                ErrorCode::Internal,
+                format!("serialize staged commit result: {error}"),
+            )
+        })?)
+        .bind(committed_at)
+        .bind(session)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| map_db_err("commit staging session", &error))?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn abort_staged(&self, session: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError> {
+        let table = self.t("staging_sessions");
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let row = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+            .bind(session)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("lock staging session for abort", &error))?
+            .ok_or_else(|| FsError::not_found(format!("staging session {session}")))?;
+        let info = row_to_staging_session(&row)?;
+        match info.status {
+            StagingStatus::Aborted => {}
+            StagingStatus::Committed => {
+                return Err(FsError::new(
+                    ErrorCode::Conflict,
+                    "a committed staging session cannot be aborted",
+                ));
+            }
+            StagingStatus::Open => {
+                sqlx::query(&format!(
+                    "UPDATE {table} SET status='aborted', finalized_at=now()
+                     WHERE id=$1 AND status='open'"
+                ))
+                .bind(session)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| map_db_err("abort staging session", &error))?;
+            }
+        }
+        tx.commit().await
+    }
+
+    async fn expire_staging(
+        &self,
+        session: Uuid,
+        now: chrono::DateTime<chrono::Utc>,
+        ctx: OpCtx<'_>,
+    ) -> Result<(), FsError> {
+        let table = self.t("staging_sessions");
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let row = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+            .bind(session)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("lock staging session for expiry", &error))?
+            .ok_or_else(|| FsError::not_found(format!("staging session {session}")))?;
+        let info = row_to_staging_session(&row)?;
+        match info.status {
+            StagingStatus::Aborted => {}
+            StagingStatus::Committed => {
+                return Err(FsError::new(
+                    ErrorCode::Conflict,
+                    "a committed staging session cannot expire",
+                ));
+            }
+            StagingStatus::Open if info.expires_at > now => {
+                return Err(FsError::new(
+                    ErrorCode::Conflict,
+                    "staging session has not reached its expiry deadline",
+                ));
+            }
+            StagingStatus::Open => {
+                sqlx::query(&format!(
+                    "UPDATE {table} SET status='aborted', finalized_at=$1
+                     WHERE id=$2 AND status='open'"
+                ))
+                .bind(now)
+                .bind(session)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| map_db_err("expire staging session", &error))?;
+            }
+        }
+        tx.commit().await
+    }
+
+    async fn create_upload(
+        &self,
+        upload: NewUpload,
+        ctx: OpCtx<'_>,
+    ) -> Result<UploadRequest, FsError> {
+        upload.validate()?;
+        if upload.expires_at <= chrono::Utc::now() {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                "upload expiry must be in the future",
+            ));
+        }
+        let fingerprint = upload.request_fingerprint();
+        let table = self.t("upload_requests");
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        lock_postgres_idempotency(&mut tx, upload.workspace_id, ctx.idempotency_key.as_deref())
+            .await?;
+        if let Some(key) = ctx.idempotency_key.as_deref() {
+            if let Some(row) = sqlx::query(&format!(
+                "SELECT * FROM {table} WHERE workspace_id=$1 AND idempotency_key=$2 FOR UPDATE"
+            ))
+            .bind(upload.workspace_id)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("replay upload request", &error))?
+            {
+                let request = row_to_upload_request(&row)?;
+                if request.request_fingerprint != fingerprint {
+                    return Err(FsError::idempotency_conflict(key));
+                }
+                tx.commit().await?;
+                return Ok(request);
+            }
+        }
+        if let Some(row) = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+            .bind(upload.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("replay upload id", &error))?
+        {
+            let request = row_to_upload_request(&row)?;
+            if request.request_fingerprint != fingerprint {
+                return Err(FsError::idempotency_conflict(upload.id.to_string()));
+            }
+            tx.commit().await?;
+            return Ok(request);
+        }
+        let row = sqlx::query(&format!(
+            "INSERT INTO {table}
+             (id,workspace_id,path,staging_key,expected_hash,expected_size,mime_type,
+              base_revision_id,status,actor,idempotency_key,request_fingerprint,expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *"
+        ))
+        .bind(upload.id)
+        .bind(upload.workspace_id)
+        .bind(upload.path.as_str())
+        .bind(&upload.staging_key)
+        .bind(&upload.expected_hash)
+        .bind(i64::try_from(upload.expected_size).map_err(|error| {
+            FsError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid upload size: {error}"),
+            )
+        })?)
+        .bind(&upload.mime_type)
+        .bind(upload.base_revision_id)
+        .bind(UploadStatus::Pending.as_str())
+        .bind(ctx.actor.as_str())
+        .bind(ctx.idempotency_key.as_deref())
+        .bind(&fingerprint)
+        .bind(upload.expires_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| map_db_err("create upload request", &error))?;
+        let request = row_to_upload_request(&row)?;
+        tx.commit().await?;
+        Ok(request)
+    }
+
+    async fn get_upload(&self, upload: Uuid, ctx: DbReadCtx<'_>) -> Result<UploadRequest, FsError> {
+        let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
+        let row = sqlx::query(&format!(
+            "SELECT * FROM {} WHERE id=$1",
+            self.t("upload_requests")
+        ))
+        .bind(upload)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| map_db_err("get upload request", &error))?
+        .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
+        row_to_upload_request(&row)
+    }
+
+    async fn commit_upload(
+        &self,
+        upload: Uuid,
+        revision: NewRevision,
+        ctx: OpCtx<'_>,
+    ) -> Result<UploadCommit, FsError> {
+        let actor = ctx.actor;
+        let table = self.t("upload_requests");
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let row = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+            .bind(upload)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("lock upload request for commit", &error))?
+            .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
+        let request = row_to_upload_request(&row)?;
+        if request.status == UploadStatus::Committed {
+            let result = request.result.ok_or_else(|| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    "committed upload request has no result",
+                )
+            })?;
+            tx.commit().await?;
+            return Ok(result);
+        }
+        if request.status != UploadStatus::Pending {
+            return Err(FsError::new(
+                ErrorCode::Conflict,
+                format!("upload request {upload} is {}", request.status),
+            ));
+        }
+        if request.expires_at <= chrono::Utc::now() {
+            return Err(FsError::new(
+                ErrorCode::Conflict,
+                format!("upload request {upload} has expired"),
+            ));
+        }
+        crate::staging::validate_upload_revision(&request, &revision)?;
+        lock_postgres_workspace_tree(&mut tx, request.workspace_id).await?;
+        let connection: &mut sqlx::postgres::PgConnection = &mut tx;
+        let (node_id, revision_id) = crate::staging::apply_write(
+            self,
+            request.workspace_id,
+            &actor,
+            &request.path,
+            revision,
+            format!("upload:{upload}"),
+            connection,
+        )
+        .await?;
+        let committed_at = chrono::Utc::now();
+        let result = UploadCommit::new(upload, node_id, revision_id, committed_at);
+        sqlx::query(&format!(
+            "UPDATE {table} SET status='committed', result=$1, finalized_at=$2
+             WHERE id=$3 AND status='pending'"
+        ))
+        .bind(serde_json::to_value(&result).map_err(|error| {
+            FsError::new(
+                ErrorCode::Internal,
+                format!("serialize upload commit result: {error}"),
+            )
+        })?)
+        .bind(committed_at)
+        .bind(upload)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| map_db_err("commit upload request", &error))?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn abort_upload(&self, upload: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError> {
+        let table = self.t("upload_requests");
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let row = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+            .bind(upload)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("lock upload request for abort", &error))?
+            .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
+        let request = row_to_upload_request(&row)?;
+        match request.status {
+            UploadStatus::Aborted => {}
+            UploadStatus::Committed => {
+                return Err(FsError::new(
+                    ErrorCode::Conflict,
+                    "a committed upload request cannot be aborted",
+                ));
+            }
+            UploadStatus::Pending => {
+                sqlx::query(&format!(
+                    "UPDATE {table} SET status='aborted', finalized_at=now()
+                     WHERE id=$1 AND status='pending'"
+                ))
+                .bind(upload)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| map_db_err("abort upload request", &error))?;
+            }
+        }
+        tx.commit().await
+    }
+
+    async fn expire_upload(
+        &self,
+        upload: Uuid,
+        now: chrono::DateTime<chrono::Utc>,
+        ctx: OpCtx<'_>,
+    ) -> Result<(), FsError> {
+        let table = self.t("upload_requests");
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let row = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+            .bind(upload)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("lock upload request for expiry", &error))?
+            .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
+        let request = row_to_upload_request(&row)?;
+        match request.status {
+            UploadStatus::Aborted => {}
+            UploadStatus::Committed => {
+                return Err(FsError::new(
+                    ErrorCode::Conflict,
+                    "a committed upload request cannot expire",
+                ));
+            }
+            UploadStatus::Pending if request.expires_at > now => {
+                return Err(FsError::new(
+                    ErrorCode::Conflict,
+                    "upload request has not reached its expiry deadline",
+                ));
+            }
+            UploadStatus::Pending => {
+                sqlx::query(&format!(
+                    "UPDATE {table} SET status='aborted', finalized_at=$1
+                     WHERE id=$2 AND status='pending'"
+                ))
+                .bind(now)
+                .bind(upload)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| map_db_err("expire upload request", &error))?;
+            }
+        }
+        tx.commit().await
+    }
+
+    async fn acquire_object_lease(
+        &self,
+        lease: ObjectLease,
+        ctx: OpCtx<'_>,
+    ) -> Result<(), FsError> {
+        lease.validate()?;
+        if lease.expires_at <= chrono::Utc::now() {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                "object lease expiry must be in the future",
+            ));
+        }
+        let table = self.t("object_leases");
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("object-lease:{}", lease.id))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("lock object lease id", &error))?;
+        if let Some(row) = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1"))
+            .bind(lease.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("replay object lease", &error))?
+        {
+            let workspace_id: Uuid = row
+                .try_get("workspace_id")
+                .map_err(|error| map_db_err("read lease workspace", &error))?;
+            let content_key: String = row
+                .try_get("content_key")
+                .map_err(|error| map_db_err("read lease key", &error))?;
+            let expires_at: chrono::DateTime<chrono::Utc> = row
+                .try_get("expires_at")
+                .map_err(|error| map_db_err("read lease expiry", &error))?;
+            let created_at: chrono::DateTime<chrono::Utc> = row
+                .try_get("created_at")
+                .map_err(|error| map_db_err("read lease creation", &error))?;
+            if workspace_id != lease.workspace_id
+                || content_key != lease.content_key
+                || !crate::staging::same_database_timestamp(expires_at, lease.expires_at)
+                || !crate::staging::same_database_timestamp(created_at, lease.created_at)
+            {
+                return Err(FsError::idempotency_conflict(lease.id.to_string()));
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
+        sqlx::query(&format!(
+            "INSERT INTO {table} (id,workspace_id,content_key,expires_at,created_at)
+             VALUES ($1,$2,$3,$4,$5)"
+        ))
+        .bind(lease.id)
+        .bind(lease.workspace_id)
+        .bind(&lease.content_key)
+        .bind(lease.expires_at)
+        .bind(lease.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| map_db_err("acquire object lease", &error))?;
+        tx.commit().await
+    }
+
+    async fn release_object_lease(&self, lease: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError> {
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        sqlx::query(&format!(
+            "DELETE FROM {} WHERE id=$1",
+            self.t("object_leases")
+        ))
+        .bind(lease)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| map_db_err("release object lease", &error))?;
+        tx.commit().await
+    }
+
+    async fn referenced_object_keys(
+        &self,
+        keys: &[String],
+        now: chrono::DateTime<chrono::Utc>,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<Vec<String>, FsError> {
+        if keys.len() > crate::staging::MAX_REFERENCE_KEY_BATCH {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "object reference batch exceeds {} keys",
+                    crate::staging::MAX_REFERENCE_KEY_BATCH
+                ),
+            ));
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
+        let mut query = QueryBuilder::<Postgres>::new("WITH candidates(key) AS (");
+        query.push_values(keys, |mut row, key| {
+            row.push_bind(key);
+        });
+        query.push(format!(
+            ") SELECT DISTINCT key FROM candidates c WHERE
+             EXISTS (SELECT 1 FROM {} r
+                     WHERE r.status='committed' AND r.content_key=c.key)
+             OR EXISTS (SELECT 1 FROM {} o
+                        JOIN {} s ON s.id=o.session_id
+                        WHERE s.status='open' AND o.content_key=c.key)
+             OR EXISTS (SELECT 1 FROM {} u
+                        WHERE u.status='pending' AND u.staging_key=c.key)
+             OR EXISTS (SELECT 1 FROM {} l
+                        WHERE l.content_key=c.key AND l.expires_at > ",
+            self.t("revisions"),
+            self.t("staged_ops"),
+            self.t("staging_sessions"),
+            self.t("upload_requests"),
+            self.t("object_leases"),
+        ));
+        query.push_bind(now);
+        query.push(") ORDER BY key");
+        let rows = query
+            .build()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|error| map_db_err("query referenced object keys", &error))?;
+        rows.iter()
+            .map(|row| {
+                row.try_get("key")
+                    .map_err(|error| map_db_err("read referenced object key", &error))
+            })
+            .collect()
     }
 
     async fn find(

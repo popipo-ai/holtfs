@@ -22,6 +22,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt as _};
 use uuid::Uuid;
 
@@ -29,8 +30,9 @@ use crate::{
     error::FsError,
     path::WorkspacePath,
     types::{
-        DbReadCtx, Dialect, GrepHit, NewRevision, Node, NodeEntry, NodeKind, ObjectInfo, OpEntry,
-        OpFilter, Revision,
+        DbReadCtx, Dialect, GrepHit, NewRevision, NewUpload, Node, NodeEntry, NodeKind, ObjectInfo,
+        ObjectLease, OpEntry, OpFilter, Revision, StagedCommit, StagedOp, StagedOpRecord,
+        StagingSessionInfo, UploadCommit, UploadRequest,
     },
 };
 
@@ -129,6 +131,105 @@ pub trait DbAdapter: Send + Sync {
 
     /// 恢复软删除的节点。
     async fn restore(&self, node: Uuid, ctx: crate::types::OpCtx<'_>) -> Result<(), FsError>;
+
+    /// Create an open staging session. A repeated workspace idempotency key replays the
+    /// original session when the expiry fingerprint is identical.
+    async fn begin_staging(
+        &self,
+        ws: Uuid,
+        expires_at: DateTime<Utc>,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<StagingSessionInfo, FsError>;
+
+    /// Read a persisted staging session snapshot.
+    async fn get_staging(
+        &self,
+        session: Uuid,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<StagingSessionInfo, FsError>;
+
+    /// Append one operation to an open session, assigning the next ordinal atomically.
+    async fn append_staged(
+        &self,
+        session: Uuid,
+        op_id: Uuid,
+        operation: StagedOp,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<StagedOpRecord, FsError>;
+
+    /// Apply all staged operations in ordinal order and persist a replayable result atomically.
+    async fn commit_staged(
+        &self,
+        session: Uuid,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<StagedCommit, FsError>;
+
+    /// Abort an open staging session. Replaying an abort is a no-op.
+    async fn abort_staged(
+        &self,
+        session: Uuid,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<(), FsError>;
+
+    /// Abort a staging session only when its deadline has passed.
+    async fn expire_staging(
+        &self,
+        session: Uuid,
+        now: DateTime<Utc>,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<(), FsError>;
+
+    /// Persist a pending direct-upload request.
+    async fn create_upload(
+        &self,
+        upload: NewUpload,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<UploadRequest, FsError>;
+
+    /// Read a persisted direct-upload request snapshot.
+    async fn get_upload(&self, upload: Uuid, ctx: DbReadCtx<'_>) -> Result<UploadRequest, FsError>;
+
+    /// Commit a verified upload revision and the request result in one transaction.
+    async fn commit_upload(
+        &self,
+        upload: Uuid,
+        revision: NewRevision,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<UploadCommit, FsError>;
+
+    /// Abort a pending upload request. Replaying an abort is a no-op.
+    async fn abort_upload(&self, upload: Uuid, ctx: crate::types::OpCtx<'_>)
+    -> Result<(), FsError>;
+
+    /// Abort a pending upload request only when its deadline has passed.
+    async fn expire_upload(
+        &self,
+        upload: Uuid,
+        now: DateTime<Utc>,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<(), FsError>;
+
+    /// Persist a temporary GC-protection lease. Replaying the same lease is a no-op.
+    async fn acquire_object_lease(
+        &self,
+        lease: ObjectLease,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<(), FsError>;
+
+    /// Release a GC-protection lease. Replaying a release is a no-op.
+    async fn release_object_lease(
+        &self,
+        lease: Uuid,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<(), FsError>;
+
+    /// Return the candidate keys protected by committed/staged/upload/lease DB state.
+    async fn referenced_object_keys(
+        &self,
+        keys: &[String],
+        now: DateTime<Utc>,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<Vec<String>, FsError>;
 
     /// 子树 glob 检索（`under: None` 表示整个 workspace）。
     ///
