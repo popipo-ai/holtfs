@@ -34,7 +34,7 @@ use crate::{
 /// - 写方法（`create_node` / `write_revision` / `move_node` / `soft_delete` /
 ///   `restore`）必须在**同一个 DB 事务**内完成：幂等指纹检查（同键同指纹→返回
 ///   首次结果；同键异指纹→`idempotency_conflict`）→ 数据变更 → op log 写入；
-/// - `OpCtx.tx` 为 `Some` 时加入宿主事务（downcast 到本方言论接；方言不匹配 返回
+/// - `OpCtx.tx` 为 `Some` 时加入宿主事务（downcast 到本方言连接；方言不匹配返回
 ///   `dialect_mismatch`），为 `None` 时走自身连接池的自治事务。
 #[async_trait]
 pub trait DbAdapter: Send + Sync {

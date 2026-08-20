@@ -12,8 +12,12 @@
 | [0002](./adr/0002-direct-use-not-sync.md) | Accepted | 业务侧直接使用 HoltFS，不与外部文件系统做同步 |
 | [0003](./adr/0003-table-ownership-boundary.md) | Accepted | 表所有权边界——HoltFS 只碰 `holtfs` schema |
 | [0004](./adr/0004-shell-layer-reuse-strategy.md) | Accepted | L2 shell 层的复用策略（Rust `brush-parser` + Node just-bash `IFileSystem`） |
+| [0005](./adr/0005-adjacency-tree-immutable-revisions.md) | Accepted | 邻接树与不可变 revision 链作为权威数据模型 |
+| [0006](./adr/0006-layered-api-restricted-writes.md) | Accepted | 三层 API 与受限写操作集 |
+| [0007](./adr/0007-db-authority-external-bytes.md) | Accepted | 数据库持有权威元数据，对象存储只持有外部字节 |
+| [0008](./adr/0008-schema-contract-migration-ownership.md) | Accepted | Schema 契约独立于迁移机制 |
 
-P1 core/db/storage 已实现；PostgreSQL 17 + MinIO testcontainers 六组合契约矩阵已全部通过，实施计划状态为 Implemented。
+P0 架构决策已冻结；P1 core/db/storage 已实现。PostgreSQL 17 + MinIO testcontainers 六组合契约矩阵已全部通过，实施计划状态为 Implemented。
 
 ## Research
 

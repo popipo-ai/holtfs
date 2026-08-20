@@ -27,7 +27,9 @@ doc:
 	@RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 
 audit:
-	@cargo audit
+	@audit_db_root=$$(mktemp -d); \
+		trap 'rm -rf -- "$$audit_db_root"' EXIT; \
+		cargo audit --db "$$audit_db_root/advisory-db"
 
 deny:
 	@cargo deny check

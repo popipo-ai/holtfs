@@ -1,0 +1,7 @@
+# `rsa` is present only in Cargo.lock through sqlx's optional MySQL metadata.
+# HoltFS disables sqlx default features and enables only PostgreSQL and SQLite;
+# `cargo tree -i rsa --target all` is empty. cargo-deny checks the enabled graph
+# independently and must remain green. Remove this exception if MySQL is ever
+# enabled or when the advisory has a fixed upgrade path.
+[advisories]
+ignore = ["RUSTSEC-2023-0071"]
