@@ -20,6 +20,7 @@ holtfs-core.workspace = true
 holtfs-db.workspace = true
 holtfs-schema.workspace = true
 holtfs-storage.workspace = true
+holtfs-shell.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
 

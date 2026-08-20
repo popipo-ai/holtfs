@@ -1335,6 +1335,7 @@ dependencies = [
  "holtfs-core",
  "holtfs-db",
  "holtfs-schema",
+ "holtfs-shell",
  "holtfs-storage",
  "reqwest",
  "rusty-s3",
@@ -1419,9 +1420,13 @@ dependencies = [
 name = "holtfs-shell"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "brush-parser",
+ "bytes",
+ "chrono",
  "holtfs-core",
  "proptest",
+ "uuid",
 ]
 
 [[package]]

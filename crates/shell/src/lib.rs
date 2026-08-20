@@ -6,10 +6,16 @@
 
 #![forbid(unsafe_code)]
 
+mod commands;
+mod executor;
+mod output;
 mod parser;
+mod registry;
 mod syntax;
 
+pub use executor::{Shell, ShellExecution};
 pub use parser::parse;
+pub use registry::CommandRegistry;
 pub use syntax::{
     Chain, ConditionalPipeline, Invocation, OutputMode, OutputRedirect, Pipeline, Program,
 };

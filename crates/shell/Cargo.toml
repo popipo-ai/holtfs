@@ -9,8 +9,12 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 brush-parser.workspace = true
+bytes.workspace = true
+chrono.workspace = true
 holtfs-core.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
