@@ -10,3 +10,14 @@ homepage.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+holtfs-core.workspace = true
+async-trait.workspace = true
+sqlx.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
