@@ -22,6 +22,8 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | [feat/0002-p1-core-impl-plan](./feat/0002-p1-core-impl-plan.md) | Impl-plan | Implemented | P1 实施计划：core 类型/错误体系 → schema 迁移 → db 双方言 → storage memory/local/最小 s3 → L0/L1 + op log → 六组合契约测试矩阵，含退出判据 |
 | [feat/0003-p2-staging-cli-impl-plan](./feat/0003-p2-staging-cli-impl-plan.md) | Impl-plan | Implemented | P2 实施计划：schema v2 → staging/直传/adopt/GC → limits/facade/config → migrate/doctor/demo → 六组合收口 |
 | [feat/0004-p2-verification-plan](./feat/0004-p2-verification-plan.md) | Verification-plan | Implemented | P2 验证矩阵：升级、状态机失败窗口、对象一致性、adopt/GC、CLI 与真实 PG17+MinIO 可用性 |
+| [feat/0005-p3-shell-impl-plan](./feat/0005-p3-shell-impl-plan.md) | Impl-plan | Draft | P3 实施计划：shell limits → brush AST 拒绝边界 → CommandRegistry/执行器 → 18 个内建命令 → `holtfs sh` 与全矩阵收口 |
+| [feat/0006-p3-shell-verification-plan](./feat/0006-p3-shell-verification-plan.md) | Verification-plan | Draft | P3 验证矩阵：parser 安全边界、registry/pipeline、命令行为、CLI/PTY 与六组合可用性 |
 
 ### schema/
 
@@ -38,4 +40,6 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 4. `schema/0002-staging-contract.md` — P2 additive schema 与状态机边界
 5. `feat/0003-p2-staging-cli-impl-plan.md` — P2 实施计划
 6. `feat/0004-p2-verification-plan.md` — P2 验证矩阵
-7. 后续 impl-plan / verification-plan 按序号阅读
+7. `feat/0005-p3-shell-impl-plan.md` — P3 实施计划
+8. `feat/0006-p3-shell-verification-plan.md` — P3 验证矩阵
+9. 后续 impl-plan / verification-plan 按序号阅读
