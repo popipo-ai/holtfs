@@ -7,6 +7,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use holtfs_core::{ErrorCode, FsError, StorageAdapter, StorageCaps};
 
+use crate::{validate_mime_type, validate_object_key, validate_prefix};
+
 /// 宿主本地文件系统后端。
 #[derive(Debug)]
 pub struct LocalFsAdapter {
@@ -20,24 +22,46 @@ impl LocalFsAdapter {
         Self { root: root.into() }
     }
 
-    fn full_path(&self, key: &str) -> Result<std::path::PathBuf, FsError> {
-        // 路径穿越防护：key 只能是相对路径，不得含 `..` 或 `.` 段或绝对形态。
-        // 尾部 `/` 合法（list 的前缀语义），中间的 `.`/`..` 非法。
-        let rel = key.trim_start_matches('/');
-        let segs: Vec<&str> = rel.split('/').collect();
-        let last = segs.len() - 1;
-        for (i, seg) in segs.iter().enumerate() {
-            if seg.is_empty() && i == last {
-                continue; // 尾部斜杠
+    fn full_path(&self, key: &str) -> std::path::PathBuf {
+        self.root.join(key)
+    }
+
+    /// 拒绝 root 或 key 已存在路径段中的符号链接，避免 local 后端沿链接逃出根目录。
+    async fn reject_symlink_path(&self, path: &std::path::Path) -> Result<(), FsError> {
+        let relative = path.strip_prefix(&self.root).map_err(|error| {
+            FsError::new(
+                ErrorCode::InvalidPath,
+                format!("object path escaped local root: {error}"),
+            )
+        })?;
+        let mut current = self.root.clone();
+        for component in std::iter::once(std::path::Path::new(""))
+            .chain(relative.ancestors().collect::<Vec<_>>().into_iter().rev())
+        {
+            if !component.as_os_str().is_empty() {
+                current = self.root.join(component);
             }
-            if seg.is_empty() || *seg == ".." || *seg == "." {
-                return Err(FsError::new(
-                    ErrorCode::InvalidPath,
-                    format!("invalid object key: {key:?}"),
-                ));
+            match tokio::fs::symlink_metadata(&current).await {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(FsError::new(
+                        ErrorCode::InvalidPath,
+                        format!(
+                            "symbolic links are not allowed in local object paths: {}",
+                            current.display()
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(FsError::new(
+                        ErrorCode::Backend,
+                        format!("inspect {}: {error}", current.display()),
+                    ));
+                }
             }
         }
-        Ok(self.root.join(rel))
+        Ok(())
     }
 }
 
@@ -47,12 +71,16 @@ impl StorageAdapter for LocalFsAdapter {
         StorageCaps::local()
     }
 
-    async fn put(&self, key: &str, data: Bytes, _mime: &str) -> Result<(), FsError> {
-        let path = self.full_path(key)?;
+    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError> {
+        validate_object_key(key)?;
+        validate_mime_type(mime)?;
+        let path = self.full_path(key);
+        self.reject_symlink_path(&path).await?;
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| FsError::new(ErrorCode::Backend, format!("mkdir: {e}")))?;
+            self.reject_symlink_path(parent).await?;
         }
         tokio::fs::write(&path, &data)
             .await
@@ -60,7 +88,9 @@ impl StorageAdapter for LocalFsAdapter {
     }
 
     async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, FsError> {
-        let path = self.full_path(key)?;
+        validate_object_key(key)?;
+        let path = self.full_path(key);
+        self.reject_symlink_path(&path).await?;
         let data = tokio::fs::read(&path).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 FsError::not_found(format!("object {key}"))
@@ -87,6 +117,7 @@ impl StorageAdapter for LocalFsAdapter {
     }
 
     async fn presign_get(&self, key: &str, _ttl: Duration) -> Result<String, FsError> {
+        validate_object_key(key)?;
         Err(FsError::unsupported(
             format!("presign_get for {key}"),
             "local-fs",
@@ -94,6 +125,7 @@ impl StorageAdapter for LocalFsAdapter {
     }
 
     async fn presign_put(&self, key: &str, _ttl: Duration) -> Result<String, FsError> {
+        validate_object_key(key)?;
         Err(FsError::unsupported(
             format!("presign_put for {key}"),
             "local-fs",
@@ -101,7 +133,9 @@ impl StorageAdapter for LocalFsAdapter {
     }
 
     async fn delete(&self, key: &str) -> Result<(), FsError> {
-        let path = self.full_path(key)?;
+        validate_object_key(key)?;
+        let path = self.full_path(key);
+        self.reject_symlink_path(&path).await?;
         match tokio::fs::remove_file(&path).await {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -113,9 +147,10 @@ impl StorageAdapter for LocalFsAdapter {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, FsError> {
-        let base = self.full_path(prefix)?;
+        validate_prefix(prefix)?;
+        self.reject_symlink_path(&self.root).await?;
         let mut out = Vec::new();
-        let mut stack = vec![base];
+        let mut stack = vec![self.root.clone()];
         while let Some(dir) = stack.pop() {
             let mut rd = match tokio::fs::read_dir(&dir).await {
                 Ok(rd) => rd,
@@ -127,7 +162,17 @@ impl StorageAdapter for LocalFsAdapter {
                     ));
                 }
             };
-            while let Ok(Some(entry)) = rd.next_entry().await {
+            loop {
+                let entry = match rd.next_entry().await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(error) => {
+                        return Err(FsError::new(
+                            ErrorCode::Backend,
+                            format!("read next entry in {}: {error}", dir.display()),
+                        ));
+                    }
+                };
                 let p = entry.path();
                 let ft = entry
                     .file_type()
@@ -135,8 +180,19 @@ impl StorageAdapter for LocalFsAdapter {
                     .map_err(|e| FsError::new(ErrorCode::Backend, format!("file_type: {e}")))?;
                 if ft.is_dir() {
                     stack.push(p);
+                } else if ft.is_symlink() {
+                    return Err(FsError::new(
+                        ErrorCode::InvalidPath,
+                        format!(
+                            "symbolic links are not allowed in local object paths: {}",
+                            p.display()
+                        ),
+                    ));
                 } else if let Ok(rel) = p.strip_prefix(&self.root) {
-                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                    let logical = rel.to_string_lossy().replace('\\', "/");
+                    if logical.starts_with(prefix) {
+                        out.push(logical);
+                    }
                 }
             }
         }

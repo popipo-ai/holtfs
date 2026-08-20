@@ -7,6 +7,8 @@ use bytes::Bytes;
 use holtfs_core::{ErrorCode, FsError, StorageAdapter, StorageCaps};
 use tokio::sync::RwLock;
 
+use crate::{validate_mime_type, validate_object_key, validate_prefix};
+
 /// 进程内内存对象存储。
 #[derive(Debug, Default)]
 pub struct MemoryAdapter {
@@ -28,6 +30,8 @@ impl StorageAdapter for MemoryAdapter {
     }
 
     async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError> {
+        validate_object_key(key)?;
+        validate_mime_type(mime)?;
         self.objects
             .write()
             .await
@@ -36,6 +40,7 @@ impl StorageAdapter for MemoryAdapter {
     }
 
     async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, FsError> {
+        validate_object_key(key)?;
         let objects = self.objects.read().await;
         let Some((data, _)) = objects.get(key) else {
             return Err(FsError::not_found(format!("object {key}")));
@@ -60,6 +65,7 @@ impl StorageAdapter for MemoryAdapter {
     }
 
     async fn presign_get(&self, key: &str, _ttl: Duration) -> Result<String, FsError> {
+        validate_object_key(key)?;
         Err(FsError::unsupported(
             format!("presign_get for {key}"),
             "memory",
@@ -67,6 +73,7 @@ impl StorageAdapter for MemoryAdapter {
     }
 
     async fn presign_put(&self, key: &str, _ttl: Duration) -> Result<String, FsError> {
+        validate_object_key(key)?;
         Err(FsError::unsupported(
             format!("presign_put for {key}"),
             "memory",
@@ -74,11 +81,13 @@ impl StorageAdapter for MemoryAdapter {
     }
 
     async fn delete(&self, key: &str) -> Result<(), FsError> {
+        validate_object_key(key)?;
         self.objects.write().await.remove(key);
         Ok(())
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, FsError> {
+        validate_prefix(prefix)?;
         let objects = self.objects.read().await;
         Ok(objects
             .range(prefix.to_string()..)

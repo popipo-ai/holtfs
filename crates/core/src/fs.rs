@@ -18,7 +18,7 @@ use crate::{
     ops,
     path::WorkspacePath,
     ports::{DbAdapter, StorageAdapter},
-    types::{Actor, GrepHit, Node, NodeEntry, OpCtx, OpEntry, Revision},
+    types::{Actor, DbReadCtx, GrepHit, Node, NodeEntry, OpCtx, OpEntry, Revision},
 };
 
 /// 写选项。
@@ -140,8 +140,12 @@ impl WorkspaceFs {
 
     /// 读文件内容。inline 直给；external 从对象存储取字节。
     pub async fn read(&self, path: &WorkspacePath) -> Result<FileContent, FsError> {
-        let node = self.db.resolve_path(self.ws, path).await?;
-        ops::read_content(&*self.db, &*self.storage, &node).await
+        let mut read_ctx = DbReadCtx::autonomous();
+        let node = self
+            .db
+            .resolve_path(self.ws, path, read_ctx.reborrow())
+            .await?;
+        ops::read_content(&*self.db, &*self.storage, &node, read_ctx).await
     }
 
     /// 读 external 文件的 presigned URL（含 TTL）。
@@ -149,22 +153,12 @@ impl WorkspaceFs {
     /// 检查顺序（信息量大者先报）：先判 inline（inline 内容该用 `read`，与后端
     /// 能力无关，报 `invalid_input`），再查后端 presign 能力（无能力报 `unsupported`）。
     pub async fn read_url(&self, path: &WorkspacePath, ttl: Duration) -> Result<String, FsError> {
-        let node = self.db.resolve_path(self.ws, path).await?;
-        let rev = self.db.read_current(node.id).await?;
-        if matches!(rev.content, crate::types::RevisionContent::Inline { .. }) {
-            return Err(FsError::new(
-                ErrorCode::InvalidInput,
-                format!("{} is inline; use `read` instead of `read_url`", node.name),
-            )
-            .with_hint("inline content lives in the DB; call `read`"));
-        }
-        if !self.storage.capabilities().presign_get {
-            return Err(FsError::unsupported(
-                "read_url (presign GET)",
-                "current storage backend",
-            ));
-        }
-        ops::read_url(&*self.db, &*self.storage, &node, ttl).await
+        let mut read_ctx = DbReadCtx::autonomous();
+        let node = self
+            .db
+            .resolve_path(self.ws, path, read_ctx.reborrow())
+            .await?;
+        ops::read_url(&*self.db, &*self.storage, &node, ttl, read_ctx).await
     }
 
     /// 整体覆写/新建文件（单 op 原子）。inline/external 按内容大小与类型自动分流。
@@ -197,7 +191,40 @@ impl WorkspaceFs {
         new: &str,
         opts: WriteOpts,
     ) -> Result<Node, FsError> {
-        let content = self.read(path).await?;
+        let (updated, opts) = self
+            .prepare_edit(path, old, new, opts, DbReadCtx::autonomous())
+            .await?;
+        self.write(path, updated, opts).await
+    }
+
+    async fn prepare_edit(
+        &self,
+        path: &WorkspacePath,
+        old: &str,
+        new: &str,
+        mut opts: WriteOpts,
+        mut read_ctx: DbReadCtx<'_>,
+    ) -> Result<(Bytes, WriteOpts), FsError> {
+        if old.is_empty() {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                "edit pattern must not be empty",
+            ));
+        }
+        // 在读正文前先钉住 CAS base：若两次读取之间或之后发生并发写，最终写入会
+        // 冲突，而不会用旧正文覆盖新版本。
+        let stat = ops::stat(&*self.db, self.ws, path, read_ctx.reborrow()).await?;
+        let base_revision = stat.current_revision_id.ok_or_else(|| {
+            FsError::new(
+                ErrorCode::Internal,
+                format!("file {path} has no committed revision"),
+            )
+        })?;
+        let node = self
+            .db
+            .resolve_path(self.ws, path, read_ctx.reborrow())
+            .await?;
+        let content = ops::read_content(&*self.db, &*self.storage, &node, read_ctx).await?;
         let text = String::from_utf8(content.data.to_vec()).map_err(|_| {
             FsError::new(
                 ErrorCode::InvalidInput,
@@ -219,8 +246,13 @@ impl WorkspaceFs {
             .with_hint("include more surrounding context to disambiguate"));
         }
         let updated = text.replacen(old, new, 1);
-        self.write(path, Bytes::from(updated.into_bytes()), opts)
-            .await
+        if opts.base_revision_id.is_none() {
+            opts.base_revision_id = Some(base_revision);
+        }
+        if opts.mime_type.is_none() {
+            opts.mime_type = Some(content.mime_type);
+        }
+        Ok((Bytes::from(updated.into_bytes()), opts))
     }
 
     /// 建目录。`parents=false` 且父目录不存在返回 `not_found`。
@@ -245,12 +277,12 @@ impl WorkspaceFs {
 
     /// 列目录（未软删除的直接子节点）。
     pub async fn list(&self, path: &WorkspacePath) -> Result<Vec<NodeEntry>, FsError> {
-        ops::list(&*self.db, self.ws, path).await
+        ops::list(&*self.db, self.ws, path, DbReadCtx::autonomous()).await
     }
 
     /// 子树 glob 检索。
     pub async fn find(&self, path: &WorkspacePath, glob: &str) -> Result<Vec<NodeEntry>, FsError> {
-        ops::find(&*self.db, self.ws, path, glob).await
+        ops::find(&*self.db, self.ws, path, glob, DbReadCtx::autonomous()).await
     }
 
     /// 内容检索（大小写敏感子串；`-i` 用 `ignore_case=true`）。
@@ -260,12 +292,20 @@ impl WorkspaceFs {
         pattern: &str,
         ignore_case: bool,
     ) -> Result<Vec<GrepHit>, FsError> {
-        ops::grep(&*self.db, self.ws, path, pattern, ignore_case).await
+        ops::grep(
+            &*self.db,
+            self.ws,
+            path,
+            pattern,
+            ignore_case,
+            DbReadCtx::autonomous(),
+        )
+        .await
     }
 
     /// 节点元信息（stat）。
     pub async fn stat(&self, path: &WorkspacePath) -> Result<NodeStat, FsError> {
-        ops::stat(&*self.db, self.ws, path).await
+        ops::stat(&*self.db, self.ws, path, DbReadCtx::autonomous()).await
     }
 
     /// 操作日志查询。
@@ -274,7 +314,7 @@ impl WorkspaceFs {
         path: Option<&WorkspacePath>,
         last: u32,
     ) -> Result<Vec<OpEntry>, FsError> {
-        ops::log(&*self.db, self.ws, path, last).await
+        ops::log(&*self.db, self.ws, path, last, DbReadCtx::autonomous()).await
     }
 
     /// 撤销到历史版本（追加指向旧内容的新 revision）。
@@ -309,9 +349,24 @@ impl ScopedFs<'_> {
         }
     }
 
-    /// 读文件内容（读不依赖事务归属，直接代理）。
-    pub async fn read(&self, path: &WorkspacePath) -> Result<FileContent, FsError> {
-        self.fs.read(path).await
+    /// 读文件内容；可见同一宿主事务内尚未提交的写入。
+    pub async fn read(&mut self, path: &WorkspacePath) -> Result<FileContent, FsError> {
+        let fs = self.fs;
+        let mut read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
+        let node = fs.db.resolve_path(fs.ws, path, read_ctx.reborrow()).await?;
+        ops::read_content(&*fs.db, &*fs.storage, &node, read_ctx).await
+    }
+
+    /// 读 external 文件的 presigned URL；元数据读取复用宿主事务连接。
+    pub async fn read_url(
+        &mut self,
+        path: &WorkspacePath,
+        ttl: Duration,
+    ) -> Result<String, FsError> {
+        let fs = self.fs;
+        let mut read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
+        let node = fs.db.resolve_path(fs.ws, path, read_ctx.reborrow()).await?;
+        ops::read_url(&*fs.db, &*fs.storage, &node, ttl, read_ctx).await
     }
 
     /// 整体覆写/新建（落在宿主事务）。
@@ -333,6 +388,20 @@ impl ScopedFs<'_> {
             Some(self.ctx()),
         )
         .await
+    }
+
+    /// 文本替换（写入落在宿主事务，且自动携带读到版本的 CAS base）。
+    pub async fn edit(
+        &mut self,
+        path: &WorkspacePath,
+        old: &str,
+        new: &str,
+        opts: WriteOpts,
+    ) -> Result<Node, FsError> {
+        let fs = self.fs;
+        let read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
+        let (updated, opts) = fs.prepare_edit(path, old, new, opts, read_ctx).await?;
+        self.write(path, updated, opts).await
     }
 
     /// 建目录（落在宿主事务）。
@@ -388,6 +457,54 @@ impl ScopedFs<'_> {
             Some(self.ctx()),
         )
         .await
+    }
+
+    /// 列目录；可见同一宿主事务内尚未提交的写入。
+    pub async fn list(&mut self, path: &WorkspacePath) -> Result<Vec<NodeEntry>, FsError> {
+        let fs = self.fs;
+        let read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
+        ops::list(&*fs.db, fs.ws, path, read_ctx).await
+    }
+
+    /// 子树 glob 检索；可见同一宿主事务内尚未提交的写入。
+    pub async fn find(
+        &mut self,
+        path: &WorkspacePath,
+        glob: &str,
+    ) -> Result<Vec<NodeEntry>, FsError> {
+        let fs = self.fs;
+        let read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
+        ops::find(&*fs.db, fs.ws, path, glob, read_ctx).await
+    }
+
+    /// 内容检索；可见同一宿主事务内尚未提交的写入。
+    pub async fn grep(
+        &mut self,
+        path: &WorkspacePath,
+        pattern: &str,
+        ignore_case: bool,
+    ) -> Result<Vec<GrepHit>, FsError> {
+        let fs = self.fs;
+        let read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
+        ops::grep(&*fs.db, fs.ws, path, pattern, ignore_case, read_ctx).await
+    }
+
+    /// 节点元信息；可见同一宿主事务内尚未提交的写入。
+    pub async fn stat(&mut self, path: &WorkspacePath) -> Result<NodeStat, FsError> {
+        let fs = self.fs;
+        let read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
+        ops::stat(&*fs.db, fs.ws, path, read_ctx).await
+    }
+
+    /// 操作日志查询；可见同一宿主事务内尚未提交的写入。
+    pub async fn log(
+        &mut self,
+        path: Option<&WorkspacePath>,
+        last: u32,
+    ) -> Result<Vec<OpEntry>, FsError> {
+        let fs = self.fs;
+        let read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
+        ops::log(&*fs.db, fs.ws, path, last, read_ctx).await
     }
 
     /// 撤销到历史版本（落在宿主事务）。

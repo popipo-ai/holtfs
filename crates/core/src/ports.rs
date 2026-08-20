@@ -22,7 +22,8 @@ use crate::{
     error::FsError,
     path::WorkspacePath,
     types::{
-        Dialect, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpEntry, OpFilter, Revision,
+        DbReadCtx, Dialect, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpEntry, OpFilter,
+        Revision,
     },
 };
 
@@ -41,27 +42,38 @@ pub trait DbAdapter: Send + Sync {
     fn dialect(&self) -> Dialect;
 
     /// 按 workspace 绝对路径解析到节点。找不到返回 `not_found`。
-    async fn resolve_path(&self, ws: Uuid, path: &WorkspacePath) -> Result<Node, FsError>;
+    async fn resolve_path(
+        &self,
+        ws: Uuid,
+        path: &WorkspacePath,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<Node, FsError>;
 
     /// 按路径解析，包含已软删除的节点（restore 用——软删除的节点
     /// resolve_path 查不到，restore 需要先定位到它）。
-    async fn resolve_path_any(&self, ws: Uuid, path: &WorkspacePath) -> Result<Node, FsError>;
+    async fn resolve_path_any(
+        &self,
+        ws: Uuid,
+        path: &WorkspacePath,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<Node, FsError>;
 
     /// 按 id 取节点。
-    async fn get_node(&self, ws: Uuid, id: Uuid) -> Result<Node, FsError>;
+    async fn get_node(&self, ws: Uuid, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Node, FsError>;
 
     /// 列出某目录的直接子节点（未软删除）。`parent: None` 表示 workspace 根。
     async fn list_children(
         &self,
         ws: Uuid,
         parent: Option<Uuid>,
+        ctx: DbReadCtx<'_>,
     ) -> Result<Vec<NodeEntry>, FsError>;
 
     /// 读节点的当前 committed revision。
-    async fn read_current(&self, node: Uuid) -> Result<Revision, FsError>;
+    async fn read_current(&self, node: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError>;
 
     /// 按 id 读任意 revision（undo 用；不论 status）。
-    async fn read_revision(&self, id: Uuid) -> Result<Revision, FsError>;
+    async fn read_revision(&self, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError>;
 
     /// 新建节点（文件带初始 revision；目录 `rev` 为 `None`）。单事务内完成
     /// 幂等检查 + 写入 + op log。同名同级冲突返回 `already_exists`。
@@ -106,15 +118,15 @@ pub trait DbAdapter: Send + Sync {
 
     /// 子树 glob 检索（`under: None` 表示整个 workspace）。
     ///
-    /// **glob 语法约定**（两侧方言必须一致）：`*` 匹配任意段内字符（不含 `/`），
-    /// `**` 匹配任意字符（含 `/`），`?` 匹配单个段内字符；其余字符为字面量。
-    /// core 负责把 glob 翻译成方言 SQL（PG `LIKE`/SQLite `LIKE` 带 `ESCAPE`），
-    /// 参数化绑定，不字符串拼接。
+    /// **glob 语法约定**（两侧方言必须一致）：匹配每个后代节点的 basename
+    /// （`find -name` 语义）；`*` 匹配任意数量字符，`?` 匹配单个字符，其余字符为
+    /// 字面量。pattern 不得含 `/`。adapter 把 glob 翻译成方言表达式并参数化绑定。
     async fn find(
         &self,
         ws: Uuid,
         under: Option<Uuid>,
         glob: &str,
+        ctx: DbReadCtx<'_>,
     ) -> Result<Vec<NodeEntry>, FsError>;
 
     /// 子串匹配（双方言一致语义：PG `position()` / SQLite `instr()`）。
@@ -125,10 +137,16 @@ pub trait DbAdapter: Send + Sync {
         under: Option<Uuid>,
         pattern: &str,
         ignore_case: bool,
+        ctx: DbReadCtx<'_>,
     ) -> Result<Vec<GrepHit>, FsError>;
 
     /// 查询操作日志。
-    async fn query_ops(&self, ws: Uuid, filter: OpFilter) -> Result<Vec<OpEntry>, FsError>;
+    async fn query_ops(
+        &self,
+        ws: Uuid,
+        filter: OpFilter,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<Vec<OpEntry>, FsError>;
 }
 
 /// 存储后端能力声明。L1 的 `read_url` 等只在对应能力为真时开放。
@@ -175,7 +193,9 @@ impl StorageCaps {
 /// 对象存储 adapter：内容字节的存取端口。
 ///
 /// 实现约束：全异步；**presign 无能力的后端返回结构化 `unsupported` 错误，
-/// 不得返回 `file://` 等伪装 URL**（暴露宿主路径且绕过访问边界）。
+/// 不得返回 `file://` 等伪装 URL**（暴露宿主路径且绕过访问边界）。对象 key 是
+/// 不带前导 `/` 的相对 key，禁止空段、`.`、`..` 与 NUL；`list` 返回去除后端配置
+/// 前缀后的同一逻辑 key，三种后端语义必须一致。
 #[async_trait]
 pub trait StorageAdapter: Send + Sync {
     /// 后端能力声明。

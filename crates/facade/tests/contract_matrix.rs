@@ -1,0 +1,1305 @@
+//! 完整 adapter 契约矩阵。
+//!
+//! 同一套 DB、storage 与 L1 行为断言跑遍
+//! db{sqlite,postgres} × storage{memory,local,s3} 六种组合。测试用
+//! testcontainers 启动固定 PostgreSQL 17 与 MinIO 镜像，因此默认忽略；CI 与本地
+//! `make test-contract` 显式运行，Docker 不可用时直接失败。
+
+use std::{fmt, str::FromStr as _, sync::Arc, time::Duration};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use bytes::Bytes;
+use holtfs_core::{
+    Actor, DbAdapter, DbReadCtx, ErrorCode, NewRevision, NodeKind, OpCtx, OpFilter, S3Config,
+    StorageAdapter, WorkspaceFs, WorkspacePath, WriteOpts,
+};
+use holtfs_db::{PostgresAdapter, SqliteAdapter};
+use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
+use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
+use sqlx::ConnectOptions as _;
+use tempfile::TempDir;
+use testcontainers_modules::{
+    minio::MinIO,
+    postgres::Postgres,
+    testcontainers::{ImageExt as _, runners::AsyncRunner as _},
+};
+use uuid::Uuid;
+
+const POSTGRES_PORT: u16 = 5432;
+const MINIO_PORT: u16 = 9000;
+const S3_ACCESS_KEY: &str = "minioadmin";
+const S3_SECRET_KEY: &str = "minioadmin";
+const S3_BUCKET: &str = "holtfs-contract";
+const S3_REGION: &str = "us-east-1";
+
+#[derive(Clone, Copy, Debug)]
+enum DbKind {
+    Sqlite,
+    Postgres,
+}
+
+impl fmt::Display for DbKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite => f.write_str("sqlite"),
+            Self::Postgres => f.write_str("postgres"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StorageKind {
+    Memory,
+    Local,
+    S3,
+}
+
+impl fmt::Display for StorageKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Memory => f.write_str("memory"),
+            Self::Local => f.write_str("local"),
+            Self::S3 => f.write_str("s3"),
+        }
+    }
+}
+
+struct StorageFixture {
+    adapter: Arc<dyn StorageAdapter>,
+    _local_root: Option<TempDir>,
+}
+
+fn path(value: &str) -> Result<WorkspacePath> {
+    WorkspacePath::new(value).with_context(|| format!("invalid test path {value}"))
+}
+
+fn op_ctx() -> OpCtx<'static> {
+    OpCtx::autonomous(Actor::agent("contract-session", "contract-turn"))
+}
+
+fn idempotent_ctx(key: &str) -> OpCtx<'static> {
+    op_ctx().with_idempotency_key(key)
+}
+
+struct DbHandle {
+    adapter: Arc<dyn DbAdapter>,
+    url: String,
+}
+
+async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle> {
+    sqlx::any::install_default_drivers();
+    match kind {
+        DbKind::Sqlite => {
+            let url = format!(
+                "sqlite:file:contract_{}?mode=memory&cache=shared",
+                Uuid::new_v4().simple()
+            );
+            let mut connection = sqlx::any::AnyConnectOptions::from_str(&url)
+                .context("parse SQLite contract URL")?
+                .connect()
+                .await
+                .context("connect SQLite contract database")?;
+            holtfs_schema::migrate(&mut connection, holtfs_core::Dialect::Sqlite, "holtfs")
+                .await
+                .context("migrate SQLite contract database")?;
+            let drifts =
+                holtfs_schema::verify(&mut connection, holtfs_core::Dialect::Sqlite, "holtfs")
+                    .await
+                    .context("verify SQLite contract database")?;
+            ensure!(drifts.is_empty(), "SQLite schema drift: {drifts:?}");
+            let adapter = SqliteAdapter::connect(&url)
+                .await
+                .context("connect SQLite adapter")?;
+            Ok(DbHandle {
+                adapter: Arc::new(adapter),
+                url,
+            })
+        }
+        DbKind::Postgres => {
+            let schema = format!("holtfs_contract_{}", Uuid::new_v4().simple());
+            let mut connection = sqlx::any::AnyConnectOptions::from_str(postgres_url)
+                .context("parse PostgreSQL contract URL")?
+                .connect()
+                .await
+                .context("connect PostgreSQL contract database")?;
+            holtfs_schema::migrate(&mut connection, holtfs_core::Dialect::Postgres, &schema)
+                .await
+                .context("migrate PostgreSQL contract schema")?;
+            let drifts =
+                holtfs_schema::verify(&mut connection, holtfs_core::Dialect::Postgres, &schema)
+                    .await
+                    .context("verify PostgreSQL contract schema")?;
+            ensure!(drifts.is_empty(), "PostgreSQL schema drift: {drifts:?}");
+            let adapter = PostgresAdapter::connect(postgres_url, &schema)
+                .await
+                .context("connect PostgreSQL adapter")?;
+            Ok(DbHandle {
+                adapter: Arc::new(adapter),
+                url: postgres_url.to_string(),
+            })
+        }
+    }
+}
+
+fn open_storage(kind: StorageKind, minio_endpoint: &str, case_id: Uuid) -> Result<StorageFixture> {
+    match kind {
+        StorageKind::Memory => Ok(StorageFixture {
+            adapter: Arc::new(MemoryAdapter::new()),
+            _local_root: None,
+        }),
+        StorageKind::Local => {
+            let root = tempfile::tempdir().context("create local storage contract root")?;
+            let adapter = LocalFsAdapter::new(root.path());
+            Ok(StorageFixture {
+                adapter: Arc::new(adapter),
+                _local_root: Some(root),
+            })
+        }
+        StorageKind::S3 => {
+            let config = S3Config::builder()
+                .endpoint(minio_endpoint)
+                .region(S3_REGION)
+                .bucket(S3_BUCKET)
+                .access_key_id(S3_ACCESS_KEY)
+                .secret_access_key(S3_SECRET_KEY)
+                .prefix(format!("matrix/{case_id}"))
+                .build();
+            let adapter = S3Adapter::new(&config).context("build S3 contract adapter")?;
+            Ok(StorageFixture {
+                adapter: Arc::new(adapter),
+                _local_root: None,
+            })
+        }
+    }
+}
+
+async fn create_minio_bucket(endpoint: &str) -> Result<()> {
+    let endpoint = endpoint.parse().context("parse MinIO endpoint")?;
+    let bucket = Bucket::new(endpoint, UrlStyle::Path, S3_BUCKET, S3_REGION)
+        .context("build MinIO bucket request")?;
+    let credentials = Credentials::new(S3_ACCESS_KEY, S3_SECRET_KEY);
+    let url = bucket
+        .create_bucket(&credentials)
+        .sign(Duration::from_mins(1));
+    let response = reqwest::Client::new()
+        .put(url)
+        .send()
+        .await
+        .context("send MinIO create-bucket request")?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("read MinIO create-bucket error")?;
+        bail!("MinIO create bucket failed with {status}: {body}");
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct DbFixture {
+    workspace: Uuid,
+    docs_id: Uuid,
+    file_id: Uuid,
+    first_revision_id: Uuid,
+}
+
+async fn provision_db_fixture(db: &dyn DbAdapter) -> Result<DbFixture> {
+    let workspace = Uuid::new_v4();
+    let docs = db
+        .create_node(workspace, None, "docs", NodeKind::Directory, None, op_ctx())
+        .await
+        .context("create contract directory")?;
+    let file = db
+        .create_node(
+            workspace,
+            Some(docs.id),
+            "contract.md",
+            NodeKind::File,
+            Some(NewRevision::inline_text(
+                "first line\nSearch Target",
+                "text/markdown",
+            )),
+            op_ctx(),
+        )
+        .await
+        .context("create contract file")?;
+    let first = db
+        .read_current(file.id, DbReadCtx::autonomous())
+        .await
+        .context("read first revision")?;
+    Ok(DbFixture {
+        workspace,
+        docs_id: docs.id,
+        file_id: file.id,
+        first_revision_id: first.id,
+    })
+}
+
+// 单函数保持“树命名空间不变量”作为同一后端无关契约叙事，避免拆分后遗漏任一方言。
+#[allow(clippy::too_many_lines)]
+async fn db_namespace_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> Result<()> {
+    let Err(duplicate) = db
+        .create_node(
+            fixture.workspace,
+            None,
+            "docs",
+            NodeKind::Directory,
+            None,
+            op_ctx(),
+        )
+        .await
+    else {
+        bail!("duplicate directory unexpectedly succeeded");
+    };
+    ensure!(
+        duplicate.code == ErrorCode::AlreadyExists,
+        "duplicate name returned {}",
+        duplicate.code
+    );
+
+    let Err(duplicate_child) = db
+        .create_node(
+            fixture.workspace,
+            Some(fixture.docs_id),
+            "contract.md",
+            NodeKind::File,
+            Some(NewRevision::inline_text("duplicate", "text/markdown")),
+            op_ctx(),
+        )
+        .await
+    else {
+        bail!("duplicate child unexpectedly succeeded");
+    };
+    ensure!(
+        duplicate_child.code == ErrorCode::AlreadyExists,
+        "duplicate child returned {}",
+        duplicate_child.code
+    );
+    db.create_node(
+        fixture.workspace,
+        None,
+        "contract.md",
+        NodeKind::File,
+        Some(NewRevision::inline_text("root", "text/markdown")),
+        op_ctx(),
+    )
+    .await
+    .context("allow same name under another parent")?;
+    let other_workspace = Uuid::new_v4();
+    let other_docs = db
+        .create_node(
+            other_workspace,
+            None,
+            "docs",
+            NodeKind::Directory,
+            None,
+            op_ctx(),
+        )
+        .await
+        .context("allow same root name in another workspace")?;
+
+    let Err(file_without_revision) = db
+        .create_node(
+            fixture.workspace,
+            Some(fixture.docs_id),
+            "empty-file",
+            NodeKind::File,
+            None,
+            op_ctx(),
+        )
+        .await
+    else {
+        bail!("file without initial revision unexpectedly succeeded");
+    };
+    ensure!(
+        file_without_revision.code == ErrorCode::InvalidInput,
+        "file without revision returned {}",
+        file_without_revision.code
+    );
+    let Err(child_of_file) = db
+        .create_node(
+            fixture.workspace,
+            Some(fixture.file_id),
+            "child",
+            NodeKind::Directory,
+            None,
+            op_ctx(),
+        )
+        .await
+    else {
+        bail!("child under file unexpectedly succeeded");
+    };
+    ensure!(
+        child_of_file.code == ErrorCode::WrongKind,
+        "child under file returned {}",
+        child_of_file.code
+    );
+    let Err(cross_workspace_parent) = db
+        .create_node(
+            fixture.workspace,
+            Some(other_docs.id),
+            "cross-workspace",
+            NodeKind::Directory,
+            None,
+            op_ctx(),
+        )
+        .await
+    else {
+        bail!("cross-workspace parent unexpectedly succeeded");
+    };
+    ensure!(
+        cross_workspace_parent.code == ErrorCode::InvalidInput,
+        "cross-workspace parent returned {}",
+        cross_workspace_parent.code
+    );
+
+    let resolved = db
+        .resolve_path(
+            fixture.workspace,
+            &path("/docs/contract.md")?,
+            DbReadCtx::autonomous(),
+        )
+        .await
+        .context("resolve contract path")?;
+    ensure!(
+        resolved.id == fixture.file_id,
+        "resolved the wrong contract file"
+    );
+    let Err(missing) = db
+        .resolve_path(
+            fixture.workspace,
+            &path("/docs/missing.md")?,
+            DbReadCtx::autonomous(),
+        )
+        .await
+    else {
+        bail!("missing path unexpectedly resolved");
+    };
+    ensure!(
+        missing.code == ErrorCode::NotFound,
+        "missing path returned {}",
+        missing.code
+    );
+
+    let idempotent_dir = db
+        .create_node(
+            fixture.workspace,
+            None,
+            "idempotent-dir",
+            NodeKind::Directory,
+            None,
+            idempotent_ctx("create-directory"),
+        )
+        .await
+        .context("create idempotent directory")?;
+    let replayed_dir = db
+        .create_node(
+            fixture.workspace,
+            None,
+            "idempotent-dir",
+            NodeKind::Directory,
+            None,
+            idempotent_ctx("create-directory"),
+        )
+        .await
+        .context("replay idempotent directory create")?;
+    ensure!(
+        idempotent_dir.id == replayed_dir.id,
+        "create replay changed node identity"
+    );
+    db.move_node(idempotent_dir.id, None, "idempotent-dir-renamed", op_ctx())
+        .await
+        .context("mutate idempotent create result")?;
+    let historical_dir = db
+        .create_node(
+            fixture.workspace,
+            None,
+            "idempotent-dir",
+            NodeKind::Directory,
+            None,
+            idempotent_ctx("create-directory"),
+        )
+        .await
+        .context("replay create after later mutation")?;
+    ensure!(
+        historical_dir == idempotent_dir,
+        "create replay did not return the original node snapshot"
+    );
+    Ok(())
+}
+
+async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> Result<()> {
+    let idempotent_ctx = || op_ctx().with_idempotency_key("contract-write");
+    let second = db
+        .write_revision(
+            fixture.file_id,
+            NewRevision::inline_text("second line\nSearch Target", "text/markdown")
+                .with_base_revision(fixture.first_revision_id),
+            idempotent_ctx(),
+        )
+        .await
+        .context("write second revision")?;
+    let replay = db
+        .write_revision(
+            fixture.file_id,
+            NewRevision::inline_text("second line\nSearch Target", "text/markdown")
+                .with_base_revision(fixture.first_revision_id),
+            idempotent_ctx(),
+        )
+        .await
+        .context("replay idempotent revision")?;
+    ensure!(second.id == replay.id, "idempotent replay changed result");
+
+    let Err(conflict) = db
+        .write_revision(
+            fixture.file_id,
+            NewRevision::inline_text("different", "text/markdown")
+                .with_base_revision(fixture.first_revision_id),
+            idempotent_ctx(),
+        )
+        .await
+    else {
+        bail!("idempotency conflict unexpectedly succeeded");
+    };
+    ensure!(
+        conflict.code == ErrorCode::IdempotencyConflict,
+        "changed idempotent request returned {}",
+        conflict.code
+    );
+    let Err(stale) = db
+        .write_revision(
+            fixture.file_id,
+            NewRevision::inline_text("stale", "text/markdown")
+                .with_base_revision(fixture.first_revision_id),
+            op_ctx(),
+        )
+        .await
+    else {
+        bail!("stale CAS write unexpectedly succeeded");
+    };
+    ensure!(
+        stale.code == ErrorCode::Conflict,
+        "stale CAS write returned {}",
+        stale.code
+    );
+    Ok(())
+}
+
+async fn db_search_and_log_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> Result<()> {
+    let found = db
+        .find(
+            fixture.workspace,
+            Some(fixture.docs_id),
+            "*.md",
+            DbReadCtx::autonomous(),
+        )
+        .await
+        .context("find contract file")?;
+    ensure!(found.len() == 1, "find returned {} entries", found.len());
+    ensure!(
+        found
+            .first()
+            .is_some_and(|entry| entry.path.as_str() == "/docs/contract.md"),
+        "find returned the wrong path"
+    );
+    let wrong_case = db
+        .find(
+            fixture.workspace,
+            Some(fixture.docs_id),
+            "*.MD",
+            DbReadCtx::autonomous(),
+        )
+        .await
+        .context("case-sensitive find")?;
+    ensure!(wrong_case.is_empty(), "find glob was not case-sensitive");
+    let directory = db
+        .find(fixture.workspace, None, "docs", DbReadCtx::autonomous())
+        .await
+        .context("find directory by basename")?;
+    ensure!(
+        directory
+            .first()
+            .is_some_and(|entry| entry.node.kind == NodeKind::Directory),
+        "find omitted matching directories"
+    );
+    let grep = db
+        .grep(
+            fixture.workspace,
+            Some(fixture.docs_id),
+            "SECOND",
+            true,
+            DbReadCtx::autonomous(),
+        )
+        .await
+        .context("grep contract file")?;
+    ensure!(grep.len() == 1, "grep returned {} entries", grep.len());
+    ensure!(
+        grep.first()
+            .is_some_and(|hit| hit.line_number == 1 && hit.line == "second line"),
+        "grep returned the wrong line"
+    );
+
+    let ops = db
+        .query_ops(
+            fixture.workspace,
+            OpFilter::new().with_node(fixture.file_id),
+            DbReadCtx::autonomous(),
+        )
+        .await
+        .context("query contract op log")?;
+    ensure!(
+        ops.len() == 2,
+        "expected create + write op, got {}",
+        ops.len()
+    );
+    Ok(())
+}
+
+// move/delete/restore 的状态转换共用一个 fixture，顺序本身就是被测契约。
+#[allow(clippy::too_many_lines)]
+async fn db_move_and_delete_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> Result<()> {
+    let archive = db
+        .create_node(
+            fixture.workspace,
+            None,
+            "archive",
+            NodeKind::Directory,
+            None,
+            op_ctx(),
+        )
+        .await
+        .context("create archive directory")?;
+    let archive_child = db
+        .create_node(
+            fixture.workspace,
+            Some(archive.id),
+            "child",
+            NodeKind::Directory,
+            None,
+            op_ctx(),
+        )
+        .await
+        .context("create archive child directory")?;
+    let Err(cycle) = db
+        .move_node(archive.id, Some(archive_child.id), "archive", op_ctx())
+        .await
+    else {
+        bail!("moving a directory into its child unexpectedly succeeded");
+    };
+    ensure!(
+        cycle.code == ErrorCode::InvalidInput,
+        "move cycle returned {}",
+        cycle.code
+    );
+    let moved = db
+        .move_node(
+            fixture.file_id,
+            Some(archive.id),
+            "moved.md",
+            idempotent_ctx("move-contract"),
+        )
+        .await
+        .context("move contract file")?;
+    ensure!(
+        moved.parent_id == Some(archive.id) && moved.name == "moved.md",
+        "move returned wrong metadata"
+    );
+    let replayed_move = db
+        .move_node(
+            fixture.file_id,
+            Some(archive.id),
+            "moved.md",
+            idempotent_ctx("move-contract"),
+        )
+        .await
+        .context("replay contract move")?;
+    ensure!(
+        replayed_move.id == moved.id,
+        "move replay changed node identity"
+    );
+    db.move_node(fixture.file_id, Some(archive.id), "later-name.md", op_ctx())
+        .await
+        .context("mutate node after idempotent move")?;
+    let historical_move = db
+        .move_node(
+            fixture.file_id,
+            Some(archive.id),
+            "moved.md",
+            idempotent_ctx("move-contract"),
+        )
+        .await
+        .context("replay move after later mutation")?;
+    ensure!(
+        historical_move == moved,
+        "move replay did not return the original node snapshot"
+    );
+    db.move_node(fixture.file_id, Some(archive.id), "moved.md", op_ctx())
+        .await
+        .context("restore current node name after replay check")?;
+    let moved_resolved = db
+        .resolve_path(
+            fixture.workspace,
+            &path("/archive/moved.md")?,
+            DbReadCtx::autonomous(),
+        )
+        .await
+        .context("resolve moved contract file")?;
+    ensure!(
+        moved_resolved.id == fixture.file_id,
+        "move changed node identity"
+    );
+
+    db.soft_delete(archive_child.id, false, op_ctx())
+        .await
+        .context("delete child before recursive parent batch")?;
+
+    let Err(not_empty) = db.soft_delete(archive.id, false, op_ctx()).await else {
+        bail!("non-recursive delete of non-empty directory unexpectedly succeeded");
+    };
+    ensure!(
+        not_empty.code == ErrorCode::NotEmpty,
+        "non-recursive delete returned {}",
+        not_empty.code
+    );
+    let deleted = db
+        .soft_delete(archive.id, true, idempotent_ctx("delete-archive"))
+        .await
+        .context("recursively soft-delete archive")?;
+    ensure!(
+        deleted >= 2,
+        "recursive delete affected only {deleted} node(s)"
+    );
+    let replayed_delete = db
+        .soft_delete(archive.id, true, idempotent_ctx("delete-archive"))
+        .await
+        .context("replay recursive archive delete")?;
+    ensure!(
+        replayed_delete == deleted,
+        "delete replay changed affected count"
+    );
+    let Err(deleted_path) = db
+        .resolve_path(
+            fixture.workspace,
+            &path("/archive/moved.md")?,
+            DbReadCtx::autonomous(),
+        )
+        .await
+    else {
+        bail!("soft-deleted path unexpectedly resolved");
+    };
+    ensure!(
+        deleted_path.code == ErrorCode::NotFound,
+        "soft-deleted path returned {}",
+        deleted_path.code
+    );
+    db.restore(archive.id, idempotent_ctx("restore-archive"))
+        .await
+        .context("restore archive directory")?;
+    db.restore(archive.id, idempotent_ctx("restore-archive"))
+        .await
+        .context("replay archive restore")?;
+    db.resolve_path(
+        fixture.workspace,
+        &path("/archive")?,
+        DbReadCtx::autonomous(),
+    )
+    .await
+    .context("resolve restored archive directory")?;
+    db.resolve_path(
+        fixture.workspace,
+        &path("/archive/moved.md")?,
+        DbReadCtx::autonomous(),
+    )
+    .await
+    .context("restore recursively deleted descendants")?;
+    let independently_deleted = db
+        .resolve_path(
+            fixture.workspace,
+            &path("/archive/child")?,
+            DbReadCtx::autonomous(),
+        )
+        .await;
+    ensure!(
+        independently_deleted.is_err_and(|error| error.code == ErrorCode::NotFound),
+        "restore revived a child deleted before the parent batch"
+    );
+    Ok(())
+}
+
+async fn db_name_reuse_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> Result<()> {
+    let disposable = db
+        .create_node(
+            fixture.workspace,
+            Some(fixture.docs_id),
+            "reusable.md",
+            NodeKind::File,
+            Some(NewRevision::inline_text("first", "text/markdown")),
+            op_ctx(),
+        )
+        .await
+        .context("create disposable file")?;
+    db.soft_delete(disposable.id, false, op_ctx())
+        .await
+        .context("soft-delete disposable file")?;
+    db.create_node(
+        fixture.workspace,
+        Some(fixture.docs_id),
+        "reusable.md",
+        NodeKind::File,
+        Some(NewRevision::inline_text("second", "text/markdown")),
+        op_ctx(),
+    )
+    .await
+    .context("reuse name after soft-delete")?;
+    Ok(())
+}
+
+async fn db_concurrency_contract(db: &dyn DbAdapter) -> Result<()> {
+    let workspace = Uuid::new_v4();
+    let first = db.create_node(
+        workspace,
+        None,
+        "race.txt",
+        NodeKind::File,
+        Some(NewRevision::inline_text("same", "text/plain")),
+        op_ctx(),
+    );
+    let second = db.create_node(
+        workspace,
+        None,
+        "race.txt",
+        NodeKind::File,
+        Some(NewRevision::inline_text("same", "text/plain")),
+        op_ctx(),
+    );
+    let (first, second) = tokio::join!(first, second);
+    let results = [first, second];
+    ensure!(
+        results.iter().filter(|result| result.is_ok()).count() == 1,
+        "concurrent same-name create did not have exactly one winner: {results:?}"
+    );
+    ensure!(
+        results.iter().any(|result| result
+            .as_ref()
+            .is_err_and(|error| error.code == ErrorCode::AlreadyExists)),
+        "concurrent same-name loser did not return already_exists: {results:?}"
+    );
+
+    let first = db.create_node(
+        workspace,
+        None,
+        "idempotent-race.txt",
+        NodeKind::File,
+        Some(NewRevision::inline_text("same", "text/plain")),
+        idempotent_ctx("concurrent-idempotency"),
+    );
+    let second = db.create_node(
+        workspace,
+        None,
+        "idempotent-race.txt",
+        NodeKind::File,
+        Some(NewRevision::inline_text("same", "text/plain")),
+        idempotent_ctx("concurrent-idempotency"),
+    );
+    let (first, second) = tokio::join!(first, second);
+    let first = first.context("first concurrent idempotent create")?;
+    let second = second.context("concurrent idempotent replay")?;
+    ensure!(
+        first.id == second.id,
+        "concurrent idempotent requests returned different nodes"
+    );
+
+    let root = db
+        .create_node(
+            workspace,
+            None,
+            "delete-create-race",
+            NodeKind::Directory,
+            None,
+            op_ctx(),
+        )
+        .await
+        .context("create delete/create race root")?;
+    let deleting = db.soft_delete(root.id, true, op_ctx());
+    let creating = db.create_node(
+        workspace,
+        Some(root.id),
+        "late-child.txt",
+        NodeKind::File,
+        Some(NewRevision::inline_text("late", "text/plain")),
+        op_ctx(),
+    );
+    let (deleted, created) = tokio::join!(deleting, creating);
+    deleted.context("recursive delete in create race")?;
+    if let Err(error) = created {
+        ensure!(
+            error.code == ErrorCode::NotFound,
+            "create/delete race returned unexpected create error: {error}"
+        );
+    }
+    let live_child = db
+        .resolve_path(
+            workspace,
+            &path("/delete-create-race/late-child.txt")?,
+            DbReadCtx::autonomous(),
+        )
+        .await;
+    ensure!(
+        live_child.is_err_and(|error| error.code == ErrorCode::NotFound),
+        "concurrent recursive delete left a live child under a deleted parent"
+    );
+    Ok(())
+}
+
+async fn db_contract(db: &dyn DbAdapter) -> Result<()> {
+    let fixture = provision_db_fixture(db).await?;
+    db_namespace_contract(db, &fixture).await?;
+    db_revision_contract(db, &fixture).await?;
+    db_search_and_log_contract(db, &fixture).await?;
+    db_move_and_delete_contract(db, &fixture).await?;
+    db_name_reuse_contract(db, &fixture).await?;
+    db_concurrency_contract(db).await
+}
+
+async fn storage_contract(storage: &dyn StorageAdapter, label: &str) -> Result<()> {
+    let key = format!("contract/{}/payload.bin", Uuid::new_v4());
+    storage
+        .put(
+            &key,
+            Bytes::from_static(b"0123456789"),
+            "application/octet-stream",
+        )
+        .await
+        .with_context(|| format!("{label}: put object"))?;
+    let full = storage
+        .get(&key, None)
+        .await
+        .with_context(|| format!("{label}: get object"))?;
+    ensure!(&full[..] == b"0123456789", "{label}: full read mismatch");
+    let range = storage
+        .get(&key, Some(2..6))
+        .await
+        .with_context(|| format!("{label}: range read"))?;
+    ensure!(&range[..] == b"2345", "{label}: range read mismatch");
+    let prefix = key
+        .rsplit_once('/')
+        .map_or(key.as_str(), |(value, _name)| value);
+    let listed = storage
+        .list(prefix)
+        .await
+        .with_context(|| format!("{label}: list objects"))?;
+    ensure!(
+        listed.iter().any(|listed_key| listed_key == &key),
+        "{label}: list did not return {key}: {listed:?}"
+    );
+    let partial_prefix = format!("{prefix}/pay");
+    let partial = storage
+        .list(&partial_prefix)
+        .await
+        .with_context(|| format!("{label}: partial-prefix list"))?;
+    ensure!(
+        partial.iter().any(|listed_key| listed_key == &key),
+        "{label}: partial-prefix list did not return {key}: {partial:?}"
+    );
+    for invalid in ["/absolute", "../escape", "a/./b", "a//b", "nul\0key"] {
+        let Err(error) = storage
+            .put(
+                invalid,
+                Bytes::from_static(b"x"),
+                "application/octet-stream",
+            )
+            .await
+        else {
+            bail!("{label}: invalid key {invalid:?} unexpectedly succeeded");
+        };
+        ensure!(
+            error.code == ErrorCode::InvalidPath,
+            "{label}: invalid key returned {}",
+            error.code
+        );
+    }
+
+    let presign = storage.presign_get(&key, Duration::from_mins(1)).await;
+    if storage.capabilities().presign_get {
+        let url = presign.with_context(|| format!("{label}: presign GET"))?;
+        ensure!(url.starts_with("http"), "{label}: malformed presign URL");
+    } else {
+        let Err(error) = presign else {
+            bail!("{label}: presign unexpectedly succeeded");
+        };
+        ensure!(
+            error.code == ErrorCode::Unsupported,
+            "{label}: unsupported presign returned {}",
+            error.code
+        );
+    }
+
+    storage
+        .delete(&key)
+        .await
+        .with_context(|| format!("{label}: delete object"))?;
+    ensure!(
+        storage.get(&key, None).await.is_err(),
+        "{label}: deleted object remained readable"
+    );
+    Ok(())
+}
+
+async fn l1_inline_contract(fs: &WorkspaceFs, label: &str) -> Result<Uuid> {
+    fs.mkdir(&path("/notes")?, false)
+        .await
+        .context("L1 mkdir")?;
+    fs.write(
+        &path("/notes/inline.md")?,
+        Bytes::from_static(b"hello matrix"),
+        WriteOpts::new().with_mime_type("text/markdown"),
+    )
+    .await
+    .context("L1 inline write")?;
+    let inline = fs
+        .read(&path("/notes/inline.md")?)
+        .await
+        .context("L1 inline read")?;
+    ensure!(inline.inline, "{label}: text should be inline");
+    ensure!(
+        &inline.data[..] == b"hello matrix",
+        "{label}: inline mismatch"
+    );
+    let first_stat = fs
+        .stat(&path("/notes/inline.md")?)
+        .await
+        .context("L1 stat inline file")?;
+    ensure!(
+        first_stat.size_bytes == 12,
+        "{label}: inline stat size mismatch"
+    );
+    ensure!(
+        first_stat.mime_type == "text/markdown",
+        "{label}: inline stat MIME mismatch"
+    );
+    let first_revision = first_stat
+        .current_revision_id
+        .context("L1 stat omitted current revision")?;
+
+    let listed = fs.list(&path("/notes")?).await.context("L1 list")?;
+    ensure!(
+        listed
+            .iter()
+            .any(|entry| entry.path.as_str() == "/notes/inline.md"),
+        "{label}: L1 list omitted inline file"
+    );
+    let found = fs.find(&path("/")?, "*.md").await.context("L1 find")?;
+    ensure!(
+        found
+            .iter()
+            .any(|entry| entry.path.as_str() == "/notes/inline.md"),
+        "{label}: L1 find omitted inline file"
+    );
+    Ok(first_revision)
+}
+
+async fn l1_version_contract(fs: &WorkspaceFs, label: &str, first_revision: Uuid) -> Result<()> {
+    fs.write(
+        &path("/notes/inline.md")?,
+        Bytes::from_static(b"changed matrix"),
+        WriteOpts::new()
+            .with_mime_type("text/markdown")
+            .with_base_revision(first_revision),
+    )
+    .await
+    .context("L1 CAS overwrite")?;
+    let changed = fs
+        .read(&path("/notes/inline.md")?)
+        .await
+        .context("L1 read overwritten file")?;
+    ensure!(
+        &changed.data[..] == b"changed matrix",
+        "{label}: overwrite mismatch"
+    );
+    fs.undo(&path("/notes/inline.md")?, first_revision)
+        .await
+        .context("L1 undo")?;
+    let undone = fs
+        .read(&path("/notes/inline.md")?)
+        .await
+        .context("L1 read undone file")?;
+    ensure!(
+        &undone.data[..] == b"hello matrix",
+        "{label}: undo mismatch"
+    );
+    Ok(())
+}
+
+async fn l1_external_contract(
+    fs: &WorkspaceFs,
+    storage: &dyn StorageAdapter,
+    label: &str,
+) -> Result<()> {
+    let external_data = Bytes::from(vec![0xA5; 128]);
+    fs.write(
+        &path("/notes/blob.bin")?,
+        external_data.clone(),
+        WriteOpts::new().with_mime_type("application/octet-stream"),
+    )
+    .await
+    .context("L1 external write")?;
+    let external = fs
+        .read(&path("/notes/blob.bin")?)
+        .await
+        .context("L1 external read")?;
+    ensure!(!external.inline, "{label}: binary should be external");
+    ensure!(external.data == external_data, "{label}: external mismatch");
+
+    let read_url = fs
+        .read_url(&path("/notes/blob.bin")?, Duration::from_mins(1))
+        .await;
+    if storage.capabilities().presign_get {
+        let url = read_url.context("L1 presign GET")?;
+        ensure!(url.starts_with("http"), "{label}: malformed L1 URL");
+    } else {
+        let Err(error) = read_url else {
+            bail!("{label}: L1 read_url unexpectedly succeeded");
+        };
+        ensure!(
+            error.code == ErrorCode::Unsupported,
+            "{label}: L1 read_url returned {}",
+            error.code
+        );
+    }
+    Ok(())
+}
+
+async fn l1_search_move_and_audit_contract(fs: &WorkspaceFs, label: &str) -> Result<()> {
+    let grep = fs
+        .grep(&path("/notes")?, "MATRIX", true)
+        .await
+        .context("L1 grep")?;
+    ensure!(grep.len() == 1, "{label}: L1 grep returned {}", grep.len());
+    fs.r#move(&path("/notes/inline.md")?, &path("/notes/renamed.md")?)
+        .await
+        .context("L1 move")?;
+    fs.remove(&path("/notes/renamed.md")?, false)
+        .await
+        .context("L1 remove")?;
+    fs.restore(&path("/notes/renamed.md")?)
+        .await
+        .context("L1 restore")?;
+    let restored = fs
+        .read(&path("/notes/renamed.md")?)
+        .await
+        .context("L1 read restored file")?;
+    ensure!(
+        &restored.data[..] == b"hello matrix",
+        "{label}: restore mismatch"
+    );
+    let ops = fs
+        .log(Some(&path("/notes/renamed.md")?), 50)
+        .await
+        .context("L1 operation log")?;
+    ensure!(!ops.is_empty(), "{label}: L1 operation log is empty");
+    let expected_actor = format!("agent:matrix-session/{label}");
+    ensure!(
+        ops.iter()
+            .all(|entry| entry.actor.as_deref() == Some(expected_actor.as_str())),
+        "{label}: L1 operation log lost actor attribution"
+    );
+    Ok(())
+}
+
+async fn l1_error_contract(fs: &WorkspaceFs, label: &str) -> Result<()> {
+    let missing = fs.read(&path("/missing")?).await;
+    let Err(error) = missing else {
+        bail!("{label}: missing read unexpectedly succeeded");
+    };
+    ensure!(
+        error.code == ErrorCode::NotFound,
+        "{label}: missing read returned {}",
+        error.code
+    );
+    ensure!(
+        !error.to_json_line().contains('\n'),
+        "{label}: structured error is not one line"
+    );
+    Ok(())
+}
+
+async fn l1_contract(
+    db: Arc<dyn DbAdapter>,
+    storage: Arc<dyn StorageAdapter>,
+    label: &str,
+) -> Result<()> {
+    let fs = WorkspaceFs::new(
+        db,
+        storage.clone(),
+        Uuid::new_v4(),
+        Actor::agent("matrix-session", label),
+        32,
+    );
+    let first_revision = l1_inline_contract(&fs, label).await?;
+    l1_version_contract(&fs, label, first_revision).await?;
+    l1_external_contract(&fs, &*storage, label).await?;
+    l1_search_move_and_audit_contract(&fs, label).await?;
+    l1_error_contract(&fs, label).await
+}
+
+async fn scoped_savepoint_body(
+    fs: &WorkspaceFs,
+    tx: &mut (dyn std::any::Any + Send),
+    label: &str,
+) -> Result<()> {
+    let mut scoped = fs.with_tx(tx);
+    let Err(conflict) = scoped.r#move(&path("/a.txt")?, &path("/b.txt")?).await else {
+        bail!("{label}: duplicate move unexpectedly succeeded");
+    };
+    ensure!(
+        conflict.code == ErrorCode::AlreadyExists,
+        "{label}: duplicate move returned {}",
+        conflict.code
+    );
+    scoped
+        .write(
+            &path("/after-error.txt")?,
+            Bytes::from_static(b"savepoint survived"),
+            WriteOpts::new().with_mime_type("text/plain"),
+        )
+        .await
+        .context("write after failed operation")?;
+    let content = scoped
+        .read(&path("/after-error.txt")?)
+        .await
+        .context("read after failed operation")?;
+    ensure!(
+        content.data == Bytes::from_static(b"savepoint survived"),
+        "{label}: transaction was not usable after failed operation"
+    );
+    Ok(())
+}
+
+async fn host_transaction_contract(kind: DbKind, handle: &DbHandle, label: &str) -> Result<()> {
+    use sqlx::Connection as _;
+
+    let fs = WorkspaceFs::new(
+        handle.adapter.clone(),
+        Arc::new(MemoryAdapter::new()),
+        Uuid::new_v4(),
+        Actor::agent("matrix-host-tx", label),
+        64 * 1024,
+    );
+    for name in ["/a.txt", "/b.txt"] {
+        fs.write(
+            &path(name)?,
+            Bytes::from_static(b"baseline"),
+            WriteOpts::new().with_mime_type("text/plain"),
+        )
+        .await
+        .with_context(|| format!("{label}: create {name}"))?;
+    }
+
+    match kind {
+        DbKind::Sqlite => {
+            let mut connection = sqlx::sqlite::SqliteConnection::connect(&handle.url)
+                .await
+                .context("connect SQLite host transaction")?;
+            let mut tx = connection
+                .begin()
+                .await
+                .context("begin SQLite host transaction")?;
+            scoped_savepoint_body(&fs, &mut *tx, label).await?;
+            tx.rollback()
+                .await
+                .context("rollback SQLite host transaction")?;
+        }
+        DbKind::Postgres => {
+            let mut connection = sqlx::postgres::PgConnection::connect(&handle.url)
+                .await
+                .context("connect PostgreSQL host transaction")?;
+            let mut tx = connection
+                .begin()
+                .await
+                .context("begin PostgreSQL host transaction")?;
+            scoped_savepoint_body(&fs, &mut *tx, label).await?;
+            tx.rollback()
+                .await
+                .context("rollback PostgreSQL host transaction")?;
+        }
+    }
+    let rolled_back = fs.stat(&path("/after-error.txt")?).await;
+    ensure!(
+        rolled_back.is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: host rollback did not erase post-error write"
+    );
+    Ok(())
+}
+
+async fn run_case(
+    db_kind: DbKind,
+    storage_kind: StorageKind,
+    postgres_url: &str,
+    minio_endpoint: &str,
+) -> Result<()> {
+    let label = format!("{db_kind}+{storage_kind}");
+    let db = open_db(db_kind, postgres_url)
+        .await
+        .with_context(|| format!("{label}: provision database"))?;
+    let storage = open_storage(storage_kind, minio_endpoint, Uuid::new_v4())
+        .with_context(|| format!("{label}: provision storage"))?;
+    db_contract(&*db.adapter)
+        .await
+        .with_context(|| format!("{label}: DB contract"))?;
+    storage_contract(&*storage.adapter, &label)
+        .await
+        .with_context(|| format!("{label}: storage contract"))?;
+    host_transaction_contract(db_kind, &db, &label)
+        .await
+        .with_context(|| format!("{label}: host transaction contract"))?;
+    l1_contract(db.adapter, storage.adapter.clone(), &label)
+        .await
+        .with_context(|| format!("{label}: L1 contract"))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker; run `make test-contract`"]
+async fn all_six_adapter_combinations() -> Result<()> {
+    let postgres = Postgres::default()
+        .with_tag("17.6-alpine")
+        .start()
+        .await
+        .context("start PostgreSQL 17 testcontainer")?;
+    let postgres_host = postgres
+        .get_host()
+        .await
+        .context("resolve PostgreSQL testcontainer host")?;
+    let postgres_port = postgres
+        .get_host_port_ipv4(POSTGRES_PORT)
+        .await
+        .context("resolve PostgreSQL testcontainer port")?;
+    let postgres_url =
+        format!("postgres://postgres:postgres@{postgres_host}:{postgres_port}/postgres");
+
+    let minio = MinIO::default()
+        .with_env_var("MINIO_ROOT_USER", S3_ACCESS_KEY)
+        .with_env_var("MINIO_ROOT_PASSWORD", S3_SECRET_KEY)
+        .start()
+        .await
+        .context("start MinIO testcontainer")?;
+    let minio_host = minio
+        .get_host()
+        .await
+        .context("resolve MinIO testcontainer host")?;
+    let minio_port = minio
+        .get_host_port_ipv4(MINIO_PORT)
+        .await
+        .context("resolve MinIO testcontainer port")?;
+    let minio_endpoint = format!("http://{minio_host}:{minio_port}");
+    create_minio_bucket(&minio_endpoint).await?;
+
+    for db_kind in [DbKind::Sqlite, DbKind::Postgres] {
+        for storage_kind in [StorageKind::Memory, StorageKind::Local, StorageKind::S3] {
+            run_case(db_kind, storage_kind, &postgres_url, &minio_endpoint).await?;
+        }
+    }
+    Ok(())
+}

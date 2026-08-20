@@ -214,6 +214,8 @@ CREATE TABLE holtfs_schema_migrations (
 );
 ```
 
+`schema_version()` 是 runtime 的只读门禁：记账表缺失/空表返回 0，其余数据库错误不得伪装成 0；`ensure_schema()` 将 0 映射为结构化 `schema_missing`，低于编译期版本映射为 `schema_version_too_old`。`verify()` 不只比较记账 checksum，还必须核对双方言的实际契约列/类型和必要索引（PG 另核对 `nodes_current_revision_fk`），以便在 checksum 未变但表被手工修改时报告 drift。PG 可配 schema 名进入限定标识符前必须通过未加引号 ASCII SQL identifier 校验，禁止拼接任意调用方文本。
+
 ### 3.6 可选：pg_trgm 加速（仅 postgres）
 
 ```sql

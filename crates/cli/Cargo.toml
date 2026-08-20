@@ -11,6 +11,7 @@ homepage.workspace = true
 [[bin]]
 name = "holtfs"
 path = "src/main.rs"
+doc = false
 
 [lints]
 workspace = true

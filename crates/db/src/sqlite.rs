@@ -7,15 +7,23 @@
 //! - `OpCtx.tx` 为 `Some` 时加入宿主事务（downcast 到 `SqliteConnection`， 方言不匹配返回
 //!   `dialect_mismatch`）。
 
-use std::str::FromStr as _;
+use std::{
+    any::Any,
+    borrow::Cow,
+    collections::HashSet,
+    ops::{Deref, DerefMut},
+    str::FromStr as _,
+};
 
 use async_trait::async_trait;
 use holtfs_core::{
-    DbAdapter, Dialect, ErrorCode, FsError, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpCtx,
-    OpEntry, OpFilter, OpKind, Revision, RevisionContent, RevisionStatus, Storage, WorkspacePath,
+    DbAdapter, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit, NewRevision, Node, NodeEntry,
+    NodeKind, OpCtx, OpEntry, OpFilter, OpKind, Revision, RevisionContent, RevisionStatus, Storage,
+    WorkspacePath, validate_name_glob,
 };
 use sqlx::{
-    Row as _,
+    Connection as _, Row as _,
+    pool::PoolConnection,
     sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePool},
 };
 use uuid::Uuid;
@@ -34,6 +42,7 @@ impl SqliteAdapter {
         let opts = SqliteConnectOptions::from_str(url)
             .map_err(|e| FsError::new(ErrorCode::InvalidInput, format!("invalid sqlite url: {e}")))?
             .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5))
             .create_if_missing(true);
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1) // 内存库按连接隔离；池 1 保证事务与校验查询看到同一个库
@@ -47,6 +56,121 @@ impl SqliteAdapter {
     #[must_use]
     pub fn from_pool(pool: SqlitePool) -> Self {
         Self { pool }
+    }
+}
+
+/// 写操作所用的连接：自治模式持有 adapter 自己的事务；宿主模式重借调用方连接。
+/// 两种形态实现同一 `Deref<Target = SqliteConnection>`，使写路径只维护一份 SQL。
+enum SqliteWriteConnection<'a> {
+    Autonomous(sqlx::Transaction<'a, sqlx::Sqlite>),
+    Host(sqlx::Transaction<'a, sqlx::Sqlite>),
+}
+
+impl<'a> SqliteWriteConnection<'a> {
+    async fn begin(
+        pool: &'a SqlitePool,
+        host: Option<&'a mut (dyn Any + Send)>,
+    ) -> Result<Self, FsError> {
+        if let Some(host) = host {
+            let actual = if host.is::<sqlx::postgres::PgConnection>() {
+                "postgres"
+            } else {
+                "unknown"
+            };
+            let connection = host
+                .downcast_mut::<SqliteConnection>()
+                .ok_or_else(|| FsError::dialect_mismatch(Dialect::Sqlite, actual))?;
+            return connection
+                .begin()
+                .await
+                .map(Self::Host)
+                .map_err(|error| map_db_err("begin host savepoint", &error));
+        }
+        let connection = pool
+            .acquire()
+            .await
+            .map_err(|e| map_db_err("acquire write connection", &e))?;
+        sqlx::Transaction::begin(connection, Some(Cow::Borrowed("BEGIN IMMEDIATE")))
+            .await
+            .map(Self::Autonomous)
+            .map_err(|e| map_db_err("begin", &e))
+    }
+
+    async fn commit(self) -> Result<(), FsError> {
+        match self {
+            Self::Autonomous(tx) | Self::Host(tx) => {
+                tx.commit().await.map_err(|e| map_db_err("commit", &e))
+            }
+        }
+    }
+}
+
+impl Deref for SqliteWriteConnection<'_> {
+    type Target = SqliteConnection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Autonomous(tx) => tx,
+            Self::Host(conn) => conn,
+        }
+    }
+}
+
+impl DerefMut for SqliteWriteConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Autonomous(tx) => tx,
+            Self::Host(conn) => conn,
+        }
+    }
+}
+
+/// 读操作所用的连接。事务内读取必须复用宿主连接，才能看见未提交的前序写入。
+enum SqliteReadConnection<'a> {
+    Pooled(PoolConnection<sqlx::Sqlite>),
+    Host(&'a mut SqliteConnection),
+}
+
+impl<'a> SqliteReadConnection<'a> {
+    async fn acquire(
+        pool: &SqlitePool,
+        host: Option<&'a mut (dyn Any + Send)>,
+    ) -> Result<Self, FsError> {
+        if let Some(host) = host {
+            let actual = if host.is::<sqlx::postgres::PgConnection>() {
+                "postgres"
+            } else {
+                "unknown"
+            };
+            return host
+                .downcast_mut::<SqliteConnection>()
+                .map(Self::Host)
+                .ok_or_else(|| FsError::dialect_mismatch(Dialect::Sqlite, actual));
+        }
+        pool.acquire()
+            .await
+            .map(Self::Pooled)
+            .map_err(|e| map_db_err("acquire read connection", &e))
+    }
+}
+
+impl Deref for SqliteReadConnection<'_> {
+    type Target = SqliteConnection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Pooled(conn) => conn,
+            Self::Host(conn) => conn,
+        }
+    }
+}
+
+impl DerefMut for SqliteReadConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Pooled(conn) => conn,
+            Self::Host(conn) => conn,
+        }
     }
 }
 
@@ -112,13 +236,23 @@ fn row_to_revision(r: &sqlx::sqlite::SqliteRow) -> Result<Revision, FsError> {
             text: r
                 .try_get::<Option<String>, _>("content_text")
                 .map_err(|e| map_db_err("read content_text", &e))?
-                .unwrap_or_default(),
+                .ok_or_else(|| {
+                    FsError::new(
+                        ErrorCode::Internal,
+                        "inline revision is missing content_text",
+                    )
+                })?,
         },
         Storage::External => RevisionContent::External {
             content_key: r
                 .try_get::<Option<String>, _>("content_key")
                 .map_err(|e| map_db_err("read content_key", &e))?
-                .unwrap_or_default(),
+                .ok_or_else(|| {
+                    FsError::new(
+                        ErrorCode::Internal,
+                        "external revision is missing content_key",
+                    )
+                })?,
         },
     };
     let status_str: String = r
@@ -196,31 +330,58 @@ fn row_to_opentry(r: &sqlx::sqlite::SqliteRow) -> Result<OpEntry, FsError> {
 }
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
 // ---------- 写路径辅助（单事务内调用，参数为 &mut SqliteConnection） ----------
 
-/// 请求指纹（幂等冲突检测）：稳定的键值对拼接。
+/// 请求指纹（幂等冲突检测）：JSON 负责转义 hostile 字段，避免分隔符碰撞。
 fn fingerprint(pairs: &[(&str, &str)]) -> String {
-    pairs
+    let fields = pairs
         .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|(key, value)| {
+            (
+                (*key).to_string(),
+                serde_json::Value::String((*value).to_string()),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    serde_json::Value::Object(fields).to_string()
 }
 
-/// 幂等检查。同键同指纹 → 返回既有的 to_revision_id（重放）；同键异指纹 →
-/// `idempotency_conflict`；无此键 → Ok(None) 继续写入。
+#[derive(Debug)]
+struct IdemReplay {
+    node_id: Option<String>,
+    revision_id: Option<String>,
+    detail: serde_json::Value,
+}
+
+fn replay_node_snapshot(replay: &IdemReplay) -> Result<Option<Node>, FsError> {
+    replay
+        .detail
+        .get("result_node")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| {
+            FsError::new(
+                ErrorCode::Internal,
+                format!("invalid node snapshot in idempotency record: {error}"),
+            )
+        })
+}
+
+/// 幂等检查。同键同指纹 → 返回首次操作的结果引用；同键异指纹 →
+/// `idempotency_conflict`；无此键 → `Ok(None)` 继续写入。
 async fn idem_check(
     conn: &mut SqliteConnection,
     ws: &str,
     key: Option<&str>,
     fp: &str,
-) -> Result<Option<String>, FsError> {
+) -> Result<Option<IdemReplay>, FsError> {
     let Some(key) = key else { return Ok(None) };
     let row = sqlx::query(
-        "SELECT to_revision_id, detail FROM holtfs_op_log
+        "SELECT node_id, to_revision_id, detail FROM holtfs_op_log
          WHERE workspace_id=? AND idempotency_key=? ORDER BY created_at DESC, log_id DESC LIMIT 1",
     )
     .bind(ws)
@@ -241,10 +402,17 @@ async fn idem_check(
     if stored_fp != fp {
         return Err(FsError::idempotency_conflict(key));
     }
-    let rid: Option<String> = row
+    let node_id = row
+        .try_get("node_id")
+        .map_err(|e| map_db_err("idem node", &e))?;
+    let revision_id = row
         .try_get("to_revision_id")
         .map_err(|e| map_db_err("idem rev", &e))?;
-    Ok(rid)
+    Ok(Some(IdemReplay {
+        node_id,
+        revision_id,
+        detail,
+    }))
 }
 
 /// 在事务内插一条 op log。
@@ -293,21 +461,34 @@ impl DbAdapter for SqliteAdapter {
         Dialect::Sqlite
     }
 
-    async fn resolve_path(&self, ws: Uuid, path: &WorkspacePath) -> Result<Node, FsError> {
-        self.resolve_path_impl(ws, path, false).await
+    async fn resolve_path(
+        &self,
+        ws: Uuid,
+        path: &WorkspacePath,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<Node, FsError> {
+        let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
+        self.resolve_path_impl(&mut conn, ws, path, false).await
     }
 
-    async fn resolve_path_any(&self, ws: Uuid, path: &WorkspacePath) -> Result<Node, FsError> {
-        self.resolve_path_impl(ws, path, true).await
+    async fn resolve_path_any(
+        &self,
+        ws: Uuid,
+        path: &WorkspacePath,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<Node, FsError> {
+        let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
+        self.resolve_path_impl(&mut conn, ws, path, true).await
     }
 
-    async fn get_node(&self, ws: Uuid, id: Uuid) -> Result<Node, FsError> {
+    async fn get_node(&self, ws: Uuid, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Node, FsError> {
+        let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
         let row = sqlx::query(
             "SELECT * FROM holtfs_nodes WHERE workspace_id=? AND id=? AND deleted_at IS NULL",
         )
         .bind(ws.to_string())
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| map_db_err("get_node", &e))?;
         let Some(row) = row else {
@@ -320,14 +501,16 @@ impl DbAdapter for SqliteAdapter {
         &self,
         ws: Uuid,
         parent: Option<Uuid>,
+        ctx: DbReadCtx<'_>,
     ) -> Result<Vec<NodeEntry>, FsError> {
+        let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
         let rows = match parent {
             None => sqlx::query(
                 "SELECT * FROM holtfs_nodes WHERE workspace_id=? AND parent_id IS NULL AND \
                  deleted_at IS NULL ORDER BY name",
             )
             .bind(ws.to_string())
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *conn)
             .await
             .map_err(|e| map_db_err("list_children root", &e))?,
             Some(p) => sqlx::query(
@@ -336,27 +519,28 @@ impl DbAdapter for SqliteAdapter {
             )
             .bind(ws.to_string())
             .bind(p.to_string())
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *conn)
             .await
             .map_err(|e| map_db_err("list_children", &e))?,
         };
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             let node = row_to_node(r)?;
-            let path = self.build_path(&node).await?;
+            let path = self.build_path(&mut conn, &node).await?;
             out.push(NodeEntry::new(node, path));
         }
         Ok(out)
     }
 
-    async fn read_current(&self, node: Uuid) -> Result<Revision, FsError> {
+    async fn read_current(&self, node: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
+        let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
         let row = sqlx::query(
             "SELECT r.* FROM holtfs_revisions r
              JOIN holtfs_nodes n ON n.current_revision_id = r.id
-             WHERE n.id=? AND n.deleted_at IS NULL AND r.status='committed'",
+             WHERE n.id=? AND r.node_id=n.id AND n.deleted_at IS NULL AND r.status='committed'",
         )
         .bind(node.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| map_db_err("read_current", &e))?;
         let Some(row) = row else {
@@ -365,10 +549,11 @@ impl DbAdapter for SqliteAdapter {
         row_to_revision(&row)
     }
 
-    async fn read_revision(&self, id: Uuid) -> Result<Revision, FsError> {
+    async fn read_revision(&self, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
+        let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
         let row = sqlx::query("SELECT * FROM holtfs_revisions WHERE id=?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(|e| map_db_err("read_revision", &e))?;
         let Some(row) = row else {
@@ -386,29 +571,73 @@ impl DbAdapter for SqliteAdapter {
         rev: Option<NewRevision>,
         ctx: OpCtx<'_>,
     ) -> Result<Node, FsError> {
+        WorkspacePath::root().join(name)?;
+        match (kind, rev.as_ref()) {
+            (NodeKind::Directory, None) => {}
+            (NodeKind::File, Some(revision)) => {
+                revision.validate_committed()?;
+                if revision.operation != OpKind::Write {
+                    return Err(FsError::new(
+                        ErrorCode::InvalidInput,
+                        "a file's initial revision operation must be write",
+                    ));
+                }
+                if revision.base_revision_id.is_some() {
+                    return Err(FsError::new(
+                        ErrorCode::InvalidInput,
+                        "a file's initial revision must not declare base_revision_id",
+                    ));
+                }
+            }
+            (NodeKind::Directory, Some(_)) => {
+                return Err(FsError::new(
+                    ErrorCode::WrongKind,
+                    "directories cannot have revisions",
+                ));
+            }
+            (NodeKind::File, None) => {
+                return Err(FsError::new(
+                    ErrorCode::InvalidInput,
+                    "files require an initial committed revision",
+                ));
+            }
+        }
         let ws_s = ws.to_string();
         let parent_s = parent.map(|p| p.to_string());
+        let revision_fp = rev
+            .as_ref()
+            .map_or_else(|| "none".to_string(), NewRevision::request_fingerprint);
         let fp = fingerprint(&[
             ("op", "create"),
             ("ws", &ws_s),
             ("parent", parent_s.as_deref().unwrap_or("")),
             ("name", name),
             ("kind", kind.as_str()),
+            ("revision", &revision_fp),
         ]);
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_db_err("begin", &e))?;
+        let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
 
-        // 幂等：同键同指纹 → 读回既有节点返回
-        if let Some(existing_rev) =
+        // 幂等：同键同指纹 → 读回首次创建的节点（目录也没有 revision）。
+        if let Some(replay) =
             idem_check(&mut tx, &ws_s, ctx.idempotency_key.as_deref(), &fp).await?
         {
-            let _ = existing_rev; // create 路径的幂等以「读回节点」表达，见下
+            if let Some(node) = replay_node_snapshot(&replay)? {
+                tx.commit().await?;
+                return Ok(node);
+            }
+            let node_id = replay.node_id.ok_or_else(|| {
+                FsError::new(ErrorCode::Internal, "create replay is missing node_id")
+            })?;
+            let row = sqlx::query("SELECT * FROM holtfs_nodes WHERE id=?")
+                .bind(node_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_db_err("create_node replay readback", &e))?;
+            let node = row_to_node(&row)?;
+            tx.commit().await?;
+            return Ok(node);
         }
-        // 注：create 的幂等重放用 to_revision_id 查节点不回得去（目录无 revision），
-        // 因此 create 路径的幂等用「同指纹冲突即 already_exists」兜底——见下。
+        validate_sqlite_parent(&mut tx, &ws_s, parent_s.as_deref()).await?;
 
         let node_id = Uuid::new_v4().to_string();
         let now = now_rfc3339();
@@ -426,12 +655,6 @@ impl DbAdapter for SqliteAdapter {
         .execute(&mut *tx)
         .await;
         if let Err(e) = res {
-            let msg = e.to_string();
-            if msg.contains("UNIQUE") {
-                return Err(FsError::already_exists(format!(
-                    "{name} (parent {parent_s:?})"
-                )));
-            }
             return Err(map_db_err("create_node insert", &e));
         }
         // 初始 revision（文件才有）
@@ -473,6 +696,12 @@ impl DbAdapter for SqliteAdapter {
                 .map_err(|e| map_db_err("create_node set current", &e))?;
             to_rev = Some(rid);
         }
+        let row = sqlx::query("SELECT * FROM holtfs_nodes WHERE id=?")
+            .bind(&node_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("create_node readback", &e))?;
+        let node = row_to_node(&row)?;
         log_op(
             &mut tx,
             &ws_s,
@@ -489,16 +718,11 @@ impl DbAdapter for SqliteAdapter {
             serde_json::json!({
                 "name": name, "kind": kind.as_str(),
                 "request_fingerprint": fp,
+                "result_node": &node,
             }),
         )
         .await?;
-        let row = sqlx::query("SELECT * FROM holtfs_nodes WHERE id=?")
-            .bind(&node_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("create_node readback", &e))?;
-        let node = row_to_node(&row)?;
-        tx.commit().await.map_err(|e| map_db_err("commit", &e))?;
+        tx.commit().await?;
         Ok(node)
     }
 
@@ -508,21 +732,19 @@ impl DbAdapter for SqliteAdapter {
         rev: NewRevision,
         ctx: OpCtx<'_>,
     ) -> Result<Revision, FsError> {
+        rev.validate_committed()?;
         let node_s = node.to_string();
+        let revision_fp = rev.request_fingerprint();
         let fp = fingerprint(&[
-            ("op", "write"),
+            ("op", rev.operation.as_str()),
             ("node", &node_s),
-            ("hash", &rev.content_hash),
+            ("revision", &revision_fp),
         ]);
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_db_err("begin", &e))?;
+        let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
 
         // 读当前节点（CAS 与幂等都需要 workspace_id 与当前指针）
         let row = sqlx::query(
-            "SELECT current_revision_id FROM holtfs_nodes WHERE id=? AND deleted_at IS NULL",
+            "SELECT current_revision_id, kind FROM holtfs_nodes WHERE id=? AND deleted_at IS NULL",
         )
         .bind(&node_s)
         .fetch_optional(&mut *tx)
@@ -534,19 +756,31 @@ impl DbAdapter for SqliteAdapter {
         let cur: Option<String> = row
             .try_get("current_revision_id")
             .map_err(|e| map_db_err("write_revision cur", &e))?;
+        let kind: String = row
+            .try_get("kind")
+            .map_err(|e| map_db_err("write_revision kind", &e))?;
+        if kind != NodeKind::File.as_str() {
+            return Err(FsError::new(
+                ErrorCode::WrongKind,
+                format!("node {node_s} is not a file"),
+            ));
+        }
 
         // 幂等重放先于 CAS：重放应短路返回首次结果，不被「版本已前进」拦下。
         let ws_for_idem = ws_of(&mut tx, &node_s).await?;
-        if let Some(rid) =
+        if let Some(replay) =
             idem_check(&mut tx, &ws_for_idem, ctx.idempotency_key.as_deref(), &fp).await?
         {
+            let rid = replay.revision_id.ok_or_else(|| {
+                FsError::new(ErrorCode::Internal, "write replay is missing revision_id")
+            })?;
             let row = sqlx::query("SELECT * FROM holtfs_revisions WHERE id=?")
                 .bind(&rid)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| map_db_err("write_revision replay readback", &e))?;
             let out = row_to_revision(&row)?;
-            tx.commit().await.map_err(|e| map_db_err("commit", &e))?;
+            tx.commit().await?;
             return Ok(out);
         }
 
@@ -590,18 +824,36 @@ impl DbAdapter for SqliteAdapter {
         .execute(&mut *tx)
         .await
         .map_err(|e| map_db_err("write_revision insert", &e))?;
-        sqlx::query("UPDATE holtfs_nodes SET current_revision_id=? WHERE id=?")
+        let updated = if let Some(expected) = &expected {
+            sqlx::query(
+                "UPDATE holtfs_nodes SET current_revision_id=? WHERE id=? AND \
+                 current_revision_id=?",
+            )
             .bind(&rid)
             .bind(&node_s)
+            .bind(expected)
             .execute(&mut *tx)
             .await
-            .map_err(|e| map_db_err("write_revision set current", &e))?;
+        } else {
+            sqlx::query("UPDATE holtfs_nodes SET current_revision_id=? WHERE id=?")
+                .bind(&rid)
+                .bind(&node_s)
+                .execute(&mut *tx)
+                .await
+        }
+        .map_err(|e| map_db_err("write_revision set current", &e))?;
+        if updated.rows_affected() != 1 {
+            return Err(FsError::conflict(
+                format!("node {node_s}"),
+                "current revision changed during CAS write",
+            ));
+        }
         let ws_s = ws_of(&mut tx, &node_s).await?;
         log_op(
             &mut tx,
             &ws_s,
             Some(&node_s),
-            "write",
+            rev.operation.as_str(),
             ctx.actor.as_str(),
             ctx.idempotency_key.as_deref(),
             cur.as_deref(),
@@ -615,7 +867,7 @@ impl DbAdapter for SqliteAdapter {
             .await
             .map_err(|e| map_db_err("write_revision readback", &e))?;
         let out = row_to_revision(&row)?;
-        tx.commit().await.map_err(|e| map_db_err("commit", &e))?;
+        tx.commit().await?;
         Ok(out)
     }
 
@@ -626,13 +878,37 @@ impl DbAdapter for SqliteAdapter {
         new_name: &str,
         ctx: OpCtx<'_>,
     ) -> Result<Node, FsError> {
+        WorkspacePath::root().join(new_name)?;
         let node_s = node.to_string();
         let new_parent_s = new_parent.map(|p| p.to_string());
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_db_err("begin", &e))?;
+        let fp = fingerprint(&[
+            ("op", "move"),
+            ("node", &node_s),
+            ("new_parent", new_parent_s.as_deref().unwrap_or("")),
+            ("new_name", new_name),
+        ]);
+        let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let ws_s = ws_of(&mut tx, &node_s).await?;
+        if let Some(replay) =
+            idem_check(&mut tx, &ws_s, ctx.idempotency_key.as_deref(), &fp).await?
+        {
+            if let Some(node) = replay_node_snapshot(&replay)? {
+                tx.commit().await?;
+                return Ok(node);
+            }
+            let replay_node = replay.node_id.ok_or_else(|| {
+                FsError::new(ErrorCode::Internal, "move replay is missing node_id")
+            })?;
+            let row = sqlx::query("SELECT * FROM holtfs_nodes WHERE id=?")
+                .bind(replay_node)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_db_err("move_node replay readback", &e))?;
+            let node = row_to_node(&row)?;
+            tx.commit().await?;
+            return Ok(node);
+        }
+        validate_sqlite_move_target(&mut tx, &ws_s, &node_s, new_parent_s.as_deref()).await?;
         let res = sqlx::query(
             "UPDATE holtfs_nodes SET parent_id=?, name=?, modified_at=? WHERE id=? AND deleted_at \
              IS NULL",
@@ -646,14 +922,14 @@ impl DbAdapter for SqliteAdapter {
         match res {
             Ok(r) if r.rows_affected() == 1 => {}
             Ok(_) => return Err(FsError::not_found(format!("node {node_s}"))),
-            Err(e) if e.to_string().contains("UNIQUE") => {
-                return Err(FsError::already_exists(format!(
-                    "{new_name} in target directory"
-                )));
-            }
             Err(e) => return Err(map_db_err("move_node", &e)),
         }
-        let ws_s = ws_of(&mut tx, &node_s).await?;
+        let row = sqlx::query("SELECT * FROM holtfs_nodes WHERE id=?")
+            .bind(&node_s)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("move_node readback", &e))?;
+        let node = row_to_node(&row)?;
         log_op(
             &mut tx,
             &ws_s,
@@ -663,16 +939,15 @@ impl DbAdapter for SqliteAdapter {
             ctx.idempotency_key.as_deref(),
             None,
             None,
-            serde_json::json!({"new_name": new_name, "new_parent": new_parent_s}),
+            serde_json::json!({
+                "new_name": new_name,
+                "new_parent": new_parent_s,
+                "request_fingerprint": fp,
+                "result_node": &node,
+            }),
         )
         .await?;
-        let row = sqlx::query("SELECT * FROM holtfs_nodes WHERE id=?")
-            .bind(&node_s)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("move_node readback", &e))?;
-        let node = row_to_node(&row)?;
-        tx.commit().await.map_err(|e| map_db_err("commit", &e))?;
+        tx.commit().await?;
         Ok(node)
     }
 
@@ -683,11 +958,29 @@ impl DbAdapter for SqliteAdapter {
         ctx: OpCtx<'_>,
     ) -> Result<u64, FsError> {
         let node_s = node.to_string();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_db_err("begin", &e))?;
+        let fp = fingerprint(&[
+            ("op", "delete"),
+            ("node", &node_s),
+            ("recursive", if recursive { "true" } else { "false" }),
+        ]);
+        let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let ws_s = ws_of(&mut tx, &node_s).await?;
+        if let Some(replay) =
+            idem_check(&mut tx, &ws_s, ctx.idempotency_key.as_deref(), &fp).await?
+        {
+            let affected = replay
+                .detail
+                .get("affected")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    FsError::new(
+                        ErrorCode::Internal,
+                        "delete replay is missing affected count",
+                    )
+                })?;
+            tx.commit().await?;
+            return Ok(affected);
+        }
         let now = now_rfc3339();
         let affected = if recursive {
             let res = sqlx::query(
@@ -695,6 +988,7 @@ impl DbAdapter for SqliteAdapter {
                    SELECT id FROM holtfs_nodes WHERE id=? AND deleted_at IS NULL
                    UNION ALL
                    SELECT n.id FROM holtfs_nodes n JOIN sub s ON n.parent_id=s.id
+                    WHERE n.deleted_at IS NULL
                  ) UPDATE holtfs_nodes SET deleted_at=? WHERE id IN (SELECT id FROM sub)",
             )
             .bind(&node_s)
@@ -745,7 +1039,9 @@ impl DbAdapter for SqliteAdapter {
             .map_err(|e| map_db_err("soft_delete", &e))?;
             res.rows_affected()
         };
-        let ws_s = ws_of(&mut tx, &node_s).await?;
+        if affected == 0 {
+            return Err(FsError::not_found(format!("live node {node_s}")));
+        }
         log_op(
             &mut tx,
             &ws_s,
@@ -755,22 +1051,37 @@ impl DbAdapter for SqliteAdapter {
             ctx.idempotency_key.as_deref(),
             None,
             None,
-            serde_json::json!({"recursive": recursive}),
+            serde_json::json!({
+                "recursive": recursive,
+                "affected": affected,
+                "request_fingerprint": fp,
+            }),
         )
         .await?;
-        tx.commit().await.map_err(|e| map_db_err("commit", &e))?;
+        tx.commit().await?;
         Ok(affected)
     }
 
     async fn restore(&self, node: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError> {
         let node_s = node.to_string();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_db_err("begin", &e))?;
+        let fp = fingerprint(&[("op", "restore"), ("node", &node_s)]);
+        let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let ws_s = ws_of(&mut tx, &node_s).await?;
+        if idem_check(&mut tx, &ws_s, ctx.idempotency_key.as_deref(), &fp)
+            .await?
+            .is_some()
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
         let res = sqlx::query(
-            "UPDATE holtfs_nodes SET deleted_at=NULL WHERE id=? AND deleted_at IS NOT NULL",
+            "WITH RECURSIVE sub(id, marker) AS (
+               SELECT id, deleted_at FROM holtfs_nodes WHERE id=? AND deleted_at IS NOT NULL
+               UNION ALL
+               SELECT n.id, s.marker FROM holtfs_nodes n JOIN sub s ON n.parent_id=s.id
+                WHERE n.deleted_at=s.marker
+             ) UPDATE holtfs_nodes SET deleted_at=NULL
+               WHERE id IN (SELECT id FROM sub)",
         )
         .bind(&node_s)
         .execute(&mut *tx)
@@ -779,7 +1090,6 @@ impl DbAdapter for SqliteAdapter {
         if res.rows_affected() == 0 {
             return Err(FsError::not_found(format!("deleted node {node_s}")));
         }
-        let ws_s = ws_of(&mut tx, &node_s).await?;
         log_op(
             &mut tx,
             &ws_s,
@@ -789,10 +1099,13 @@ impl DbAdapter for SqliteAdapter {
             ctx.idempotency_key.as_deref(),
             None,
             None,
-            serde_json::json!({}),
+            serde_json::json!({
+                "affected": res.rows_affected(),
+                "request_fingerprint": fp,
+            }),
         )
         .await?;
-        tx.commit().await.map_err(|e| map_db_err("commit", &e))?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -801,16 +1114,19 @@ impl DbAdapter for SqliteAdapter {
         ws: Uuid,
         under: Option<Uuid>,
         glob: &str,
+        ctx: DbReadCtx<'_>,
     ) -> Result<Vec<NodeEntry>, FsError> {
-        let like = glob_to_like(glob);
+        let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
+        validate_name_glob(glob)?;
+        let sqlite_glob = glob_to_sqlite_glob(glob);
         let rows = match under {
             None => sqlx::query(
-                "SELECT * FROM holtfs_nodes WHERE workspace_id=? AND deleted_at IS NULL AND \
-                 kind='file' AND name LIKE ? ESCAPE '\\'",
+                "SELECT * FROM holtfs_nodes WHERE workspace_id=? AND deleted_at IS NULL AND name \
+                 GLOB ?",
             )
             .bind(ws.to_string())
-            .bind(&like)
-            .fetch_all(&self.pool)
+            .bind(&sqlite_glob)
+            .fetch_all(&mut *conn)
             .await
             .map_err(|e| map_db_err("find root", &e))?,
             Some(u) => sqlx::query(
@@ -819,22 +1135,21 @@ impl DbAdapter for SqliteAdapter {
                    UNION ALL
                    SELECT n.id FROM holtfs_nodes n JOIN sub s ON n.parent_id=s.id
                  )
-                 SELECT * FROM holtfs_nodes WHERE workspace_id=? AND deleted_at IS NULL AND \
-                 kind='file'
-                   AND name LIKE ? ESCAPE '\\' AND id IN (SELECT id FROM sub)",
+                 SELECT * FROM holtfs_nodes WHERE workspace_id=? AND deleted_at IS NULL
+                   AND name GLOB ? AND id IN (SELECT id FROM sub)",
             )
             .bind(u.to_string())
             .bind(ws.to_string())
             .bind(ws.to_string())
-            .bind(&like)
-            .fetch_all(&self.pool)
+            .bind(&sqlite_glob)
+            .fetch_all(&mut *conn)
             .await
             .map_err(|e| map_db_err("find under", &e))?,
         };
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             let node = row_to_node(r)?;
-            let path = self.build_path(&node).await?;
+            let path = self.build_path(&mut conn, &node).await?;
             out.push(NodeEntry::new(node, path));
         }
         Ok(out)
@@ -846,8 +1161,10 @@ impl DbAdapter for SqliteAdapter {
         under: Option<Uuid>,
         pattern: &str,
         ignore_case: bool,
+        ctx: DbReadCtx<'_>,
     ) -> Result<Vec<GrepHit>, FsError> {
-        let cond = if ignore_case {
+        let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
+        let match_condition = if ignore_case {
             "instr(LOWER(r.content_text), LOWER(?)) > 0"
         } else {
             "instr(r.content_text, ?) > 0"
@@ -856,7 +1173,7 @@ impl DbAdapter for SqliteAdapter {
             "SELECT r.content_text, n.* FROM holtfs_revisions r
              JOIN holtfs_nodes n ON n.current_revision_id = r.id
              WHERE n.workspace_id=? AND n.deleted_at IS NULL AND r.status='committed'
-               AND r.storage='inline' AND r.content_text IS NOT NULL AND {cond}"
+               AND r.storage='inline' AND r.content_text IS NOT NULL AND {match_condition}"
         );
         let mut bind_under: Option<String> = None;
         if let Some(u) = under {
@@ -872,7 +1189,7 @@ impl DbAdapter for SqliteAdapter {
             q = q.bind(u);
         }
         let rows = q
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *conn)
             .await
             .map_err(|e| map_db_err("grep", &e))?;
         let mut out = Vec::new();
@@ -899,7 +1216,13 @@ impl DbAdapter for SqliteAdapter {
         Ok(out)
     }
 
-    async fn query_ops(&self, ws: Uuid, filter: OpFilter) -> Result<Vec<OpEntry>, FsError> {
+    async fn query_ops(
+        &self,
+        ws: Uuid,
+        filter: OpFilter,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<Vec<OpEntry>, FsError> {
+        let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
         let mut sql = String::from("SELECT * FROM holtfs_op_log WHERE workspace_id=?");
         let mut args: Vec<String> = vec![ws.to_string()];
         if let Some(nid) = filter.node_id {
@@ -924,7 +1247,7 @@ impl DbAdapter for SqliteAdapter {
             q = q.bind(a);
         }
         let rows = q
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *conn)
             .await
             .map_err(|e| map_db_err("query_ops", &e))?;
         let mut out = Vec::with_capacity(rows.len());
@@ -941,6 +1264,7 @@ impl SqliteAdapter {
     /// 路径解析的实现（`include_deleted=true` 时不滤软删除——restore 用）。
     async fn resolve_path_impl(
         &self,
+        conn: &mut SqliteConnection,
         ws: Uuid,
         path: &WorkspacePath,
         include_deleted: bool,
@@ -956,27 +1280,32 @@ impl SqliteAdapter {
         } else {
             "AND deleted_at IS NULL"
         };
+        let deleted_order = if include_deleted {
+            "ORDER BY deleted_at IS NOT NULL, modified_at DESC LIMIT 1"
+        } else {
+            ""
+        };
         let mut parent: Option<String> = None;
         let mut node: Option<Node> = None;
         for seg in path.segments() {
             let row = match &parent {
                 None => sqlx::query(&format!(
                     "SELECT * FROM holtfs_nodes WHERE workspace_id=? AND parent_id IS NULL AND \
-                     name=? {deleted_filter}"
+                     name=? {deleted_filter} {deleted_order}"
                 ))
                 .bind(ws.to_string())
                 .bind(seg)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(|e| map_db_err("resolve_path", &e))?,
                 Some(p) => sqlx::query(&format!(
                     "SELECT * FROM holtfs_nodes WHERE workspace_id=? AND parent_id=? AND name=? \
-                     {deleted_filter}"
+                     {deleted_filter} {deleted_order}"
                 ))
                 .bind(ws.to_string())
                 .bind(p)
                 .bind(seg)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(|e| map_db_err("resolve_path", &e))?,
             };
@@ -991,26 +1320,43 @@ impl SqliteAdapter {
     }
 
     /// 由节点沿父链向上构造其 workspace 绝对路径。
-    async fn build_path(&self, node: &Node) -> Result<WorkspacePath, FsError> {
+    async fn build_path(
+        &self,
+        conn: &mut SqliteConnection,
+        node: &Node,
+    ) -> Result<WorkspacePath, FsError> {
         let mut segs = vec![node.name.clone()];
         let mut cur = node.parent_id;
+        let mut seen = HashSet::from([node.id]);
         while let Some(pid) = cur {
+            if !seen.insert(pid) {
+                return Err(FsError::new(
+                    ErrorCode::Internal,
+                    format!("cycle detected while building path for node {}", node.id),
+                ));
+            }
             let row = sqlx::query(
                 "SELECT name, parent_id FROM holtfs_nodes WHERE id=? AND workspace_id=?",
             )
             .bind(pid.to_string())
             .bind(node.workspace_id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(|e| map_db_err("build_path", &e))?;
-            let Some(row) = row else { break };
+            let Some(row) = row else {
+                return Err(FsError::new(
+                    ErrorCode::Internal,
+                    format!("node {} references missing parent {pid}", node.id),
+                ));
+            };
             let name: String = row
                 .try_get("name")
                 .map_err(|e| map_db_err("build_path name", &e))?;
             cur = row
                 .try_get::<Option<String>, _>("parent_id")
                 .map_err(|e| map_db_err("build_path parent", &e))?
-                .and_then(|s| Uuid::parse_str(&s).ok());
+                .map(|value| parse_uuid(&value))
+                .transpose()?;
             segs.push(name);
         }
         segs.reverse();
@@ -1022,24 +1368,92 @@ impl SqliteAdapter {
 async fn ws_of(tx: &mut SqliteConnection, node_id: &str) -> Result<String, FsError> {
     let row = sqlx::query("SELECT workspace_id FROM holtfs_nodes WHERE id=?")
         .bind(node_id)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_db_err("ws_of", &e))?;
+    let Some(row) = row else {
+        return Err(FsError::not_found(format!("node {node_id}")));
+    };
     row.try_get("workspace_id")
         .map_err(|e| map_db_err("ws_of read", &e))
 }
 
-/// glob → LIKE 翻译（`*`→`%`、`?`→`_`、其余转义）。双方言共用同一语义。
-fn glob_to_like(glob: &str) -> String {
+async fn validate_sqlite_parent(
+    tx: &mut SqliteConnection,
+    workspace_id: &str,
+    parent_id: Option<&str>,
+) -> Result<(), FsError> {
+    let Some(parent_id) = parent_id else {
+        return Ok(());
+    };
+    let row = sqlx::query(
+        "SELECT workspace_id, kind FROM holtfs_nodes WHERE id=? AND deleted_at IS NULL",
+    )
+    .bind(parent_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| map_db_err("validate parent", &e))?;
+    let Some(row) = row else {
+        return Err(FsError::not_found(format!("parent node {parent_id}")));
+    };
+    let parent_workspace: String = row
+        .try_get("workspace_id")
+        .map_err(|e| map_db_err("validate parent workspace", &e))?;
+    if parent_workspace != workspace_id {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            "parent node belongs to another workspace",
+        ));
+    }
+    let kind: String = row
+        .try_get("kind")
+        .map_err(|e| map_db_err("validate parent kind", &e))?;
+    if kind != NodeKind::Directory.as_str() {
+        return Err(FsError::new(
+            ErrorCode::WrongKind,
+            format!("parent node {parent_id} is not a directory"),
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_sqlite_move_target(
+    tx: &mut SqliteConnection,
+    workspace_id: &str,
+    node_id: &str,
+    parent_id: Option<&str>,
+) -> Result<(), FsError> {
+    validate_sqlite_parent(tx, workspace_id, parent_id).await?;
+    let Some(parent_id) = parent_id else {
+        return Ok(());
+    };
+    let is_descendant: i64 = sqlx::query_scalar(
+        "WITH RECURSIVE sub(id) AS (
+             SELECT id FROM holtfs_nodes WHERE id=?
+             UNION ALL
+             SELECT child.id FROM holtfs_nodes child JOIN sub ON child.parent_id=sub.id
+         ) SELECT EXISTS(SELECT 1 FROM sub WHERE id=?)",
+    )
+    .bind(node_id)
+    .bind(parent_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| map_db_err("validate move cycle", &e))?;
+    if is_descendant != 0 {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            "cannot move a directory into itself or its descendant",
+        ));
+    }
+    Ok(())
+}
+
+/// basename glob → SQLite GLOB；转义 `[`，避免意外开启字符类语义。
+fn glob_to_sqlite_glob(glob: &str) -> String {
     let mut out = String::with_capacity(glob.len() * 2);
     for c in glob.chars() {
         match c {
-            '*' => out.push('%'),
-            '?' => out.push('_'),
-            '%' | '_' | '\\' => {
-                out.push('\\');
-                out.push(c);
-            }
+            '[' => out.push_str("[[]"),
             _ => out.push(c),
         }
     }

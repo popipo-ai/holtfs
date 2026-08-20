@@ -6,7 +6,8 @@
 use std::str::FromStr as _;
 
 use holtfs_core::{
-    Actor, DbAdapter, ErrorCode, NewRevision, NodeKind, OpCtx, OpFilter, OpKind, WorkspacePath,
+    Actor, DbAdapter, DbReadCtx, ErrorCode, NewRevision, NodeKind, OpCtx, OpFilter, OpKind,
+    WorkspacePath,
 };
 use holtfs_db::SqliteAdapter;
 use sqlx::ConnectOptions as _;
@@ -131,12 +132,20 @@ async fn path_resolution_and_uniqueness_contract() {
 
     // 路径解析
     let found = a
-        .resolve_path(ws, &WorkspacePath::new("/docs/a.md").unwrap())
+        .resolve_path(
+            ws,
+            &WorkspacePath::new("/docs/a.md").unwrap(),
+            DbReadCtx::autonomous(),
+        )
         .await
         .expect("resolve /docs/a.md");
     assert_eq!(found.name, "a.md");
     let missing = a
-        .resolve_path(ws, &WorkspacePath::new("/docs/nope.md").unwrap())
+        .resolve_path(
+            ws,
+            &WorkspacePath::new("/docs/nope.md").unwrap(),
+            DbReadCtx::autonomous(),
+        )
         .await;
     assert!(missing.is_err_and(|e| e.code == ErrorCode::NotFound));
 }
@@ -156,7 +165,10 @@ async fn write_revision_cas_and_oplog() {
         )
         .await
         .expect("create");
-    let cur = a.read_current(f.id).await.expect("read_current");
+    let cur = a
+        .read_current(f.id, DbReadCtx::autonomous())
+        .await
+        .expect("read_current");
 
     // CAS 正确 base：写 v2
     let r2 = a
@@ -182,7 +194,7 @@ async fn write_revision_cas_and_oplog() {
 
     // op log：create + write 各一条
     let ops = a
-        .query_ops(ws, OpFilter::new().with_node(f.id))
+        .query_ops(ws, OpFilter::new().with_node(f.id), DbReadCtx::autonomous())
         .await
         .expect("query ops");
     assert_eq!(ops.len(), 2, "expected create + write entries, got {ops:?}");
@@ -205,7 +217,10 @@ async fn idempotency_replay_and_conflict() {
         )
         .await
         .expect("create");
-    let cur = a.read_current(f.id).await.expect("read_current");
+    let cur = a
+        .read_current(f.id, DbReadCtx::autonomous())
+        .await
+        .expect("read_current");
 
     // 同键同指纹重放：返回首次 revision，不产生新 revision
     let idem_ctx = || ctx().with_idempotency_key("req-123");
@@ -276,24 +291,47 @@ async fn move_and_find_and_grep() {
     assert_eq!(moved.name, "moved.md");
     assert_eq!(moved.parent_id, Some(dst.id));
     let found = a
-        .resolve_path(ws, &WorkspacePath::new("/dst/moved.md").unwrap())
+        .resolve_path(
+            ws,
+            &WorkspacePath::new("/dst/moved.md").unwrap(),
+            DbReadCtx::autonomous(),
+        )
         .await
         .expect("resolve after move");
     assert_eq!(found.id, f.id);
 
     // find（glob）
-    let hits = a.find(ws, None, "*.md").await.expect("find *.md");
+    let hits = a
+        .find(ws, None, "*.md", DbReadCtx::autonomous())
+        .await
+        .expect("find *.md");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].path.as_str(), "/dst/moved.md");
+    let wrong_case = a
+        .find(ws, None, "*.MD", DbReadCtx::autonomous())
+        .await
+        .expect("case-sensitive find");
+    assert!(wrong_case.is_empty(), "basename glob is case-sensitive");
+    let invalid_glob = a
+        .find(ws, None, "dst/*.md", DbReadCtx::autonomous())
+        .await
+        .expect_err("find -name glob must reject path separators");
+    assert_eq!(invalid_glob.code, ErrorCode::InvalidInput);
 
     // grep（内容子串 + 行号）
-    let g = a.grep(ws, None, "second", false).await.expect("grep");
+    let g = a
+        .grep(ws, None, "second", false, DbReadCtx::autonomous())
+        .await
+        .expect("grep");
     assert_eq!(g.len(), 1);
     assert_eq!(g[0].line_number, 2);
     assert_eq!(g[0].line, "second line");
 
     // grep -i
-    let gi = a.grep(ws, None, "HELLO", true).await.expect("grep -i");
+    let gi = a
+        .grep(ws, None, "HELLO", true, DbReadCtx::autonomous())
+        .await
+        .expect("grep -i");
     assert_eq!(gi.len(), 1);
 }
 
@@ -315,6 +353,20 @@ async fn soft_delete_recursive_and_restore() {
     )
     .await
     .expect("create x");
+    let independently_deleted = a
+        .create_node(
+            ws,
+            Some(d.id),
+            "old.md",
+            NodeKind::File,
+            Some(NewRevision::inline_text("old", "text/plain")),
+            ctx(),
+        )
+        .await
+        .expect("create independently deleted child");
+    a.soft_delete(independently_deleted.id, false, ctx())
+        .await
+        .expect("delete child before parent batch");
 
     // 非递归删除非空目录 → not_empty
     let err = a.soft_delete(d.id, false, ctx()).await.unwrap_err();
@@ -327,12 +379,232 @@ async fn soft_delete_recursive_and_restore() {
         .expect("recursive rm");
     assert!(n >= 2, "should delete dir + child, got {n}");
     let gone = a
-        .resolve_path(ws, &WorkspacePath::new("/d/x.md").unwrap())
+        .resolve_path(
+            ws,
+            &WorkspacePath::new("/d/x.md").unwrap(),
+            DbReadCtx::autonomous(),
+        )
         .await;
     assert!(gone.is_err_and(|e| e.code == ErrorCode::NotFound));
 
     // 恢复
     a.restore(d.id, ctx()).await.expect("restore");
-    let back = a.resolve_path(ws, &WorkspacePath::new("/d").unwrap()).await;
+    let back = a
+        .resolve_path(
+            ws,
+            &WorkspacePath::new("/d").unwrap(),
+            DbReadCtx::autonomous(),
+        )
+        .await;
     assert!(back.is_ok(), "restore should bring /d back");
+    let child = a
+        .resolve_path(
+            ws,
+            &WorkspacePath::new("/d/x.md").unwrap(),
+            DbReadCtx::autonomous(),
+        )
+        .await;
+    assert!(
+        child.is_ok(),
+        "restoring a recursively deleted directory restores its subtree"
+    );
+    let old_child = a
+        .resolve_path(
+            ws,
+            &WorkspacePath::new("/d/old.md").unwrap(),
+            DbReadCtx::autonomous(),
+        )
+        .await;
+    assert!(
+        old_child.is_err_and(|error| error.code == ErrorCode::NotFound),
+        "restore must not revive a child deleted before the parent batch"
+    );
+}
+
+#[tokio::test]
+async fn tree_kind_workspace_and_cycle_invariants() {
+    let a = fresh().await;
+    let ws = uuid::Uuid::new_v4();
+    let other_ws = uuid::Uuid::new_v4();
+    let file = a
+        .create_node(
+            ws,
+            None,
+            "file.txt",
+            NodeKind::File,
+            Some(NewRevision::inline_text("content", "text/plain")),
+            ctx(),
+        )
+        .await
+        .expect("create file");
+    let other_dir = a
+        .create_node(other_ws, None, "other", NodeKind::Directory, None, ctx())
+        .await
+        .expect("create other workspace dir");
+
+    let child_of_file = a
+        .create_node(ws, Some(file.id), "child", NodeKind::Directory, None, ctx())
+        .await
+        .expect_err("file cannot be a parent");
+    assert_eq!(child_of_file.code, ErrorCode::WrongKind);
+
+    let cross_workspace = a
+        .create_node(
+            ws,
+            Some(other_dir.id),
+            "child",
+            NodeKind::Directory,
+            None,
+            ctx(),
+        )
+        .await
+        .expect_err("parent must belong to workspace");
+    assert_eq!(cross_workspace.code, ErrorCode::InvalidInput);
+
+    let parent = a
+        .create_node(ws, None, "parent", NodeKind::Directory, None, ctx())
+        .await
+        .expect("create parent");
+    let child = a
+        .create_node(
+            ws,
+            Some(parent.id),
+            "child",
+            NodeKind::Directory,
+            None,
+            ctx(),
+        )
+        .await
+        .expect("create child");
+    let cycle = a
+        .move_node(parent.id, Some(child.id), "parent", ctx())
+        .await
+        .expect_err("tree cycle must fail");
+    assert_eq!(cycle.code, ErrorCode::InvalidInput);
+}
+
+#[tokio::test]
+async fn concurrent_create_and_idempotency_are_serialized() {
+    let adapter = fresh().await;
+    let workspace = uuid::Uuid::new_v4();
+
+    let first = adapter.create_node(
+        workspace,
+        None,
+        "race.txt",
+        NodeKind::File,
+        Some(NewRevision::inline_text("same", "text/plain")),
+        ctx(),
+    );
+    let second = adapter.create_node(
+        workspace,
+        None,
+        "race.txt",
+        NodeKind::File,
+        Some(NewRevision::inline_text("same", "text/plain")),
+        ctx(),
+    );
+    let (first, second) = tokio::join!(first, second);
+    let results = [first, second];
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result
+                .as_ref()
+                .is_err_and(|error| error.code == ErrorCode::AlreadyExists))
+            .count(),
+        1
+    );
+
+    let idem_first = adapter.create_node(
+        workspace,
+        None,
+        "idempotent.txt",
+        NodeKind::File,
+        Some(NewRevision::inline_text("same", "text/plain")),
+        ctx().with_idempotency_key("concurrent-idempotency"),
+    );
+    let idem_second = adapter.create_node(
+        workspace,
+        None,
+        "idempotent.txt",
+        NodeKind::File,
+        Some(NewRevision::inline_text("same", "text/plain")),
+        ctx().with_idempotency_key("concurrent-idempotency"),
+    );
+    let (first, second) = tokio::join!(idem_first, idem_second);
+    let first = first.expect("first idempotent create");
+    let second = second.expect("concurrent replay");
+    assert_eq!(first.id, second.id, "same request must replay first result");
+
+    let root = adapter
+        .create_node(
+            workspace,
+            None,
+            "delete-create-race",
+            NodeKind::Directory,
+            None,
+            ctx(),
+        )
+        .await
+        .expect("create race root");
+    let deleting = adapter.soft_delete(root.id, true, ctx());
+    let creating = adapter.create_node(
+        workspace,
+        Some(root.id),
+        "late-child.txt",
+        NodeKind::File,
+        Some(NewRevision::inline_text("late", "text/plain")),
+        ctx(),
+    );
+    let (deleted, created) = tokio::join!(deleting, creating);
+    deleted.expect("recursive delete in create race");
+    if let Err(error) = created {
+        assert_eq!(error.code, ErrorCode::NotFound);
+    }
+    let live_child = adapter
+        .resolve_path(
+            workspace,
+            &WorkspacePath::new("/delete-create-race/late-child.txt").unwrap(),
+            DbReadCtx::autonomous(),
+        )
+        .await;
+    assert!(
+        live_child.is_err_and(|error| error.code == ErrorCode::NotFound),
+        "recursive delete must not leave a live child under its deleted parent"
+    );
+}
+
+#[tokio::test]
+async fn node_idempotency_replays_the_original_snapshot() {
+    let adapter = fresh().await;
+    let workspace = uuid::Uuid::new_v4();
+    let original = adapter
+        .create_node(
+            workspace,
+            None,
+            "original",
+            NodeKind::Directory,
+            None,
+            ctx().with_idempotency_key("create-snapshot"),
+        )
+        .await
+        .expect("create idempotent node");
+    adapter
+        .move_node(original.id, None, "renamed", ctx())
+        .await
+        .expect("mutate node after original result");
+    let replay = adapter
+        .create_node(
+            workspace,
+            None,
+            "original",
+            NodeKind::Directory,
+            None,
+            ctx().with_idempotency_key("create-snapshot"),
+        )
+        .await
+        .expect("replay original create result");
+    assert_eq!(replay, original, "replay must preserve the first snapshot");
 }

@@ -1,8 +1,8 @@
 //! holtfs — 统一入口 facade crate。
 //!
-//! re-export 三层 API（L0 op / L1 语义 / L2 shell）与 adapters。
-//! feature `migrate`（默认开）：[`open_with_migration`] = `ensure_schema()` + `open()`
-//! 的显式组合（设计文档 §5.4）——组合在 facade，不纠缠进 core。
+//! P1 re-export L0/L1 API 与 DB/storage adapters；L2 shell 在后续阶段接入。
+//! feature `migrate`（默认开）提供 [`open_with_migration`]，在调用方构造 adapter
+//! 前显式完成迁移与只读契约检查；provision 逻辑不进入 core 或 DB adapter。
 
 #![forbid(unsafe_code)]
 
@@ -10,11 +10,10 @@ pub use holtfs_core::*; // 三层 API + 领域类型 + port trait
 pub use holtfs_db::{PostgresAdapter, SqliteAdapter};
 pub use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
 
-/// 契约版本检查 + 缺失时迁移（feature `migrate` 的组合入口）。
+/// 应用迁移并检查 runtime 所需契约版本（feature `migrate` 的组合入口）。
 ///
-/// 这是「组合」而非「纠缠」——core 不知道 provision 机制，本函数只在
-/// facade 层把 `holtfs_schema::migrate` 与 `holtfs_schema::schema_version`
-/// 串起来（设计文档 §5.4）。
+/// 本函数只准备调用方提供的连接，不构造 adapter 或 [`WorkspaceFs`]。core 不知道
+/// provision 机制，DB adapter 也不执行 DDL（设计文档 §5.4）。
 #[cfg(feature = "migrate")]
 pub async fn open_with_migration(
     conn: &mut sqlx::AnyConnection,
@@ -22,5 +21,5 @@ pub async fn open_with_migration(
     schema: &str,
 ) -> Result<(), FsError> {
     holtfs_schema::migrate(conn, dialect, schema).await?;
-    Ok(())
+    holtfs_schema::ensure_schema(conn, dialect, schema).await
 }

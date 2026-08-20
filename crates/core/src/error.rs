@@ -225,7 +225,7 @@ impl FsError {
         Self::new(
             ErrorCode::DialectMismatch,
             format!(
-                "dialect mismatch: expected {} connection, adapter dialect is {actual}",
+                "dialect mismatch: adapter expects {} connection, received {actual} connection",
                 expected.as_str()
             ),
         )

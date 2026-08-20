@@ -14,14 +14,33 @@ use holtfs_core::{ErrorCode, FsError};
 #[must_use]
 pub fn map_db_err(op: &str, e: &sqlx::Error) -> FsError {
     let msg = e.to_string();
-    if msg.contains("UNIQUE constraint failed") || msg.contains("duplicate key value") {
-        return FsError::new(ErrorCode::AlreadyExists, format!("{op}: {msg}"))
-            .with_retryable(false);
-    }
-    if msg.contains("FOREIGN KEY constraint failed") || msg.contains("foreign key constraint") {
-        return FsError::new(ErrorCode::WrongKind, format!("{op}: {msg}"))
-            .with_hint("referenced parent does not exist or is deleted")
-            .with_retryable(false);
+    if let Some(database) = e.as_database_error() {
+        let constraint = database.constraint().map(str::to_string);
+        let with_constraint = |error: FsError| match constraint.as_deref() {
+            Some(name) => error.with_constraint(name),
+            None => error,
+        };
+        if database.is_unique_violation() {
+            return with_constraint(
+                FsError::new(ErrorCode::AlreadyExists, format!("{op}: {msg}"))
+                    .with_retryable(false),
+            );
+        }
+        if database.is_foreign_key_violation() {
+            return with_constraint(
+                FsError::new(ErrorCode::WrongKind, format!("{op}: {msg}"))
+                    .with_hint("referenced parent does not exist or is deleted")
+                    .with_retryable(false),
+            );
+        }
+        if matches!(
+            database.kind(),
+            sqlx::error::ErrorKind::NotNullViolation | sqlx::error::ErrorKind::CheckViolation
+        ) {
+            return with_constraint(
+                FsError::new(ErrorCode::InvalidInput, format!("{op}: {msg}")).with_retryable(false),
+            );
+        }
     }
     FsError::new(ErrorCode::Backend, format!("{op}: {msg}")).with_retryable(true)
 }
