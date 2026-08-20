@@ -221,7 +221,7 @@ async fn idem_check(
     let Some(key) = key else { return Ok(None) };
     let row = sqlx::query(
         "SELECT to_revision_id, detail FROM holtfs_op_log
-         WHERE workspace_id=? AND idempotency_key=? ORDER BY created_at DESC LIMIT 1",
+         WHERE workspace_id=? AND idempotency_key=? ORDER BY created_at DESC, log_id DESC LIMIT 1",
     )
     .bind(ws)
     .bind(key)
@@ -933,7 +933,7 @@ impl DbAdapter for SqliteAdapter {
             sql.push_str(" AND actor=?");
             args.push(actor.clone());
         }
-        sql.push_str(" ORDER BY created_at DESC");
+        sql.push_str(" ORDER BY created_at DESC, log_id DESC");
         if let Some(limit) = filter.limit {
             sql.push_str(" LIMIT ?");
             args.push(limit.to_string());

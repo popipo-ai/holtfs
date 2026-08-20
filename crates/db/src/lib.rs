@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod postgres;
 pub mod sqlite;
 
+pub use postgres::PostgresAdapter;
 pub use sqlite::SqliteAdapter;

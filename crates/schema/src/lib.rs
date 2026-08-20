@@ -112,16 +112,52 @@ pub async fn migrate(
         let sql = dialect_sql(dialect, v)?;
         let sum = checksum(sql);
         // 迁移文件的 `$CHECKSUM$` 占位符替换为内容哈希。
+        // PG 方言按 §5.4 支持 schema 命名空间可配：DDL 内以规范名 `holtfs` 书写，
+        // 迁移时整体替换为目标 schema（SQLite 无 schema 概念，此步为空操作）。
         let sql = sql.replace("$CHECKSUM$", &sum);
+        let sql = substitute_schema(&sql, dialect, schema);
         for stmt in split_statements(&sql) {
-            conn.execute(stmt.as_str())
-                .await
-                .map_err(|e| backend_err("migrate statement", e))?;
+            let res = conn.execute(stmt.as_str()).await;
+            if let Err(e) = res {
+                // CREATE EXTENSION 是可选加速（契约 §3.6）。并发迁移在同一实例上同时
+                // 建扩展会撞 PG catalog 竞态（pg_extension_name_index duplicate key），
+                // 该错误对 `IF NOT EXISTS` 语句安全忽略。
+                let is_create_extension = stmt
+                    .trim_start()
+                    .to_uppercase()
+                    .starts_with("CREATE EXTENSION");
+                let is_concurrent_ext_dup = e.to_string().contains("pg_extension_name_index");
+                if is_create_extension && is_concurrent_ext_dup {
+                    tracing::warn!("concurrent CREATE EXTENSION race tolerated");
+                } else {
+                    return Err(backend_err("migrate statement", e));
+                }
+            }
         }
         applied.push(v);
-        tracing::info!(version = v, dialect = dialect.as_str(), "applied migration");
+        tracing::info!(
+            version = v,
+            dialect = dialect.as_str(),
+            schema = schema,
+            "applied migration"
+        );
     }
     Ok(applied)
+}
+
+/// 把 PG 方言 DDL 里的规范 schema 名 `holtfs` 替换为目标命名空间。
+/// 覆盖 `holtfs.`（限定引用）与 `SCHEMA holtfs`（建 schema 语句）两种形态。
+/// SQLite 无 schema 概念，原样返回。
+fn substitute_schema(sql: &str, dialect: Dialect, schema: &str) -> String {
+    if dialect != Dialect::Postgres || schema == "holtfs" {
+        return sql.to_string();
+    }
+    sql.replace("holtfs.", &format!("{schema}."))
+        .replace("SCHEMA holtfs", &format!("SCHEMA {schema}"))
+        .replace(
+            "SCHEMA IF NOT EXISTS holtfs",
+            &format!("SCHEMA IF NOT EXISTS {schema}"),
+        )
 }
 
 /// 当前 schema 版本（无记账表或空表返回 0）。
