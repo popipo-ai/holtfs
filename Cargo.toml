@@ -32,7 +32,7 @@ holtfs-storage = { version = "0.1.0", path = "crates/storage" }
 holtfs-shell = { version = "0.1.0", path = "crates/shell" }
 
 # Async runtime & utilities
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "process", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time"] }
 async-trait = "0.1"
 http = "1"
 futures = "0.3"

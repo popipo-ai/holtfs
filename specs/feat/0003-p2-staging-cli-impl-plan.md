@@ -37,9 +37,9 @@ Exit gate：非法状态/转换在构造边界被拒绝；`StagedOp` JSON roundt
 
 | # | Deliverable | Lands in |
 |---|---|---|
-| 2.1.1 | 新增 object-safe `head`、owned byte stream、object-info stream、`copy`；保留 `get/list` 为有界 convenience API，不在 GC 中 collect 全 bucket | `holtfs-core::ports` |
-| 2.1.2 | memory/local/s3 三实现统一 key、size、last_modified、not-found 与 copy 语义；local 继续拒绝 symlink 逃逸 | `holtfs-storage` |
-| 2.1.3 | 浏览器 finalize 的 SHA-256 流式校验 helper：checked size 累加，超过 `max_file_size` 立即失败 | `holtfs-core::ops` |
+| 2.1.1 ✅ | 新增 object-safe `head`、owned byte stream、object-info stream、`copy`；保留 `get/list` 为有界 convenience API，不在 GC 中 collect 全 bucket | `holtfs-core::ports` |
+| 2.1.2 ✅ | memory/local/s3 三实现统一 key、size、last_modified、not-found 与 copy 语义；local 继续拒绝 symlink 逃逸 | `holtfs-storage` |
+| 2.1.3 ✅ | 浏览器 finalize 的 SHA-256 流式校验 helper：checked size 累加，超过 `max_file_size` 立即失败 | `holtfs-core::ops` |
 
 Exit gate：三后端跑同一 head/copy/stream/list-stream 契约；S3 在 MinIO 上验证服务端 copy；任何公开读取聚合都受 size limit 约束。
 

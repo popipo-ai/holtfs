@@ -1033,6 +1033,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "futures",
  "holtfs-core",
  "holtfs-db",
  "holtfs-schema",
@@ -1058,11 +1059,13 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "futures",
  "proptest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+ "tokio",
  "typed-builder",
  "uuid",
 ]
@@ -1103,6 +1106,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "chrono",
  "futures",
  "holtfs-core",
  "http",

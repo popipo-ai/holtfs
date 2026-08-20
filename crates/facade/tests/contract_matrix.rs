@@ -5,14 +5,22 @@
 //! testcontainers 启动固定 PostgreSQL 17 与 MinIO 镜像，因此默认忽略；CI 与本地
 //! `make test-contract` 显式运行，Docker 不可用时直接失败。
 
-use std::{fmt, fmt::Write as _, str::FromStr as _, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    fmt::Write as _,
+    num::{NonZeroU64, NonZeroUsize},
+    str::FromStr as _,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
+use futures::TryStreamExt as _;
 use holtfs_core::{
-    Actor, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, IntegrityStatus, NewRevision,
-    NodeKind, OpCtx, OpFilter, RevisionContent, RevisionStatus, S3Config, StorageAdapter,
-    WorkspaceFs, WorkspacePath, WriteOpts,
+    Actor, ByteStream, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, IntegrityStatus,
+    NewRevision, NodeKind, OpCtx, OpFilter, RevisionContent, RevisionStatus, S3Config,
+    StorageAdapter, WorkspaceFs, WorkspacePath, WriteOpts,
 };
 use holtfs_db::{PostgresAdapter, SqliteAdapter};
 use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
@@ -81,6 +89,25 @@ fn op_ctx() -> OpCtx<'static> {
 
 fn idempotent_ctx(key: &str) -> OpCtx<'static> {
     op_ctx().with_idempotency_key(key)
+}
+
+fn byte_limit(value: u64) -> NonZeroU64 {
+    NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN)
+}
+
+fn item_limit(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).unwrap_or(NonZeroUsize::MIN)
+}
+
+async fn collect_storage_bytes(stream: ByteStream) -> Result<Bytes> {
+    stream
+        .try_fold(Vec::new(), |mut output, chunk| async move {
+            output.extend_from_slice(&chunk);
+            Ok(output)
+        })
+        .await
+        .map(Bytes::from)
+        .context("consume storage byte stream")
 }
 
 struct DbHandle {
@@ -1036,46 +1063,137 @@ async fn db_contract(db: &dyn DbAdapter) -> Result<()> {
     db_concurrency_contract(db).await
 }
 
-async fn storage_contract(storage: &dyn StorageAdapter, label: &str) -> Result<()> {
-    let key = format!("contract/{}/payload.bin", Uuid::new_v4());
+async fn storage_read_contract(
+    storage: &dyn StorageAdapter,
+    label: &str,
+    key: &str,
+) -> Result<Bytes> {
     storage
         .put(
-            &key,
+            key,
             Bytes::from_static(b"0123456789"),
             "application/octet-stream",
         )
         .await
         .with_context(|| format!("{label}: put object"))?;
     let full = storage
-        .get(&key, None)
+        .get(key, None, byte_limit(64))
         .await
         .with_context(|| format!("{label}: get object"))?;
     ensure!(&full[..] == b"0123456789", "{label}: full read mismatch");
     let range = storage
-        .get(&key, Some(2..6))
+        .get(key, Some(2..6), byte_limit(4))
         .await
         .with_context(|| format!("{label}: range read"))?;
     ensure!(&range[..] == b"2345", "{label}: range read mismatch");
-    let prefix = key
-        .rsplit_once('/')
-        .map_or(key.as_str(), |(value, _name)| value);
+    let bounded = storage.get(key, None, byte_limit(9)).await;
+    ensure!(
+        bounded.is_err_and(|error| error.code == ErrorCode::QuotaExceeded),
+        "{label}: bounded get did not return quota_exceeded"
+    );
+    let head = storage
+        .head(key)
+        .await
+        .with_context(|| format!("{label}: head object"))?;
+    ensure!(head.key == key, "{label}: head returned wrong logical key");
+    ensure!(head.size_bytes == 10, "{label}: head returned wrong size");
+    ensure!(
+        head.last_modified.timestamp() > 0,
+        "{label}: head returned invalid last-modified"
+    );
+    let streamed = collect_storage_bytes(
+        storage
+            .get_stream(key)
+            .await
+            .with_context(|| format!("{label}: open byte stream"))?,
+    )
+    .await?;
+    ensure!(streamed == full, "{label}: streamed bytes mismatch");
+    Ok(full)
+}
+
+async fn storage_copy_and_list_contract(
+    storage: &dyn StorageAdapter,
+    label: &str,
+    key: &str,
+    copy_key: &str,
+    source: &Bytes,
+) -> Result<()> {
+    storage
+        .put(
+            copy_key,
+            Bytes::from_static(b"old"),
+            "application/octet-stream",
+        )
+        .await
+        .with_context(|| format!("{label}: seed copy destination"))?;
+    storage
+        .copy(key, copy_key)
+        .await
+        .with_context(|| format!("{label}: copy object"))?;
+    let copied = storage
+        .get(copy_key, None, byte_limit(64))
+        .await
+        .with_context(|| format!("{label}: read copied object"))?;
+    ensure!(copied == source, "{label}: copied bytes mismatch");
+    storage
+        .copy(key, key)
+        .await
+        .with_context(|| format!("{label}: same-key copy"))?;
+    let missing_copy = storage.copy(&format!("{key}.missing"), copy_key).await;
+    ensure!(
+        missing_copy.is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: missing copy source did not return not_found"
+    );
+    let prefix = key.rsplit_once('/').map_or(key, |(value, _name)| value);
+    let infos: Vec<_> = storage
+        .list_stream(prefix)
+        .try_collect()
+        .await
+        .with_context(|| format!("{label}: stream object metadata"))?;
+    ensure!(
+        infos
+            .iter()
+            .any(|info| info.key == key && info.size_bytes == 10),
+        "{label}: list stream did not return source metadata: {infos:?}"
+    );
+    ensure!(
+        infos
+            .iter()
+            .any(|info| info.key == copy_key && info.size_bytes == 10),
+        "{label}: list stream did not return copy metadata: {infos:?}"
+    );
     let listed = storage
-        .list(prefix)
+        .list(prefix, item_limit(10))
         .await
         .with_context(|| format!("{label}: list objects"))?;
     ensure!(
-        listed.iter().any(|listed_key| listed_key == &key),
+        listed.iter().any(|listed_key| listed_key == key),
         "{label}: list did not return {key}: {listed:?}"
     );
     let partial_prefix = format!("{prefix}/pay");
     let partial = storage
-        .list(&partial_prefix)
+        .list(&partial_prefix, item_limit(10))
         .await
         .with_context(|| format!("{label}: partial-prefix list"))?;
     ensure!(
-        partial.iter().any(|listed_key| listed_key == &key),
+        partial.iter().any(|listed_key| listed_key == key),
         "{label}: partial-prefix list did not return {key}: {partial:?}"
     );
+    let bounded_list = storage.list(prefix, item_limit(1)).await;
+    ensure!(
+        bounded_list.is_err_and(|error| error.code == ErrorCode::QuotaExceeded),
+        "{label}: bounded list did not return quota_exceeded"
+    );
+    Ok(())
+}
+
+async fn storage_boundary_contract(
+    storage: &dyn StorageAdapter,
+    label: &str,
+    key: &str,
+    copy_key: &str,
+) -> Result<()> {
     for invalid in ["/absolute", "../escape", "a/./b", "a//b", "nul\0key"] {
         let Err(error) = storage
             .put(
@@ -1094,7 +1212,7 @@ async fn storage_contract(storage: &dyn StorageAdapter, label: &str) -> Result<(
         );
     }
 
-    let presign = storage.presign_get(&key, Duration::from_mins(1)).await;
+    let presign = storage.presign_get(key, Duration::from_mins(1)).await;
     if storage.capabilities().presign_get {
         let url = presign.with_context(|| format!("{label}: presign GET"))?;
         ensure!(url.starts_with("http"), "{label}: malformed presign URL");
@@ -1110,14 +1228,26 @@ async fn storage_contract(storage: &dyn StorageAdapter, label: &str) -> Result<(
     }
 
     storage
-        .delete(&key)
+        .delete(key)
         .await
         .with_context(|| format!("{label}: delete object"))?;
     ensure!(
-        storage.get(&key, None).await.is_err(),
+        storage.get(key, None, byte_limit(64)).await.is_err(),
         "{label}: deleted object remained readable"
     );
+    storage
+        .delete(copy_key)
+        .await
+        .with_context(|| format!("{label}: delete copied object"))?;
     Ok(())
+}
+
+async fn storage_contract(storage: &dyn StorageAdapter, label: &str) -> Result<()> {
+    let key = format!("contract/{}/payload.bin", Uuid::new_v4());
+    let copy_key = key.replace("payload.bin", "payload-copy.bin");
+    let source = storage_read_contract(storage, label, &key).await?;
+    storage_copy_and_list_contract(storage, label, &key, &copy_key, &source).await?;
+    storage_boundary_contract(storage, label, &key, &copy_key).await
 }
 
 async fn l1_inline_contract(fs: &WorkspaceFs, label: &str) -> Result<Uuid> {

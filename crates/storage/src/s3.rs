@@ -3,11 +3,15 @@
 //! 覆盖 AWS S3 / R2 / MinIO / OSS / Supabase Storage——S3 兼容端点一律
 //! path-style（spike-object-store-presign 实测）。
 
-use std::{ops::Range, time::Duration};
+use std::{num::NonZeroU64, ops::Range, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use holtfs_core::{ErrorCode, FsError, S3Config, StorageAdapter, StorageCaps};
+use futures::{StreamExt as _, TryStreamExt as _};
+use holtfs_core::{
+    ByteStream, ErrorCode, FsError, ObjectInfo, ObjectInfoStream, S3Config, StorageAdapter,
+    StorageCaps,
+};
 use object_store::{
     Attribute, Attributes, ObjectStore as _, ObjectStoreExt as _, PutPayload,
     aws::{AmazonS3, AmazonS3Builder},
@@ -15,7 +19,30 @@ use object_store::{
     signer::Signer as _,
 };
 
-use crate::{validate_mime_type, validate_object_key, validate_prefix};
+use crate::{bounded_read_range, validate_mime_type, validate_object_key, validate_prefix};
+
+fn map_s3_error(operation: &str, key: &str, error: &object_store::Error) -> FsError {
+    if matches!(error, object_store::Error::NotFound { .. }) {
+        FsError::not_found(format!("object {key}"))
+    } else {
+        FsError::new(ErrorCode::Backend, format!("s3 {operation} {key}: {error}"))
+    }
+}
+
+fn logical_s3_key(backend_prefix: &str, physical: String) -> Result<String, FsError> {
+    if backend_prefix.is_empty() {
+        return Ok(physical);
+    }
+    physical
+        .strip_prefix(&format!("{backend_prefix}/"))
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            FsError::new(
+                ErrorCode::Backend,
+                format!("s3 list returned key outside configured prefix: {physical}"),
+            )
+        })
+}
 
 /// S3 兼容后端。
 ///
@@ -86,36 +113,132 @@ impl StorageAdapter for S3Adapter {
             .map_err(|e| FsError::new(ErrorCode::Backend, format!("s3 put {key}: {e}")))
     }
 
-    async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, FsError> {
+    async fn get(
+        &self,
+        key: &str,
+        range: Option<Range<u64>>,
+        max_bytes: NonZeroU64,
+    ) -> Result<Bytes, FsError> {
         validate_object_key(key)?;
-        if range.as_ref().is_some_and(|value| value.start > value.end) {
-            return Err(FsError::new(
-                ErrorCode::InvalidInput,
-                "range start must not exceed range end",
-            ));
-        }
         let path = self.full_key(key);
-        match range {
-            Some(r) => {
-                self.store.get_range(&path, r).await.map_err(|e| {
-                    FsError::new(ErrorCode::Backend, format!("s3 get_range {key}: {e}"))
-                })
+        if let Some(requested) = range {
+            let metadata = self
+                .store
+                .head(&path)
+                .await
+                .map_err(|error| map_s3_error("head", key, &error))?;
+            let selected = bounded_read_range(metadata.size, Some(requested), max_bytes)?;
+            if selected.is_empty() {
+                return Ok(Bytes::new());
             }
-            None => self
+            self.store
+                .get_range(&path, selected)
+                .await
+                .map_err(|error| map_s3_error("get_range", key, &error))
+        } else {
+            let result = self
                 .store
                 .get(&path)
                 .await
-                .map_err(|e| {
-                    if matches!(e, object_store::Error::NotFound { .. }) {
-                        FsError::not_found(format!("object {key}"))
-                    } else {
-                        FsError::new(ErrorCode::Backend, format!("s3 get {key}: {e}"))
-                    }
-                })?
-                .bytes()
-                .await
-                .map_err(|e| FsError::new(ErrorCode::Backend, format!("s3 read bytes {key}: {e}"))),
+                .map_err(|error| map_s3_error("get", key, &error))?;
+            bounded_read_range(result.meta.size, None, max_bytes)?;
+            result.bytes().await.map_err(|error| {
+                FsError::new(ErrorCode::Backend, format!("s3 read bytes {key}: {error}"))
+            })
         }
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectInfo, FsError> {
+        validate_object_key(key)?;
+        let metadata = self
+            .store
+            .head(&self.full_key(key))
+            .await
+            .map_err(|error| map_s3_error("head", key, &error))?;
+        Ok(ObjectInfo::new(
+            key.to_string(),
+            metadata.size,
+            metadata.last_modified,
+            metadata.e_tag,
+        ))
+    }
+
+    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError> {
+        validate_object_key(key)?;
+        let result = self
+            .store
+            .get(&self.full_key(key))
+            .await
+            .map_err(|error| map_s3_error("get", key, &error))?;
+        let stream_key = key.to_string();
+        Ok(Box::pin(result.into_stream().map_err(move |error| {
+            map_s3_error("stream", &stream_key, &error)
+        })))
+    }
+
+    fn list_stream(&self, prefix: &str) -> ObjectInfoStream {
+        if let Err(error) = validate_prefix(prefix) {
+            return Box::pin(futures::stream::once(async move { Err(error) }));
+        }
+        // `object_store::ObjectStore::list(Some(path))` treats `path` as a directory
+        // and appends `/` to the provider request. Our port contract is an arbitrary
+        // object-prefix, so scan the nearest directory and filter exact logical prefixes.
+        let scope = prefix
+            .strip_suffix('/')
+            .unwrap_or_else(|| prefix.rsplit_once('/').map_or("", |(parent, _name)| parent));
+        let physical_scope = if scope.is_empty() {
+            (!self.prefix.is_empty()).then(|| StorePath::from(self.prefix.clone()))
+        } else {
+            Some(self.full_key(scope))
+        };
+        let exact_prefix = prefix.to_string();
+        let backend_prefix = self.prefix.clone();
+        Box::pin(
+            self.store
+                .list(physical_scope.as_ref())
+                .filter_map(move |item| {
+                    let exact_prefix = exact_prefix.clone();
+                    let backend_prefix = backend_prefix.clone();
+                    async move {
+                        match item {
+                            Ok(metadata) => {
+                                let logical = match logical_s3_key(
+                                    &backend_prefix,
+                                    metadata.location.to_string(),
+                                ) {
+                                    Ok(logical) => logical,
+                                    Err(error) => return Some(Err(error)),
+                                };
+                                logical.starts_with(&exact_prefix).then(|| {
+                                    Ok(ObjectInfo::new(
+                                        logical,
+                                        metadata.size,
+                                        metadata.last_modified,
+                                        metadata.e_tag,
+                                    ))
+                                })
+                            }
+                            Err(error) => Some(Err(FsError::new(
+                                ErrorCode::Backend,
+                                format!("s3 list: {error}"),
+                            ))),
+                        }
+                    }
+                }),
+        )
+    }
+
+    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError> {
+        validate_object_key(from)?;
+        validate_object_key(to)?;
+        if from == to {
+            self.head(from).await?;
+            return Ok(());
+        }
+        self.store
+            .copy(&self.full_key(from), &self.full_key(to))
+            .await
+            .map_err(|error| map_s3_error("copy", from, &error))
     }
 
     async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
@@ -142,50 +265,6 @@ impl StorageAdapter for S3Adapter {
             .delete(&self.full_key(key))
             .await
             .map_err(|e| FsError::new(ErrorCode::Backend, format!("s3 delete {key}: {e}")))
-    }
-
-    async fn list(&self, prefix: &str) -> Result<Vec<String>, FsError> {
-        use futures::StreamExt as _;
-        validate_prefix(prefix)?;
-        // `object_store::ObjectStore::list(Some(path))` treats `path` as a directory
-        // and appends `/` to the provider request. Our port contract is an arbitrary
-        // object-prefix (so `staging/hel` must match `staging/hello.txt`): list the
-        // nearest directory scope and apply the exact logical prefix locally.
-        let scope = if let Some(directory) = prefix.strip_suffix('/') {
-            directory
-        } else {
-            prefix.rsplit_once('/').map_or("", |(parent, _name)| parent)
-        };
-        let physical_scope = if scope.is_empty() {
-            (!self.prefix.is_empty()).then(|| StorePath::from(self.prefix.clone()))
-        } else {
-            Some(self.full_key(scope))
-        };
-        let mut out = Vec::new();
-        let mut stream = self.store.list(physical_scope.as_ref());
-        while let Some(item) = stream.next().await {
-            let meta =
-                item.map_err(|e| FsError::new(ErrorCode::Backend, format!("s3 list: {e}")))?;
-            let physical = meta.location.to_string();
-            let logical = if self.prefix.is_empty() {
-                physical
-            } else {
-                physical
-                    .strip_prefix(&format!("{}/", self.prefix))
-                    .ok_or_else(|| {
-                        FsError::new(
-                            ErrorCode::Backend,
-                            format!("s3 list returned key outside configured prefix: {physical}"),
-                        )
-                    })?
-                    .to_string()
-            };
-            if logical.starts_with(prefix) {
-                out.push(logical);
-            }
-        }
-        out.sort();
-        Ok(out)
     }
 }
 
