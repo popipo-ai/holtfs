@@ -6,7 +6,7 @@
 
 ## 0. TL;DR
 
-HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定 schema 的文件树存 DB、文件字节存对象存储、操作走分层 API（op → 语义接口 → shell）、全程 op log 可审计。主体 Rust，SDK 覆盖 Node/Python，`open({ db, storage })` 之后任何 agent/应用就拥有一个带版本、可审计、shell 可操作的 workspace 文件系统。
+HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定 schema 的文件树存 DB、文件字节存对象存储、操作走分层 API（op → 语义接口 → shell）、全程 op log 可审计。主体 Rust，SDK 覆盖 Node/Python/Go，`open({ db, storage })` 之后任何 agent/应用就拥有一个带版本、可审计、shell 可操作的 workspace 文件系统。
 
 ## 1. 背景与论证（为什么成立）
 
@@ -17,17 +17,17 @@ HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定 sch
 
 **差异化（结构性三条，其余一律不算）**：能防守的差异化只有竞品结构性做不到的部分。这三条互相支撑，共同指向一句话——**workspace 文件树是你自己业务数据库里的一等公民**：
 
-1. **同事务域** —— "写入订单行 + 生成收据文件"是一个 DB 事务，要么都成要么都不成。竞品的文件状态与业务数据之间不存在事务边界。此条顺带令审计闭环成为独占：`op_log` 与业务表同库，**宿主**可自行 `JOIN`，"哪个用户的哪一轮对话改了哪个文件、当时订单是什么状态"是一条 SQL；平台侧的 CloudTrail / audit 永远进不了应用的数据模型。注意方向性——join 由宿主发起，HoltFS 自身永不读写业务表（§2 硬约束 6）。**为什么竞品做不到 actor 级审计**：挂载型的访问路径是 syscall → FUSE/NFS → 后端，agent 的身份（session/turn）在进入内核时即已丢失，内核只知道 UID，「谁改了这个文件」只能靠后端日志反推、粒度最多到数据库用户。这不是别人没做，而是**身份信息过不了内核边界**——只有库型能把 actor 作为 API 参数一路带进 `op_log`。**适用范围**：完整形态限 in-process Rust 宿主（经 §7 `OpCtx.tx` 加入宿主事务）；Node/Python SDK 可得单 op 与多 op 原子性，跨业务表的原子性走 staging 可补偿两步提交（§7）。
+1. **同事务域** —— "写入订单行 + 生成收据文件"是一个 DB 事务，要么都成要么都不成。竞品的文件状态与业务数据之间不存在事务边界。此条顺带令审计闭环成为独占：`op_log` 与业务表同库，**宿主**可自行 `JOIN`，"哪个用户的哪一轮对话改了哪个文件、当时订单是什么状态"是一条 SQL；平台侧的 CloudTrail / audit 永远进不了应用的数据模型。注意方向性——join 由宿主发起，HoltFS 自身永不读写业务表（§2 硬约束 6）。**为什么竞品做不到 actor 级审计**：挂载型的访问路径是 syscall → FUSE/NFS → 后端，agent 的身份（session/turn）在进入内核时即已丢失，内核只知道 UID，「谁改了这个文件」只能靠后端日志反推、粒度最多到数据库用户。这不是别人没做，而是**身份信息过不了内核边界**——只有库型能把 actor 作为 API 参数一路带进 `op_log`。**适用范围**：完整形态限 in-process Rust 宿主（经 §7 `OpCtx.tx` 加入宿主事务）；Node/Python/Go SDK 可得单 op 与多 op 原子性，跨业务表的原子性走 staging 可补偿两步提交（§7）。
 2. **行级多租户（tenant-per-row）** —— 10 万用户的 workspace 是 `nodes` 表里的 `workspace_id`，后台报表、跨 workspace 检索、批量运维、按租户配额全是普通 SQL。竞品一律 tenant-per-instance（一 workspace 一 DO / 一挂载点 / 一 drive）。
 3. **库型而非挂载型（`sandbox in agent`，不是 `agent in sandbox`）** —— **所有替代方案都要求你先有一个可挂载的执行环境**：S3 Files、JuiceFS、TigerFS、tarbox、以及 `@cloudflare/computer` 的 container 后端，无一例外。但大量真实架构中 agent 只是应用服务进程里的一个 LLM 调用循环，没有沙箱也不想要沙箱（成本、冷启动、VPC 运维）。库型把受限的文件操作嵌进宿主进程，状态落在已有的 PG 里——形态上等价于 SQLite 之于 PostgreSQL，让你不必 provision 一个服务器。**关键限定**：这里的 sandbox 是**能力沙箱**（限制 API 表面）而非**执行沙箱**（隔离代码执行）——HoltFS 不 fork、不跑用户代码，安全性来自「根本不执行」，不得被理解为可安全运行任意代码。由此安全边界可被类型系统与数据库权限系统强制（§10），而非依赖沙箱配置的正确性。完整分野与场景归属见 [ADR-0001](../../docs/adr/0001-library-not-mount.md)。**推论：L2 shell 的价值命题是「不需要一个能跑 bash 的环境」，不是「比真 bash 更像 bash」——后者必输，不得在该方向投入。**
 
 必要前提（非独占能力）：**平台无关**——Supabase + R2、自建 PG + MinIO、本地 SQLite + memory 后端都能跑，`holtfs demo` 零依赖。服务不在超大云上、或有数据主权/私有化部署要求的团队，这是硬需求。
 
-**目标业务场景**：workspace == 用户的项目空间；文件需要稳定身份 + 内容版本链（revision）；文本可变、媒体不可变且字节在对象存储；写操作需要 actor（session/turn 级溯源）、乐观并发冲突检测、软删除、staging 两阶段提交（sandbox writeback / review 场景）。**目标用户画像**：做多租户 SaaS、后端不在 AWS/Cloudflare 平台上（或不愿绑定）、宿主进程是 Rust/Node/Python、需要 agent 产出物与业务数据同库同事务且可审计的团队。**主动劝退**（写进 README，不要试图覆盖）：需要跑任意二进制或完整 POSIX 的场景、已全在 AWS 且数据已在 S3 的场景、纯单租户本地 agent 场景。参考项目见附录 B。
+**目标业务场景**：workspace == 用户的项目空间；文件需要稳定身份 + 内容版本链（revision）；文本可变、媒体不可变且字节在对象存储；写操作需要 actor（session/turn 级溯源）、乐观并发冲突检测、软删除、staging 两阶段提交（sandbox writeback / review 场景）。**目标用户画像**：做多租户 SaaS、后端不在 AWS/Cloudflare 平台上（或不愿绑定）、宿主进程是 Rust/Node/Python/Go、需要 agent 产出物与业务数据同库同事务且可审计的团队。**主动劝退**（写进 README，不要试图覆盖）：需要跑任意二进制或完整 POSIX 的场景、已全在 AWS 且数据已在 S3 的场景、纯单租户本地 agent 场景。参考项目见附录 B。
 
 ## 2. 硬约束（已拍板）
 
-1. 主体 **Rust**；SDK 做语言支持（Rust crate + Node/TS napi-rs + Python PyO3）
+1. 主体 **Rust**；SDK 做语言支持（Rust crate + Node/TS napi-rs + Python PyO3 + Go UniFFI/cgo）
 2. DB 与对象存储均为**多后端 adapter**
 3. **分层 API**：op 原语层 → 语义化接口（read/write/move…）→ shell 封装；「抽象命令层」= shell 层
 4. **独立开源项目**，独立发布与演进；任何 agent 宿主都是平等 consumer，不绑架设计
@@ -49,14 +49,14 @@ HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定 sch
 **排他性承诺等于完备性责任**：一旦产品的 workspace fs 全靠 HoltFS，就没有 fallback，我们缺的每个能力都直接变成产品缺口（无部分写、shell 只是子集）。因此早期版本的 README 与文档措辞必须克制，主动劝退清单（§1）与「什么时候不要用 HoltFS」章节是发布物的一部分，不是可选项。
 
 **v1 边界**：
-- IN：文件树 + revision 版本链、DB/存储多后端 adapter、三层 API（op/语义/shell，shell 含命令注册表）、op log + 幂等键 + CAS + 软删除 + staging 提交、单节点 undo、schema 契约与迁移分层、迁移 CLI、doctor、人用交互 shell、Rust/Node/Python 三 SDK
-- OUT：通用 DB 表挂载（TigerFS 领域）、FUSE、MCP server、多 agent 框架适配（首个宿主先行）、Go SDK（无现实 FFI 路径，HTTP server 留 v2 评估）、审批 webhook（只留事件接口）、savepoint/会话级 undo（v1.1）、SKILL.md（v1.1，见附录 A）、安全策略体系（v1.1，见附录 A）
+- IN：文件树 + revision 版本链、DB/存储多后端 adapter、三层 API（op/语义/shell，shell 含命令注册表）、op log + 幂等键 + CAS + 软删除 + staging 提交、单节点 undo、schema 契约与迁移分层、迁移 CLI、doctor、人用交互 shell、Rust/Node/Python/Go 四 SDK
+- OUT：通用 DB 表挂载（TigerFS 领域）、FUSE、MCP server、多 agent 框架适配（首个宿主先行）、HTTP server（留 v2 评估）、审批 webhook（只留事件接口）、savepoint/会话级 undo（v1.1）、SKILL.md（v1.1，见附录 A）、安全策略体系（v1.1，见附录 A）
 
 ## 4. 总体架构与 crate 布局
 
 ```
 ┌─ Consumers ──────────────────────────────────────────┐
-│  agent host (Rust, in-process)  Node/TS (napi)  Python│
+│  Rust (in-proc)  Node/TS (napi)  Python  Go (cgo)    │
 ├─ L2 shell: holtfs-shell ─────────────────────────────┤
 │  shell 字符串 → 解析 → L1 调用序列；Unix 对齐的输出    │
 ├─ L1 语义接口: holtfs-core ───────────────────────────┤
@@ -83,8 +83,26 @@ crates/
   cli/         # holtfs-cli：二进制 holtfs（migrate / doctor / sh / demo；migrate/doctor 接线 holtfs-schema）
   sdk-node/    # napi-rs 绑定 → npm @holtfs/sdk
   sdk-python/  # PyO3 绑定（maturin）→ PyPI holtfs
+  sdk-ffi/     # UniFFI 私有桥：DTO/runtime/取消/错误映射；不承载领域语义
   facade/      # Rust 统一入口 crate `holtfs`，re-export 三层 API + adapters；feature `migrate`（默认开）
+sdk-golang/    # Go module：公开惯用 API + internal 生成绑定 + 分平台 native assets
 ```
+
+### 4.1 Go SDK（P4 可行性结论：GO WITH GATES）
+
+完整证据与 smoke 记录见 [`docs/research/spike-go-sdk-ffi.md`](../../docs/research/spike-go-sdk-ffi.md)。已验证的交付链为：`#![forbid(unsafe_code)]` 的 Rust UniFFI bridge → 生成 Go binding → cgo 链接 musl `staticlib` → 单个静态 ELF → `scratch` 运行。该路径复用同一 Rust core，且不需要增加 HTTP/sidecar。
+
+采用以下边界：
+
+1. **生成绑定只是私有机制**：`sdk-golang` 暴露独立、惯用且遵循 semver 的 Go API；生成代码放在 `internal/`，不得让 UniFFI 类型进入公共签名。UniFFI 与 `uniffi-bindgen-go` 精确成对锁定，升级必须单独评审并通过生成 diff。
+2. **无手写 unsafe**：Rust 2024 的手写导出符号需要 unsafe attribute，与仓库安全约束冲突；`sdk-ffi` 只使用外部宏生成 scaffolding，crate 继续 `#![forbid(unsafe_code)]`。若生成路线无法满足真实 API，后备的手写 C ABI 必须先提交新 ADR，不得在实现中静默放宽 lint。
+3. **异步由 Rust runtime 承载**：`sdk-ffi` 持有受管理的 Tokio runtime，把 facade future spawn 到该 runtime；adapter 继续全异步且不得 `block_on`。Go 公开 I/O 方法一律接收 `context.Context`，通过显式 `CancellationToken` 把取消传回 Rust，并在返回前回收 goroutine/future/opaque handle。
+4. **错误与生命周期是公开契约**：Go 暴露可由 `errors.As` 识别的 `*FsError`，无损保留 `code/message/hint/path/constraint/retryable`；跨 FFI 字节立即复制，Rust 不保留 Go pointer；`Close()` 幂等并拒绝新调用，panic 必须在 scaffolding 边界转成结构化 `internal` 错误。
+5. **首发平台显式收窄**：P4 release-blocking matrix 为 Linux x86-64 的 glibc 与 musl；musl 必须通过 Alpine builder → 静态 ELF → `scratch` 运行。构建要求 `CGO_ENABLED=1` 与目标 C toolchain，其他 `GOOS/GOARCH` 在编译期明确报 `unsupported`，不得误链 native asset。
+6. **事务能力不扩张**：cgo 无法把宿主 `pgx.Tx` 与 Rust sqlx 连接合并；Go 与 Node/Python 同属 §7 的 FFI SDK 边界，第三层原子性仍使用 staging/saga，不为此开放裸连接或裸 SQL。
+7. **consumer adapter 不跨语言复用**：`sdk-golang` 不能接收 Go `pgxpool.Pool`、HTTP 数据 client 或原生对象存储 client；Rust adapters 使用自己的最小权限 PostgreSQL URL 与 S3-compatible 配置。目标 endpoint 必须以真实凭证跑契约代表流程，不能把“协议兼容”当成验证完成。
+
+P4 全量实现前先做真实 facade 竖切：SQLite + memory 的 `open → mkdir → write bytes → read → structured error → shell exec → close`，同时覆盖超时取消；通过 `go test -race`、无 goroutine/handle 泄漏、真实 PG + 目标 S3-compatible endpoint 代表流程、glibc/musl 双构建和生成可复现检查后，才扩展到完整 L0/L1/L2 surface。原生 Go 重写因复制领域语义被拒绝；HTTP/sidecar 仍留后续版本评估。
 
 ## 5. Schema 契约与迁移分层
 
@@ -262,13 +280,13 @@ pub struct DbReadCtx<'t> {
 
 **三层事务能力与 SDK 边界**（依据 §2 硬约束 6 定案）：
 
-| 层级 | 能力 | Rust in-process | Node / Python SDK |
+| 层级 | 能力 | Rust in-process | Node / Python / Go SDK |
 |---|---|---|---|
 | ① | 单 op 原子性 | ✓ | ✓ |
 | ② | 多个 HoltFS op 的原子性 | ✓ | ✓（Rust 内部持有事务，SDK 只见 `fs.transaction()` / staging 门面） |
 | ③ | 与宿主业务表的原子性 | ✓（`OpCtx.tx`） | ✗（结构性，见下） |
 
-第三层跨不过 FFI 的原因是 PG 事务边界即连接边界：Node/Python 宿主的业务表由其自身 driver（Prisma / asyncpg…）在另一条 TCP 连接上访问，napi/PyO3 内部的 sqlx 连接无法与之合并（XA / `PREPARE TRANSACTION` 不在考虑范围——托管 PG 多数默认关闭 `max_prepared_transactions`）。**SDK 用户需要第三层语义时，用 staging 做可补偿两步提交**：业务事务提交成功后 `commit_staged`，失败则 abort，残留对象交孤儿 sweeper。这是应用层 saga 模式，不是 HoltFS 的原子性承诺，文档必须如实措辞。**不为第三层开任何裸 SQL 通道**（§2 硬约束 6）。
+第三层跨不过 FFI 的原因是 PG 事务边界即连接边界：Node/Python/Go 宿主的业务表由其自身 driver（Prisma / asyncpg / pgx…）在另一条连接上访问，napi/PyO3/cgo 内部的 sqlx 连接无法与之合并（XA / `PREPARE TRANSACTION` 不在考虑范围——托管 PG 多数默认关闭 `max_prepared_transactions`）。**SDK 用户需要第三层语义时，用 staging 做可补偿两步提交**：业务事务提交成功后 `commit_staged`，失败则 abort，残留对象交孤儿 sweeper。这是应用层 saga 模式，不是 HoltFS 的原子性承诺，文档必须如实措辞。**不为第三层开任何裸 SQL 通道**（§2 硬约束 6）。
 
 ### StorageAdapter（port trait 定义在 `holtfs-core`；`holtfs-storage` 基于 `object_store` crate 包装实现）
 
@@ -343,7 +361,7 @@ impl WorkspaceFs {
 - 解析器**复用 `brush-parser`**（MIT）只做解析、自研受限执行器（对不支持的 AST 节点显式拒绝并产出结构化错误），不再自研词法——[ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md)（`Accepted`，证据：spike-brush-parser-ast-rejection）。Node 侧不跨 FFI 暴露 L2，而是实现 just-bash 的 `IFileSystem` 把 shell 外包。
 - **SKILL.md** 延后至 v1.1（见附录 A）；v1 期 agent 集成方自行编写 prompt 约定。
 
-三层 API 在 Rust/Node/Python 三个 SDK 中全部暴露（shell 以 `fs.shell.exec("ls -la /notes")` 形式）。
+三层 API 在 Rust/Node/Python/Go 四个 SDK 中全部暴露（shell 以 `fs.shell.exec("ls -la /notes")` 形式；Node 侧仍按上条实现 `IFileSystem`）。
 
 ## 9. Agent 宿主集成（参考形态）
 
@@ -371,7 +389,8 @@ impl WorkspaceFs {
 
 - **Adapter 契约测试**：同一套行为测试套件参数化跑遍 db{sqlite, pg(testcontainers)} × storage{memory, local, s3(MinIO)} 组合
 - core/shell 单测（memory 后端，零依赖 CI）
-- 发布流水线：GitHub Actions → cargo-dist（CLI 预编译）、napi 预编译 npm 包（@holtfs/sdk）、PyPI maturin wheels（holtfs）、docs.rs + mdBook Pages
+- SDK parity tests：同一组 `open → mkdir → write/read → structured error → shell exec → close` 行为用例跑 Rust/Node/Python/Go；Go 额外跑 `go test -race`、取消/并发 close/handle 泄漏测试
+- 发布流水线：GitHub Actions → cargo-dist（CLI 预编译）、napi 预编译 npm 包（@holtfs/sdk）、PyPI maturin wheels（holtfs）、Go module + 带 checksum/SBOM 的 glibc/musl native assets、docs.rs + mdBook Pages；生成 Go binding 后必须 `git diff --exit-code`
 
 ## 12. 分期实施
 
@@ -381,7 +400,7 @@ impl WorkspaceFs {
 | P1 ✅ | core + db(sqlite+pg) + storage(memory/local/最小 s3) + L0/L1 + op log + 六组合契约测试套件 | 可跑通的 Rust API |
 | P2 | staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + CLI migrate/doctor/sh/demo | 单二进制 |
 | P3 | shell L2（含命令注册表）+ 错误 JSON + demo 场景 | shell 可用 |
-| P4 | sdk-node + sdk-python + 发布流水线 + 文档站 | OSS 首发 |
+| P4 | sdk-node + sdk-python + **sdk-golang（§4.1：先竖切 gate，再扩全 API）** + 发布流水线 + 文档站 | OSS 首发 |
 | P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、审批事件接口、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
 
 ## 13. 验证方式
@@ -390,13 +409,14 @@ impl WorkspaceFs {
 2. `make test-contract` 经 PostgreSQL 17 + MinIO testcontainers 跑六组合契约矩阵
 3. `holtfs doctor` 对真实 Supabase + R2 通过
 4. 端到端：`holtfs sh` 与 SDK 双通道完成「mkdir→write→grep→mv→rm→restore→undo」全流程
-5. 宿主侧 demo agent 用 shell 工具完成一次真实任务（读 workspace 上下文 → 产出文件 → 可被 grep 检索）
+5. `sdk-golang` 在 Linux x86-64 glibc/musl 双矩阵通过 `go test -race`；musl 静态产物可在 `scratch` 运行，取消与并发 `Close()` 后无 goroutine/handle 泄漏
+6. 宿主侧 demo agent 用 shell 工具完成一次真实任务（读 workspace 上下文 → 产出文件 → 可被 grep 检索）
 
 ## 14. 开放问题
 
 - **浏览器直传上传流程缺失（阻塞 ADR-0002 落地；归 P2，与 storage s3 同期）**：`StorageAdapter` 已有 `presign_put`（§7），但 L1 只暴露 `read_url`（presign GET），写侧只有「字节流经应用进程」的服务端路径（staging → finalize）。而用户上传是 workspace 文件的主要来源、前端直传是标配。需要设计三步流程并暴露到 L1/SDK：申请 presign PUT 并拿到 staging key → 客户端直传 → 回调 HoltFS 将 staging key 转为 committed revision（含 size/hash 校验与超时回收）。
 - **存量对象 adopt（落地生死线，阻塞 ADR-0002；归 P2）**：现有产品的文件已躺在自己的 bucket 里，若接入要求搬运 TB 级字节则无人会用。需要「按 key 注册」能力——把已存在的对象直接登记为 external revision，只写元数据不搬字节；需明确 hash 与 size 的获取方式（信任调用方声明 vs 后台校验）以及 key 归属冲突的处理。
-- SDK 的第三层事务语义在真实宿主上的体感：staging 可补偿两步提交（§7）在 P4 落地后回访，确认 saga 模式对 Node/Python 用户是否够用，或需要在 SDK 侧补一层 helper（不得违反 §2 硬约束 6）
+- SDK 的第三层事务语义在真实宿主上的体感：staging 可补偿两步提交（§7）在 P4 落地后回访，确认 saga 模式对 Node/Python/Go 用户是否够用，或需要在 SDK 侧补一层 helper（不得违反 §2 硬约束 6）
 - ~~shell 层复用策略~~：两个 spike 已通过，结论已由 [ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md) 以 `Accepted` 状态固化（Rust 侧 `brush-parser`，Node 侧 just-bash `IFileSystem`）。
 - **VFS 接口标准化站位**（**归 P4**，sdk-node 排期前定论）：`@cloudflare/dofs` 已发布 VFS 抽象与 `@platformatic/vfs` provider。若 Node 侧 VFS 接口形成事实标准，sdk-node 是否应实现该 provider 接口，把生态站位从"竞争"改为"实现"。→ `spike-platformatic-vfs-provider.md`
 - `holtfs.workspaces` 便利表是否默认启用（或纯外部管理 workspace_id）
