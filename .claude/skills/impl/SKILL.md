@@ -152,7 +152,7 @@ Final report to the user, in this shape:
 - **Adding features the spec did not request.** If it's not in the spec for this phase, it is out of scope. Either update the spec first or land later.
 - **Skipping `cargo +nightly fmt` and `cargo clippy -D warnings`.** Both are required gates per the project policy.
 - **`git reset --hard` to recover from confusion.** Never. Investigate; ask the user; preserve work. The git reflog is your friend.
-- **Pir/popipo strings slipping into code, comments, docs, or commit messages.** Zero tolerance (AGENTS.md Project Rules #1); grep before committing.
+- **Host-project codenames slipping into code, comments, docs, or commit messages.** Zero tolerance (AGENTS.md Project Rules #1); grep before committing.
 
 ## Cross-references
 

@@ -2,7 +2,7 @@
 
 **Embedded workspace filesystem for agents** — the workspace file tree as a first-class citizen in *your own* database.
 
-> ⚠️ **Early stage — design phase.** The architecture is specified (see docs below); implementation has started from a compiling workspace skeleton. Nothing here is usable in production yet.
+> ⚠️ **Early stage — P1 implemented.** The Rust L0/L1 API, PostgreSQL/SQLite adapters, memory/local/S3 storage adapters, schema migrations, and the six-combination contract matrix are implemented. P2–P4 (staging, CLI, shell, SDKs, and release pipeline) are still pending, so this is not production-ready.
 
 ## What is this
 
@@ -48,7 +48,9 @@ We'd rather lose you here than in production:
 
 ## Status & docs
 
+- **Current milestone**: P0 and P1 complete; the Rust API passes zero-dependency tests plus the PostgreSQL 17 + MinIO six-combination contract matrix
 - **Design spec**: [specs/feat/0001-holtfs-design.md](specs/feat/0001-holtfs-design.md) — positioning, architecture, data model, phased plan
+- **P1 implementation plan**: [specs/feat/0002-p1-core-impl-plan.md](specs/feat/0002-p1-core-impl-plan.md) — implemented deliverables and exit gates
 - **ADRs**: [docs/adr/](docs/adr/README.md) — why a library not a mount, why direct use not sync, table ownership boundary
 - **Research**: [docs/research/](docs/index.md#research) — competitive landscape survey and design spikes
 - **Specs index**: [specs/README.md](specs/README.md)

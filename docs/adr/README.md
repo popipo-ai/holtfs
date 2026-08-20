@@ -46,5 +46,9 @@
 | [0002](./0002-direct-use-not-sync.md) | Accepted | 业务侧直接使用 HoltFS，不与外部文件系统做同步 |
 | [0003](./0003-table-ownership-boundary.md) | Accepted | 表所有权边界——HoltFS 只碰 `holtfs` schema |
 | [0004](./0004-shell-layer-reuse-strategy.md) | Accepted | L2 shell 层的复用策略——Rust 取 `brush-parser`，Node 实现 just-bash `IFileSystem` |
+| [0005](./0005-adjacency-tree-immutable-revisions.md) | Accepted | 邻接树与不可变 revision 链作为权威数据模型 |
+| [0006](./0006-layered-api-restricted-writes.md) | Accepted | 三层 API 与受限写操作集 |
+| [0007](./0007-db-authority-external-bytes.md) | Accepted | 数据库持有权威元数据，对象存储只持有外部字节 |
+| [0008](./0008-schema-contract-migration-ownership.md) | Accepted | Schema 契约独立于迁移机制 |
 
-P0 仍需补齐的 ADR 主题：parent_id 树模型、file/revision 两表、三层 API、受限写 op、对象存储 DB 索引、schema 契约分层。
+P0 架构决策已全部冻结；后续推翻既有决定时必须新增 ADR，并把旧 ADR 标记为 `Superseded`。

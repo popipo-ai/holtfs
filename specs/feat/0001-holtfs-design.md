@@ -396,7 +396,7 @@ impl WorkspaceFs {
 
 | 期 | 内容 | 产出 |
 |---|---|---|
-| P0 | spec + ADR 冻结（树模型/revision 链/三层 API/错误体系/写一致性/schema 契约 `specs/schema/0001-contract.md`）；技术验证：object_store presign、sqlx 双方言、PG15 `NULLS NOT DISTINCT`、SQLite 唯一索引模拟、**brush-parser AST 拒绝量级、just-bash IFileSystem conformance（§14，阻塞 ADR-0004）**；仓库卫生：`CLAUDE.md`（构建/测试命令）、`CHANGELOG.md`（keep-a-changelog + semver）骨架 | docs/adr/* + CLAUDE.md + CHANGELOG.md |
+| P0 ✅ | spec + ADR 冻结（树模型/revision 链/三层 API/错误体系/写一致性/schema 契约 `specs/schema/0001-contract.md`）；技术验证：object_store presign、sqlx 双方言、PG15 `NULLS NOT DISTINCT`、SQLite 唯一索引模拟、**brush-parser AST 拒绝量级、just-bash IFileSystem conformance（§14，阻塞 ADR-0004）**；仓库卫生：`CLAUDE.md`（构建/测试命令）、`CHANGELOG.md`（keep-a-changelog + semver）骨架 | docs/adr/* + CLAUDE.md + CHANGELOG.md |
 | P1 ✅ | core + db(sqlite+pg) + storage(memory/local/最小 s3) + L0/L1 + op log + 六组合契约测试套件 | 可跑通的 Rust API |
 | P2 | staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + CLI migrate/doctor/sh/demo | 单二进制 |
 | P3 | shell L2（含命令注册表）+ 错误 JSON + demo 场景 | shell 可用 |
