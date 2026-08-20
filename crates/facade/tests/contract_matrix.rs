@@ -10,8 +10,9 @@ use std::{fmt, fmt::Write as _, str::FromStr as _, sync::Arc, time::Duration};
 use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
 use holtfs_core::{
-    Actor, DbAdapter, DbReadCtx, ErrorCode, NewRevision, NodeKind, OpCtx, OpFilter, S3Config,
-    StorageAdapter, WorkspaceFs, WorkspacePath, WriteOpts,
+    Actor, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, IntegrityStatus, NewRevision,
+    NodeKind, OpCtx, OpFilter, RevisionContent, RevisionStatus, S3Config, StorageAdapter,
+    WorkspaceFs, WorkspacePath, WriteOpts,
 };
 use holtfs_db::{PostgresAdapter, SqliteAdapter};
 use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
@@ -561,6 +562,16 @@ async fn db_namespace_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> Resul
 }
 
 async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> Result<()> {
+    let first = db
+        .read_revision(fixture.first_revision_id, DbReadCtx::autonomous())
+        .await
+        .context("read initial revision provenance")?;
+    ensure!(
+        first.integrity_status == IntegrityStatus::Verified
+            && first.content_ownership == ContentOwnership::Managed,
+        "ordinary revision did not default to verified+managed"
+    );
+
     let idempotent_ctx = || op_ctx().with_idempotency_key("contract-write");
     let second = db
         .write_revision(
@@ -613,6 +624,38 @@ async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> Result
         stale.code == ErrorCode::Conflict,
         "stale CAS write returned {}",
         stale.code
+    );
+
+    let borrowed = NewRevision::new(
+        None,
+        RevisionContent::External {
+            content_key: "imports/existing.bin".to_string(),
+        },
+        "b".repeat(64),
+        11,
+        "application/octet-stream".to_string(),
+        RevisionStatus::Committed,
+    )
+    .with_provenance(IntegrityStatus::Declared, ContentOwnership::Borrowed);
+    let borrowed_node = db
+        .create_node(
+            fixture.workspace,
+            Some(fixture.docs_id),
+            "borrowed.bin",
+            NodeKind::File,
+            Some(borrowed),
+            op_ctx(),
+        )
+        .await
+        .context("create borrowed revision")?;
+    let borrowed_read = db
+        .read_current(borrowed_node.id, DbReadCtx::autonomous())
+        .await
+        .context("read borrowed revision provenance")?;
+    ensure!(
+        borrowed_read.integrity_status == IntegrityStatus::Declared
+            && borrowed_read.content_ownership == ContentOwnership::Borrowed,
+        "borrowed revision provenance was not persisted"
     );
     Ok(())
 }
