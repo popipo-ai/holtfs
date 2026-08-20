@@ -15,3 +15,11 @@ doc = false
 
 [lints]
 workspace = true
+
+[dependencies]
+clap.workspace = true
+config.workspace = true
+holtfs-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

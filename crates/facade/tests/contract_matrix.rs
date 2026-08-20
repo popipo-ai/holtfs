@@ -19,9 +19,9 @@ use bytes::Bytes;
 use futures::TryStreamExt as _;
 use holtfs_core::{
     Actor, AdoptMode, ByteStream, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, GcOptions,
-    IntegrityStatus, NewRevision, NewUpload, NodeKind, ObjectLease, OpCtx, OpFilter, OpKind,
-    RevisionContent, RevisionStatus, S3Config, StagedOp, StagingStatus, StorageAdapter,
-    UploadStatus, WorkspaceFs, WorkspacePath, WriteOpts,
+    IntegrityStatus, Limits, NewRevision, NewUpload, NodeKind, ObjectLease, OpCtx, OpFilter,
+    OpKind, RevisionContent, RevisionStatus, RuntimeOptions, S3Config, StagedOp, StagingStatus,
+    StorageAdapter, UploadStatus, WorkspaceFs, WorkspacePath, WriteOpts,
 };
 use holtfs_db::{PostgresAdapter, SqliteAdapter};
 use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
@@ -694,6 +694,7 @@ async fn db_search_and_log_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> 
             fixture.workspace,
             Some(fixture.docs_id),
             "*.md",
+            NonZeroU64::new(100).unwrap_or(NonZeroU64::MIN),
             DbReadCtx::autonomous(),
         )
         .await
@@ -710,13 +711,20 @@ async fn db_search_and_log_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> 
             fixture.workspace,
             Some(fixture.docs_id),
             "*.MD",
+            NonZeroU64::new(100).unwrap_or(NonZeroU64::MIN),
             DbReadCtx::autonomous(),
         )
         .await
         .context("case-sensitive find")?;
     ensure!(wrong_case.is_empty(), "find glob was not case-sensitive");
     let directory = db
-        .find(fixture.workspace, None, "docs", DbReadCtx::autonomous())
+        .find(
+            fixture.workspace,
+            None,
+            "docs",
+            NonZeroU64::new(100).unwrap_or(NonZeroU64::MIN),
+            DbReadCtx::autonomous(),
+        )
         .await
         .context("find directory by basename")?;
     ensure!(
@@ -731,6 +739,7 @@ async fn db_search_and_log_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> 
             Some(fixture.docs_id),
             "SECOND",
             true,
+            NonZeroU64::new(100).unwrap_or(NonZeroU64::MIN),
             DbReadCtx::autonomous(),
         )
         .await
@@ -2293,8 +2302,8 @@ async fn l1_successful_upload_contract(
         storage.clone(),
         Uuid::new_v4(),
         Actor::agent("matrix-cross-workspace", label),
-        32,
-    );
+        RuntimeOptions::new(32, Limits::default())?,
+    )?;
     ensure!(
         other_workspace
             .finalize_upload(ticket.upload_id)
@@ -2492,14 +2501,190 @@ async fn l1_contract(
         storage.clone(),
         workspace_id,
         Actor::agent("matrix-session", label),
-        32,
-    );
+        RuntimeOptions::new(32, Limits::default())?,
+    )?;
     let first_revision = l1_inline_contract(&fs, label).await?;
     l1_version_contract(&fs, label, first_revision).await?;
     l1_external_contract(&fs, &*storage, label).await?;
     l1_search_move_and_audit_contract(&fs, label).await?;
     l1_error_contract(&fs, label).await?;
+    l1_limits_contract(db.clone(), storage.clone(), label).await?;
     l1_p2_contract(&fs, db, storage, label).await
+}
+
+async fn l1_limits_contract(
+    db: Arc<dyn DbAdapter>,
+    storage: Arc<dyn StorageAdapter>,
+    label: &str,
+) -> Result<()> {
+    l1_file_and_direct_node_limits(db.clone(), storage.clone(), label).await?;
+    l1_staged_node_limit(db.clone(), storage.clone(), label).await?;
+    l1_search_limits(db, storage, label).await
+}
+
+async fn l1_file_and_direct_node_limits(
+    db: Arc<dyn DbAdapter>,
+    storage: Arc<dyn StorageAdapter>,
+    label: &str,
+) -> Result<()> {
+    let file_limits = Limits::builder()
+        .max_file_size(3)
+        .max_nodes_per_workspace(1)
+        .build();
+    let limited = WorkspaceFs::new(
+        db.clone(),
+        storage.clone(),
+        Uuid::new_v4(),
+        Actor::agent("matrix-limits", label),
+        RuntimeOptions::new(32, file_limits)?,
+    )?;
+    let oversized = Bytes::from_static(b"four");
+    let error = limited
+        .write(
+            &path("/oversized.bin")?,
+            oversized.clone(),
+            WriteOpts::new().with_mime_type("application/octet-stream"),
+        )
+        .await
+        .expect_err("oversized direct write must fail");
+    ensure!(
+        error.code == ErrorCode::QuotaExceeded
+            && error.constraint.as_deref() == Some("max_file_size"),
+        "{label}: direct write did not enforce max_file_size"
+    );
+    let session = limited.stage(Duration::from_mins(5), None).await?;
+    let error = session
+        .write(
+            &path("/staged.bin")?,
+            oversized.clone(),
+            WriteOpts::new().with_mime_type("application/octet-stream"),
+        )
+        .await
+        .expect_err("oversized staged write must fail");
+    ensure!(
+        error.code == ErrorCode::QuotaExceeded,
+        "{label}: staged write did not enforce max_file_size"
+    );
+    session.abort().await?;
+    let error = limited
+        .request_upload(
+            &path("/upload.bin")?,
+            &migration_checksum("four"),
+            4,
+            "application/octet-stream",
+            Duration::from_mins(5),
+            WriteOpts::new(),
+        )
+        .await
+        .expect_err("oversized upload request must fail before capability dispatch");
+    ensure!(
+        error.code == ErrorCode::QuotaExceeded,
+        "{label}: upload request did not enforce max_file_size"
+    );
+    let borrowed_key = format!("borrowed/limit-{}", Uuid::new_v4());
+    storage
+        .put(&borrowed_key, oversized, "application/octet-stream")
+        .await?;
+    let error = limited
+        .adopt(
+            &path("/borrowed.bin")?,
+            &borrowed_key,
+            AdoptMode::Verify,
+            WriteOpts::new(),
+        )
+        .await
+        .expect_err("oversized adopt must fail");
+    ensure!(
+        error.code == ErrorCode::QuotaExceeded,
+        "{label}: adopt did not enforce max_file_size"
+    );
+
+    limited.mkdir(&path("/first")?, false).await?;
+    let error = limited
+        .mkdir(&path("/second")?, false)
+        .await
+        .expect_err("second node must exceed workspace quota");
+    ensure!(
+        error.code == ErrorCode::QuotaExceeded
+            && error.constraint.as_deref() == Some("max_nodes_per_workspace"),
+        "{label}: adapter did not enforce max_nodes_per_workspace"
+    );
+    Ok(())
+}
+
+async fn l1_staged_node_limit(
+    db: Arc<dyn DbAdapter>,
+    storage: Arc<dyn StorageAdapter>,
+    label: &str,
+) -> Result<()> {
+    let staged_limited = WorkspaceFs::new(
+        db.clone(),
+        storage.clone(),
+        Uuid::new_v4(),
+        Actor::agent("matrix-staged-limit", label),
+        RuntimeOptions::new(32, Limits::builder().max_nodes_per_workspace(1).build())?,
+    )?;
+    let staged = staged_limited.stage(Duration::from_mins(5), None).await?;
+    staged.mkdir(&path("/one")?, false).await?;
+    staged.mkdir(&path("/two")?, false).await?;
+    let error = staged
+        .commit()
+        .await
+        .expect_err("staged commit must enforce node quota atomically");
+    ensure!(
+        error.code == ErrorCode::QuotaExceeded,
+        "{label}: staged commit did not enforce node quota"
+    );
+    ensure!(
+        staged_limited
+            .stat(&path("/one")?)
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: quota failure partially committed staged nodes"
+    );
+    Ok(())
+}
+
+async fn l1_search_limits(
+    db: Arc<dyn DbAdapter>,
+    storage: Arc<dyn StorageAdapter>,
+    label: &str,
+) -> Result<()> {
+    let search_workspace = Uuid::new_v4();
+    let search_limits = Limits::builder()
+        .max_find_results(1)
+        .max_grep_results(1)
+        .build();
+    let search = WorkspaceFs::new(
+        db,
+        storage,
+        search_workspace,
+        Actor::agent("matrix-search-limit", label),
+        RuntimeOptions::new(64 * 1024, search_limits)?,
+    )?;
+    for name in ["/a.txt", "/b.txt"] {
+        search
+            .write(
+                &path(name)?,
+                Bytes::from_static(b"needle\nneedle"),
+                WriteOpts::new().with_mime_type("text/plain"),
+            )
+            .await?;
+    }
+    ensure!(
+        search.find(&WorkspacePath::root(), "*.txt").await?.len() == 1,
+        "{label}: find SQL limit was not enforced"
+    );
+    ensure!(
+        search
+            .grep(&WorkspacePath::root(), "needle", false)
+            .await?
+            .len()
+            == 1,
+        "{label}: grep result limit was not enforced"
+    );
+
+    Ok(())
 }
 
 async fn scoped_savepoint_body(
@@ -2543,8 +2728,8 @@ async fn host_transaction_contract(kind: DbKind, handle: &DbHandle, label: &str)
         Arc::new(MemoryAdapter::new()),
         Uuid::new_v4(),
         Actor::agent("matrix-host-tx", label),
-        64 * 1024,
-    );
+        RuntimeOptions::new(64 * 1024, Limits::default())?,
+    )?;
     for name in ["/a.txt", "/b.txt"] {
         fs.write(
             &path(name)?,

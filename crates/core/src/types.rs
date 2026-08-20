@@ -7,7 +7,7 @@
 mod objects;
 mod staging;
 
-use std::{any::Any, fmt};
+use std::{any::Any, fmt, num::NonZeroU64};
 
 use chrono::{DateTime, Utc};
 pub use objects::{
@@ -860,6 +860,8 @@ pub struct OpCtx<'t> {
     /// different adapter primitives across retries (for example create-then-overwrite).
     /// Low-level callers normally leave this as `None`.
     pub(crate) semantic_fingerprint: Option<SemanticFingerprint>,
+    /// Core-supplied node ceiling, enforced by adapters under the workspace tree lock.
+    pub(crate) max_nodes_per_workspace: Option<NonZeroU64>,
     /// 宿主事务句柄（解引用后的方言连接）。
     pub tx: Option<&'t mut (dyn Any + Send)>,
 }
@@ -876,6 +878,7 @@ impl fmt::Debug for OpCtx<'_> {
                     .as_ref()
                     .map(|_| "<core semantic fingerprint>"),
             )
+            .field("max_nodes_per_workspace", &self.max_nodes_per_workspace)
             .field("tx", &self.tx.as_ref().map(|_| "<host tx>"))
             .finish()
     }
@@ -889,6 +892,7 @@ impl<'t> OpCtx<'t> {
             actor,
             idempotency_key: None,
             semantic_fingerprint: None,
+            max_nodes_per_workspace: None,
             tx: None,
         }
     }
@@ -909,6 +913,21 @@ impl<'t> OpCtx<'t> {
             .map(|fingerprint| fingerprint.0.as_str())
     }
 
+    /// Attach a strict per-workspace node ceiling for adapter-side enforcement.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_max_nodes_per_workspace(mut self, limit: NonZeroU64) -> Self {
+        self.max_nodes_per_workspace = Some(limit);
+        self
+    }
+
+    /// Adapter-visible node ceiling carried by this operation.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn max_nodes_per_workspace(&self) -> Option<NonZeroU64> {
+        self.max_nodes_per_workspace
+    }
+
     /// 加入宿主事务的上下文。`tx` 必须是解引用后的方言连接（`&mut *tx`）。
     #[must_use]
     pub fn in_host_tx(actor: Actor, tx: &'t mut (dyn Any + Send)) -> Self {
@@ -916,6 +935,7 @@ impl<'t> OpCtx<'t> {
             actor,
             idempotency_key: None,
             semantic_fingerprint: None,
+            max_nodes_per_workspace: None,
             tx: Some(tx),
         }
     }

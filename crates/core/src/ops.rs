@@ -149,6 +149,7 @@ pub(crate) fn prepare_write_revision(
     content: &Bytes,
     opts: &WriteOpts,
     inline_threshold: u64,
+    max_file_size: NonZeroU64,
 ) -> Result<NewRevision, FsError> {
     if path.is_root() {
         return Err(FsError::new(
@@ -157,20 +158,33 @@ pub(crate) fn prepare_write_revision(
         )
         .with_path(path.as_str()));
     }
-    let hash = sha256_hex(content);
-    let mime = opts.mime_type.clone().unwrap_or_else(|| guess_mime(path));
-    let size = i64::try_from(content.len()).map_err(|_| {
-        FsError::new(
-            ErrorCode::InvalidInput,
-            "content size exceeds the supported i64 range",
-        )
-    })?;
     let content_size = u64::try_from(content.len()).map_err(|_| {
         FsError::new(
-            ErrorCode::InvalidInput,
-            "content size exceeds the supported u64 range",
+            ErrorCode::QuotaExceeded,
+            "content size exceeds the u64 range",
         )
+        .with_constraint("max_file_size")
     })?;
+    if content_size > max_file_size.get() {
+        return Err(FsError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "content size {content_size} exceeds the {}-byte max_file_size limit",
+                max_file_size.get()
+            ),
+        )
+        .with_path(path.as_str())
+        .with_constraint("max_file_size"));
+    }
+    let size = i64::try_from(content_size).map_err(|_| {
+        FsError::new(
+            ErrorCode::QuotaExceeded,
+            "content size exceeds the supported database range",
+        )
+        .with_constraint("max_file_size")
+    })?;
+    let hash = sha256_hex(content);
+    let mime = opts.mime_type.clone().unwrap_or_else(|| guess_mime(path));
     let is_text =
         mime.starts_with("text/") || mime == "application/json" || mime == "application/xml";
     let revision_content = if is_text && content_size <= inline_threshold {
@@ -332,9 +346,10 @@ pub async fn write(
     content: Bytes,
     opts: WriteOpts,
     inline_threshold: u64,
+    max_file_size: NonZeroU64,
     host_tx: Option<OpCtx<'_>>,
 ) -> Result<Node, FsError> {
-    let joins_host_transaction = host_tx.is_some();
+    let joins_host_transaction = host_tx.as_ref().is_some_and(|context| context.tx.is_some());
     let mut ctx = host_tx.unwrap_or_else(|| {
         let mut c = OpCtx::autonomous(actor.clone());
         if let Some(k) = opts.idempotency_key.clone() {
@@ -346,7 +361,7 @@ pub async fn write(
         ctx.idempotency_key.clone_from(&opts.idempotency_key);
     }
 
-    let revision = prepare_write_revision(path, &content, &opts, inline_threshold)?;
+    let revision = prepare_write_revision(path, &content, &opts, inline_threshold, max_file_size)?;
     configure_file_write_idempotency(&mut ctx, ws, path, &revision);
 
     // 先完成纯 DB 边界校验，避免目标路径本身非法时仍向外部存储写入孤儿对象。
@@ -507,6 +522,7 @@ fn ctx_for<'a>(ctx: &'a mut OpCtx<'_>) -> OpCtx<'a> {
         actor: ctx.actor.clone(),
         idempotency_key: ctx.idempotency_key.clone(),
         semantic_fingerprint: ctx.semantic_fingerprint.clone(),
+        max_nodes_per_workspace: ctx.max_nodes_per_workspace,
         tx: ctx.tx.as_deref_mut(),
     }
 }
@@ -647,6 +663,7 @@ pub async fn find(
     ws: Uuid,
     path: &WorkspacePath,
     glob: &str,
+    limit: NonZeroU64,
     mut read_ctx: DbReadCtx<'_>,
 ) -> Result<Vec<NodeEntry>, FsError> {
     let under = if path.is_root() {
@@ -654,7 +671,7 @@ pub async fn find(
     } else {
         Some(db.resolve_path(ws, path, read_ctx.reborrow()).await?.id)
     };
-    db.find(ws, under, glob, read_ctx).await
+    db.find(ws, under, glob, limit, read_ctx).await
 }
 
 /// 内容检索。
@@ -664,6 +681,7 @@ pub async fn grep(
     path: &WorkspacePath,
     pattern: &str,
     ignore_case: bool,
+    limit: NonZeroU64,
     mut read_ctx: DbReadCtx<'_>,
 ) -> Result<Vec<GrepHit>, FsError> {
     let under = if path.is_root() {
@@ -671,7 +689,8 @@ pub async fn grep(
     } else {
         Some(db.resolve_path(ws, path, read_ctx.reborrow()).await?.id)
     };
-    db.grep(ws, under, pattern, ignore_case, read_ctx).await
+    db.grep(ws, under, pattern, ignore_case, limit, read_ctx)
+        .await
 }
 
 /// 节点元信息。

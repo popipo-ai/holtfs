@@ -46,11 +46,26 @@ impl PostgresAdapter {
     /// 建立连接池。`schema` 默认 `holtfs`；`NULLS NOT DISTINCT` 要求 PG ≥ 15
     ///（由 `doctor` 检测，此处不强制）。
     pub async fn connect(url: &str, schema: &str) -> Result<Self, FsError> {
+        Self::connect_with_pool_size(
+            url,
+            schema,
+            std::num::NonZeroU32::new(10).unwrap_or(std::num::NonZeroU32::MIN),
+        )
+        .await
+    }
+
+    /// Establish a connection pool with an explicit non-zero size.
+    pub async fn connect_with_pool_size(
+        url: &str,
+        schema: &str,
+        pool_size: std::num::NonZeroU32,
+    ) -> Result<Self, FsError> {
         validate_schema_name(schema)?;
         let opts: PgConnectOptions = url
             .parse()
             .map_err(|e| FsError::new(ErrorCode::InvalidInput, format!("invalid pg url: {e}")))?;
         let pool = PgPoolOptions::new()
+            .max_connections(pool_size.get())
             .connect_with(opts)
             .await
             .map_err(|e| FsError::new(ErrorCode::Backend, format!("connect postgres: {e}")))?;
@@ -161,6 +176,41 @@ async fn validate_postgres_parent(
             ErrorCode::WrongKind,
             format!("parent node {parent_id} is not a directory"),
         ));
+    }
+    Ok(())
+}
+
+async fn enforce_postgres_node_limit(
+    conn: &mut sqlx::postgres::PgConnection,
+    nodes: &str,
+    workspace_id: Uuid,
+    limit: Option<std::num::NonZeroU64>,
+) -> Result<(), FsError> {
+    let Some(limit) = limit else {
+        return Ok(());
+    };
+    let count: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM {nodes} WHERE workspace_id=$1"
+    ))
+    .bind(workspace_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| map_db_err("count workspace nodes", &error))?;
+    let count = u64::try_from(count).map_err(|_| {
+        FsError::new(
+            ErrorCode::Internal,
+            "database returned a negative node count",
+        )
+    })?;
+    if count >= limit.get() {
+        return Err(FsError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "workspace node count {count} reached the configured limit {}",
+                limit.get()
+            ),
+        )
+        .with_constraint("max_nodes_per_workspace"));
     }
     Ok(())
 }
@@ -897,6 +947,7 @@ impl DbAdapter for PostgresAdapter {
         let nodes = self.t("nodes");
         let revisions = self.t("revisions");
         let metadata = self.t("revision_metadata");
+        let max_nodes_per_workspace = ctx.max_nodes_per_workspace();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
         lock_postgres_workspace_tree(&mut tx, ws).await?;
         lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
@@ -927,6 +978,7 @@ impl DbAdapter for PostgresAdapter {
             return Ok(node);
         }
         validate_postgres_parent(&mut tx, &nodes, ws, parent).await?;
+        enforce_postgres_node_limit(&mut tx, &nodes, ws, max_nodes_per_workspace).await?;
 
         let node_id = Uuid::new_v4();
         let res = sqlx::query(&format!(
@@ -1623,6 +1675,7 @@ impl DbAdapter for PostgresAdapter {
     }
 
     async fn commit_staged(&self, session: Uuid, ctx: OpCtx<'_>) -> Result<StagedCommit, FsError> {
+        let max_nodes_per_workspace = ctx.max_nodes_per_workspace();
         let actor = ctx.actor;
         let sessions = self.t("staging_sessions");
         let operations = self.t("staged_ops");
@@ -1676,6 +1729,7 @@ impl DbAdapter for PostgresAdapter {
                     session_info.workspace_id,
                     &actor,
                     &record,
+                    max_nodes_per_workspace,
                     connection,
                 )
                 .await?,
@@ -1892,6 +1946,7 @@ impl DbAdapter for PostgresAdapter {
         revision: NewRevision,
         ctx: OpCtx<'_>,
     ) -> Result<UploadCommit, FsError> {
+        let max_nodes_per_workspace = ctx.max_nodes_per_workspace();
         let actor = ctx.actor;
         let table = self.t("upload_requests");
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
@@ -1927,10 +1982,11 @@ impl DbAdapter for PostgresAdapter {
         crate::staging::validate_upload_revision(&request, &revision)?;
         lock_postgres_workspace_tree(&mut tx, request.workspace_id).await?;
         let connection: &mut sqlx::postgres::PgConnection = &mut tx;
+        let policy = crate::staging::ApplyPolicy::new(&actor, max_nodes_per_workspace);
         let (node_id, revision_id) = crate::staging::apply_write(
             self,
             request.workspace_id,
-            &actor,
+            &policy,
             &request.path,
             revision,
             format!("upload:{upload}"),
@@ -2177,19 +2233,28 @@ impl DbAdapter for PostgresAdapter {
         ws: Uuid,
         under: Option<Uuid>,
         glob: &str,
+        limit: std::num::NonZeroU64,
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<NodeEntry>, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
         validate_name_glob(glob)?;
         let like = glob_to_like(glob);
         let nodes = self.t("nodes");
+        let sql_limit = i64::try_from(limit.get()).map_err(|_| {
+            FsError::new(
+                ErrorCode::InvalidInput,
+                "find limit exceeds the database LIMIT range",
+            )
+            .with_constraint("max_find_results")
+        })?;
         let rows = match under {
             None => sqlx::query(&format!(
                 "SELECT * FROM {nodes} WHERE workspace_id=$1 AND deleted_at IS NULL AND name LIKE \
-                 $2 ESCAPE '\\'"
+                 $2 ESCAPE '\\' ORDER BY name,id LIMIT $3"
             ))
             .bind(ws)
             .bind(&like)
+            .bind(sql_limit)
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| map_db_err("find root", &e))?,
@@ -2200,12 +2265,14 @@ impl DbAdapter for PostgresAdapter {
                    SELECT n.id FROM {nodes} n JOIN sub s ON n.parent_id=s.id
                  )
                  SELECT * FROM {nodes} WHERE workspace_id=$3 AND deleted_at IS NULL
-                   AND name LIKE $4 ESCAPE '\\' AND id IN (SELECT id FROM sub)"
+                   AND name LIKE $4 ESCAPE '\\' AND id IN (SELECT id FROM sub)
+                   ORDER BY name,id LIMIT $5"
             ))
             .bind(u)
             .bind(ws)
             .bind(ws)
             .bind(&like)
+            .bind(sql_limit)
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| map_db_err("find under", &e))?,
@@ -2225,6 +2292,7 @@ impl DbAdapter for PostgresAdapter {
         under: Option<Uuid>,
         pattern: &str,
         ignore_case: bool,
+        limit: std::num::NonZeroU64,
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<GrepHit>, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
@@ -2250,10 +2318,20 @@ impl DbAdapter for PostgresAdapter {
             );
             bind_under = Some(u);
         }
+        let limit_parameter = if bind_under.is_some() { 4 } else { 3 };
+        let _ = write!(sql, " ORDER BY n.id LIMIT ${limit_parameter}");
+        let sql_limit = i64::try_from(limit.get()).map_err(|_| {
+            FsError::new(
+                ErrorCode::InvalidInput,
+                "grep limit exceeds the database LIMIT range",
+            )
+            .with_constraint("max_grep_results")
+        })?;
         let mut q = sqlx::query(&sql).bind(ws).bind(pattern);
         if let Some(u) = bind_under {
             q = q.bind(u);
         }
+        q = q.bind(sql_limit);
         let rows = q
             .fetch_all(&mut *conn)
             .await
@@ -2275,6 +2353,9 @@ impl DbAdapter for PostgresAdapter {
                     #[allow(clippy::cast_possible_truncation)]
                     // 行号从 1 起；行数上限由配额（max_output_bytes）先行截断
                     out.push(GrepHit::new(node.clone(), (i + 1) as u64, line.to_string()));
+                    if u64::try_from(out.len()).unwrap_or(u64::MAX) >= limit.get() {
+                        return Ok(out);
+                    }
                 }
             }
         }

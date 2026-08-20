@@ -5,8 +5,8 @@ use std::{num::NonZeroUsize, str::FromStr as _, sync::Arc};
 
 use bytes::Bytes;
 use holtfs_core::{
-    Actor, AdoptMode, ErrorCode, FsError, GcOptions, StorageAdapter as _, WorkspaceFs,
-    WorkspacePath, WriteOpts,
+    Actor, AdoptMode, ErrorCode, FsError, GcOptions, Limits, RuntimeOptions, StorageAdapter as _,
+    WorkspaceFs, WorkspacePath, WriteOpts,
 };
 use holtfs_db::SqliteAdapter;
 use holtfs_storage::MemoryAdapter;
@@ -34,8 +34,10 @@ async fn fresh_fixture(inline_threshold: u64) -> (WorkspaceFs, String, Arc<Memor
             storage.clone(),
             uuid::Uuid::new_v4(),
             Actor::agent("l1-test", "turn-1"),
-            inline_threshold,
-        ),
+            RuntimeOptions::new(inline_threshold, Limits::default())
+                .expect("valid test runtime options"),
+        )
+        .expect("valid workspace facade"),
         url,
         storage,
     )

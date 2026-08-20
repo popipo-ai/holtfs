@@ -16,6 +16,7 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use crate::{
+    RuntimeOptions,
     error::{ErrorCode, FsError},
     ops,
     path::WorkspacePath,
@@ -108,7 +109,7 @@ pub struct WorkspaceFs {
     pub(crate) storage: Arc<dyn StorageAdapter>,
     pub(crate) ws: Uuid,
     pub(crate) actor: Actor,
-    pub(crate) inline_threshold: u64,
+    pub(crate) options: RuntimeOptions,
 }
 
 impl std::fmt::Debug for WorkspaceFs {
@@ -116,34 +117,46 @@ impl std::fmt::Debug for WorkspaceFs {
         f.debug_struct("WorkspaceFs")
             .field("ws", &self.ws)
             .field("actor", &self.actor)
-            .field("inline_threshold", &self.inline_threshold)
+            .field("options", &self.options)
             .finish_non_exhaustive()
     }
 }
 
 impl WorkspaceFs {
     /// 组装 L1。`db`/`storage` 由 facade 或调用方注入（依赖方向见 §4）。
-    #[must_use]
+    /// Returns an error when the supplied runtime limits are invalid.
     pub fn new(
         db: Arc<dyn DbAdapter>,
         storage: Arc<dyn StorageAdapter>,
         workspace_id: Uuid,
         actor: Actor,
-        inline_threshold: u64,
-    ) -> Self {
-        Self {
+        options: RuntimeOptions,
+    ) -> Result<Self, FsError> {
+        options.limits().validate()?;
+        Ok(Self {
             db,
             storage,
             ws: workspace_id,
             actor,
-            inline_threshold,
-        }
+            options,
+        })
     }
 
     /// Workspace boundary enforced by every operation on this facade.
     #[must_use]
     pub fn workspace_id(&self) -> Uuid {
         self.ws
+    }
+
+    /// Validated runtime policy applied by this workspace facade.
+    #[must_use]
+    pub const fn options(&self) -> &RuntimeOptions {
+        &self.options
+    }
+
+    pub(crate) fn write_context(&self) -> OpCtx<'static> {
+        OpCtx::autonomous(self.actor.clone())
+            .with_max_nodes_per_workspace(self.options.max_nodes_per_workspace())
     }
 
     /// 加入宿主事务（同事务域，§1 差异化第 1 条）。
@@ -192,8 +205,9 @@ impl WorkspaceFs {
             path,
             content,
             opts,
-            self.inline_threshold,
-            None,
+            self.options.inline_threshold(),
+            self.options.max_file_size(),
+            Some(self.write_context()),
         )
         .await
     }
@@ -280,22 +294,53 @@ impl WorkspaceFs {
 
     /// 建目录。`parents=false` 且父目录不存在返回 `not_found`。
     pub async fn mkdir(&self, path: &WorkspacePath, parents: bool) -> Result<Node, FsError> {
-        ops::mkdir(&*self.db, self.ws, &self.actor, path, parents, None).await
+        ops::mkdir(
+            &*self.db,
+            self.ws,
+            &self.actor,
+            path,
+            parents,
+            Some(self.write_context()),
+        )
+        .await
     }
 
     /// 移动/重命名（单行 UPDATE，子树跟随）。
     pub async fn r#move(&self, src: &WorkspacePath, dst: &WorkspacePath) -> Result<Node, FsError> {
-        ops::r#move(&*self.db, self.ws, &self.actor, src, dst, None).await
+        ops::r#move(
+            &*self.db,
+            self.ws,
+            &self.actor,
+            src,
+            dst,
+            Some(self.write_context()),
+        )
+        .await
     }
 
     /// 软删除（`recursive=false` 且目录非空返回 `not_empty`）。
     pub async fn remove(&self, path: &WorkspacePath, recursive: bool) -> Result<u64, FsError> {
-        ops::remove(&*self.db, self.ws, &self.actor, path, recursive, None).await
+        ops::remove(
+            &*self.db,
+            self.ws,
+            &self.actor,
+            path,
+            recursive,
+            Some(self.write_context()),
+        )
+        .await
     }
 
     /// 恢复软删除的节点。
     pub async fn restore(&self, path: &WorkspacePath) -> Result<(), FsError> {
-        ops::restore(&*self.db, self.ws, &self.actor, path, None).await
+        ops::restore(
+            &*self.db,
+            self.ws,
+            &self.actor,
+            path,
+            Some(self.write_context()),
+        )
+        .await
     }
 
     /// 列目录（未软删除的直接子节点）。
@@ -305,7 +350,19 @@ impl WorkspaceFs {
 
     /// 子树 glob 检索。
     pub async fn find(&self, path: &WorkspacePath, glob: &str) -> Result<Vec<NodeEntry>, FsError> {
-        ops::find(&*self.db, self.ws, path, glob, DbReadCtx::autonomous()).await
+        within_operation_timeout(
+            self.options.limits().operation_timeout,
+            "find",
+            ops::find(
+                &*self.db,
+                self.ws,
+                path,
+                glob,
+                self.options.max_find_results(),
+                DbReadCtx::autonomous(),
+            ),
+        )
+        .await
     }
 
     /// 内容检索（大小写敏感子串；`-i` 用 `ignore_case=true`）。
@@ -315,13 +372,18 @@ impl WorkspaceFs {
         pattern: &str,
         ignore_case: bool,
     ) -> Result<Vec<GrepHit>, FsError> {
-        ops::grep(
-            &*self.db,
-            self.ws,
-            path,
-            pattern,
-            ignore_case,
-            DbReadCtx::autonomous(),
+        within_operation_timeout(
+            self.options.limits().operation_timeout,
+            "grep",
+            ops::grep(
+                &*self.db,
+                self.ws,
+                path,
+                pattern,
+                ignore_case,
+                self.options.max_grep_results(),
+                DbReadCtx::autonomous(),
+            ),
         )
         .await
     }
@@ -342,7 +404,15 @@ impl WorkspaceFs {
 
     /// 撤销到历史版本（追加指向旧内容的新 revision）。
     pub async fn undo(&self, path: &WorkspacePath, to_revision: Uuid) -> Result<Revision, FsError> {
-        ops::undo(&*self.db, self.ws, &self.actor, path, to_revision, None).await
+        ops::undo(
+            &*self.db,
+            self.ws,
+            &self.actor,
+            path,
+            to_revision,
+            Some(self.write_context()),
+        )
+        .await
     }
 }
 
@@ -369,6 +439,7 @@ impl ScopedFs<'_> {
             actor: self.fs.actor.clone(),
             idempotency_key: None,
             semantic_fingerprint: None,
+            max_nodes_per_workspace: Some(self.fs.options.max_nodes_per_workspace()),
             tx: Some(&mut *self.tx),
         }
     }
@@ -408,7 +479,8 @@ impl ScopedFs<'_> {
             path,
             content,
             opts,
-            self.fs.inline_threshold,
+            self.fs.options.inline_threshold(),
+            self.fs.options.max_file_size(),
             Some(self.ctx()),
         )
         .await
@@ -498,7 +570,19 @@ impl ScopedFs<'_> {
     ) -> Result<Vec<NodeEntry>, FsError> {
         let fs = self.fs;
         let read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
-        ops::find(&*fs.db, fs.ws, path, glob, read_ctx).await
+        within_operation_timeout(
+            fs.options.limits().operation_timeout,
+            "find",
+            ops::find(
+                &*fs.db,
+                fs.ws,
+                path,
+                glob,
+                fs.options.max_find_results(),
+                read_ctx,
+            ),
+        )
+        .await
     }
 
     /// 内容检索；可见同一宿主事务内尚未提交的写入。
@@ -510,7 +594,20 @@ impl ScopedFs<'_> {
     ) -> Result<Vec<GrepHit>, FsError> {
         let fs = self.fs;
         let read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
-        ops::grep(&*fs.db, fs.ws, path, pattern, ignore_case, read_ctx).await
+        within_operation_timeout(
+            fs.options.limits().operation_timeout,
+            "grep",
+            ops::grep(
+                &*fs.db,
+                fs.ws,
+                path,
+                pattern,
+                ignore_case,
+                fs.options.max_grep_results(),
+                read_ctx,
+            ),
+        )
+        .await
     }
 
     /// 节点元信息；可见同一宿主事务内尚未提交的写入。
@@ -546,5 +643,39 @@ impl ScopedFs<'_> {
             Some(self.ctx()),
         )
         .await
+    }
+}
+
+async fn within_operation_timeout<T>(
+    timeout: Duration,
+    operation: &'static str,
+    future: impl std::future::Future<Output = Result<T, FsError>>,
+) -> Result<T, FsError> {
+    tokio::time::timeout(timeout, future).await.map_err(|_| {
+        FsError::new(
+            ErrorCode::Timeout,
+            format!("{operation} exceeded its configured operation timeout"),
+        )
+        .with_constraint("operation_timeout")
+        .with_retryable(true)
+    })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn operation_timeout_is_structured_and_retryable() {
+        let error = within_operation_timeout(
+            Duration::from_millis(1),
+            "find",
+            std::future::pending::<Result<(), FsError>>(),
+        )
+        .await
+        .expect_err("pending operation must time out");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert_eq!(error.constraint.as_deref(), Some("operation_timeout"));
+        assert!(error.retryable);
     }
 }

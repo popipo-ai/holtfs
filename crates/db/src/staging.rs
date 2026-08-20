@@ -105,6 +105,37 @@ fn internal_ctx<'a>(actor: &Actor, key: String, tx: &'a mut (dyn Any + Send)) ->
     OpCtx::in_host_tx(actor.clone(), tx).with_idempotency_key(key)
 }
 
+fn limited_internal_ctx<'a>(
+    actor: &Actor,
+    key: String,
+    max_nodes_per_workspace: Option<std::num::NonZeroU64>,
+    tx: &'a mut (dyn Any + Send),
+) -> OpCtx<'a> {
+    let context = internal_ctx(actor, key, tx);
+    match max_nodes_per_workspace {
+        Some(limit) => context.with_max_nodes_per_workspace(limit),
+        None => context,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ApplyPolicy<'a> {
+    actor: &'a Actor,
+    max_nodes_per_workspace: Option<std::num::NonZeroU64>,
+}
+
+impl<'a> ApplyPolicy<'a> {
+    pub(crate) const fn new(
+        actor: &'a Actor,
+        max_nodes_per_workspace: Option<std::num::NonZeroU64>,
+    ) -> Self {
+        Self {
+            actor,
+            max_nodes_per_workspace,
+        }
+    }
+}
+
 async fn resolve_optional(
     db: &dyn DbAdapter,
     workspace_id: Uuid,
@@ -147,7 +178,7 @@ async fn resolve_parent(
 pub(crate) async fn apply_write(
     db: &dyn DbAdapter,
     workspace_id: Uuid,
-    actor: &Actor,
+    policy: &ApplyPolicy<'_>,
     path: &WorkspacePath,
     revision: NewRevision,
     internal_key: String,
@@ -162,7 +193,16 @@ pub(crate) async fn apply_write(
     }
     if let Some(node) = resolve_optional(db, workspace_id, path, tx).await? {
         let committed = db
-            .write_revision(node.id, revision, internal_ctx(actor, internal_key, tx))
+            .write_revision(
+                node.id,
+                revision,
+                limited_internal_ctx(
+                    policy.actor,
+                    internal_key,
+                    policy.max_nodes_per_workspace,
+                    tx,
+                ),
+            )
             .await?;
         return Ok((node.id, committed.id));
     }
@@ -187,7 +227,12 @@ pub(crate) async fn apply_write(
             name,
             NodeKind::File,
             Some(revision),
-            internal_ctx(actor, internal_key, tx),
+            limited_internal_ctx(
+                policy.actor,
+                internal_key,
+                policy.max_nodes_per_workspace,
+                tx,
+            ),
         )
         .await?;
     let revision_id = node.current_revision_id.ok_or_else(|| {
@@ -202,7 +247,7 @@ pub(crate) async fn apply_write(
 async fn apply_mkdir(
     db: &dyn DbAdapter,
     workspace_id: Uuid,
-    actor: &Actor,
+    policy: &ApplyPolicy<'_>,
     path: &WorkspacePath,
     parents: bool,
     internal_key: &str,
@@ -223,7 +268,12 @@ async fn apply_mkdir(
                 name,
                 NodeKind::Directory,
                 None,
-                internal_ctx(actor, internal_key.to_string(), tx),
+                limited_internal_ctx(
+                    policy.actor,
+                    internal_key.to_string(),
+                    policy.max_nodes_per_workspace,
+                    tx,
+                ),
             )
             .await?;
         return Ok((node.id, 1));
@@ -254,7 +304,7 @@ async fn apply_mkdir(
                     segment,
                     NodeKind::Directory,
                     None,
-                    internal_ctx(actor, key, tx),
+                    limited_internal_ctx(policy.actor, key, policy.max_nodes_per_workspace, tx),
                 )
                 .await?;
             created = created.checked_add(1).ok_or_else(|| {
@@ -387,16 +437,18 @@ pub(crate) async fn apply_staged_operation(
     workspace_id: Uuid,
     actor: &Actor,
     record: &StagedOpRecord,
+    max_nodes_per_workspace: Option<std::num::NonZeroU64>,
     tx: &mut (dyn Any + Send),
 ) -> Result<StagedOpResult, FsError> {
     record.validate()?;
     let internal_key = format!("staging:{}:{}", record.session_id, record.op_id);
+    let policy = ApplyPolicy::new(actor, max_nodes_per_workspace);
     match &record.operation {
         StagedOp::Write { path, revision } => {
             let (node_id, revision_id) = apply_write(
                 db,
                 workspace_id,
-                actor,
+                &policy,
                 path,
                 revision.clone(),
                 internal_key,
@@ -413,7 +465,7 @@ pub(crate) async fn apply_staged_operation(
         }
         StagedOp::Mkdir { path, parents } => {
             let (node_id, affected) =
-                apply_mkdir(db, workspace_id, actor, path, *parents, &internal_key, tx).await?;
+                apply_mkdir(db, workspace_id, &policy, path, *parents, &internal_key, tx).await?;
             Ok(StagedOpResult::new(
                 record.op_id,
                 record.ordinal,

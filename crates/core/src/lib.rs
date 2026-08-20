@@ -23,7 +23,8 @@ pub mod ports;
 pub mod types;
 
 pub use config::{
-    DbConfig, FsConfig, Limits, S3Config, StorageBackend, StorageConfig, validate_schema_name,
+    DbConfig, FsConfig, Limits, RuntimeOptions, S3Config, StorageBackend, StorageConfig,
+    validate_schema_name,
 };
 pub use error::{ErrorCode, FsError};
 pub use fs::{FileContent, NodeStat, ScopedFs, WorkspaceFs, WriteOpts};
