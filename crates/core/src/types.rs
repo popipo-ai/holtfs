@@ -999,6 +999,8 @@ pub struct NodeEntry {
 pub struct GrepHit {
     /// 命中的文件节点。
     pub node: Node,
+    /// 命中文件在 workspace 内的绝对路径。
+    pub path: WorkspacePath,
     /// 命中行（行号从 1 起）。
     pub line_number: u64,
     /// 命中行内容。
@@ -1016,9 +1018,10 @@ impl NodeEntry {
 impl GrepHit {
     /// 全字段构造。
     #[must_use]
-    pub fn new(node: Node, line_number: u64, line: String) -> Self {
+    pub fn new(node: Node, path: WorkspacePath, line_number: u64, line: String) -> Self {
         Self {
             node,
+            path,
             line_number,
             line,
         }

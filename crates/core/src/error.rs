@@ -26,6 +26,8 @@ pub enum ErrorCode {
     DialectMismatch,
     /// 后端不支持该能力（如 memory/local-fs 的 presign）。
     Unsupported,
+    /// Shell 语法合法，但不在 HoltFS 的受限执行面内。
+    UnsupportedSyntax,
     /// 路径非法（相对路径、空段、`.`、`..`、NUL、超长段等）。
     InvalidPath,
     /// 非法参数（超出路径本身，如非法 glob、size 超限）。
@@ -61,6 +63,7 @@ impl ErrorCode {
             Self::IdempotencyConflict => "idempotency_conflict",
             Self::DialectMismatch => "dialect_mismatch",
             Self::Unsupported => "unsupported",
+            Self::UnsupportedSyntax => "unsupported_syntax",
             Self::InvalidPath => "invalid_path",
             Self::InvalidInput => "invalid_input",
             Self::WrongKind => "wrong_kind",
@@ -300,12 +303,29 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_syntax_json_shape_is_stable() {
+        let line = FsError::new(
+            ErrorCode::UnsupportedSyntax,
+            "parameter expansion is not supported",
+        )
+        .with_hint("pass the expanded value as a literal argument")
+        .to_json_line();
+        assert_eq!(
+            line,
+            "{\"code\":\"unsupported_syntax\",\"message\":\"parameter expansion is not \
+             supported\",\"hint\":\"pass the expanded value as a literal \
+             argument\",\"retryable\":false}"
+        );
+    }
+
+    #[test]
     fn codes_are_snake_case() {
         assert_eq!(
             ErrorCode::IdempotencyConflict.as_str(),
             "idempotency_conflict"
         );
         assert_eq!(ErrorCode::DialectMismatch.as_str(), "dialect_mismatch");
+        assert_eq!(ErrorCode::UnsupportedSyntax.as_str(), "unsupported_syntax");
         assert_eq!(ErrorCode::NotFound.to_string(), "not_found");
     }
 

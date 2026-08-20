@@ -102,6 +102,9 @@ pub struct LimitArgs {
     /// Search limits.
     #[command(flatten)]
     pub search: SearchLimitArgs,
+    /// Shell parser and execution-shape limits.
+    #[command(flatten)]
+    pub shell: ShellLimitArgs,
     /// Lifecycle limits.
     #[command(flatten)]
     pub lifecycle: LifecycleLimitArgs,
@@ -139,6 +142,20 @@ pub struct SearchLimitArgs {
     /// Database operation timeout in seconds.
     #[arg(long, global = true)]
     pub operation_timeout: Option<u64>,
+}
+
+/// Shell source and execution-shape limit flags.
+#[derive(Clone, Debug, Default, Args)]
+pub struct ShellLimitArgs {
+    /// Maximum bytes accepted in one shell source.
+    #[arg(long, global = true)]
+    pub max_source_bytes: Option<u64>,
+    /// Maximum stages in one shell pipeline.
+    #[arg(long, global = true)]
+    pub max_pipe_stages: Option<u64>,
+    /// Maximum commands in one shell source.
+    #[arg(long, global = true)]
+    pub max_command_count: Option<u64>,
 }
 
 /// Lifecycle limit flags.
@@ -210,6 +227,9 @@ fn load_with_environment(
         .and_then(|value| value.set_default("limits.max_find_results", defaults.max_find_results))
         .and_then(|value| value.set_default("limits.max_grep_results", defaults.max_grep_results))
         .and_then(|value| value.set_default("limits.max_output_bytes", defaults.max_output_bytes))
+        .and_then(|value| value.set_default("limits.max_source_bytes", defaults.max_source_bytes))
+        .and_then(|value| value.set_default("limits.max_pipe_stages", defaults.max_pipe_stages))
+        .and_then(|value| value.set_default("limits.max_command_count", defaults.max_command_count))
         .and_then(|value| {
             value.set_default(
                 "limits.operation_timeout",
@@ -304,6 +324,18 @@ fn apply_overrides(
         "limits.max_grep_results",
         values.limits.search.max_grep_results
     );
+    apply!(
+        "limits.max_source_bytes",
+        values.limits.shell.max_source_bytes
+    );
+    apply!(
+        "limits.max_pipe_stages",
+        values.limits.shell.max_pipe_stages
+    );
+    apply!(
+        "limits.max_command_count",
+        values.limits.shell.max_command_count
+    );
     apply!("limits.grep_timeout", values.limits.search.grep_timeout);
     apply!(
         "limits.operation_timeout",
@@ -356,6 +388,11 @@ fn environment_args(get: &impl Fn(&str) -> Option<String>) -> Result<ConfigArgs,
                 max_grep_results: parse_environment(get, "HOLTFS_MAX_GREP_RESULTS")?,
                 grep_timeout: parse_environment(get, "HOLTFS_GREP_TIMEOUT")?,
                 operation_timeout: parse_environment(get, "HOLTFS_OPERATION_TIMEOUT")?,
+            },
+            shell: ShellLimitArgs {
+                max_source_bytes: parse_environment(get, "HOLTFS_MAX_SOURCE_BYTES")?,
+                max_pipe_stages: parse_environment(get, "HOLTFS_MAX_PIPE_STAGES")?,
+                max_command_count: parse_environment(get, "HOLTFS_MAX_COMMAND_COUNT")?,
             },
             lifecycle: LifecycleLimitArgs {
                 staging_ttl: parse_environment(get, "HOLTFS_STAGING_TTL")?,
@@ -434,6 +471,9 @@ storage:
 inline_threshold: 4096
 limits:
   max_file_size: 1000
+  max_source_bytes: 101
+  max_pipe_stages: 11
+  max_command_count: 7
 "
         )
         .expect("write YAML config");
@@ -449,6 +489,8 @@ limits:
             ("HOLTFS_DATABASE_SCHEMA", "environment_schema"),
             ("HOLTFS_S3_SECRET_ACCESS_KEY", "environment-secret"),
             ("HOLTFS_MAX_FILE_SIZE", "2000"),
+            ("HOLTFS_MAX_SOURCE_BYTES", "201"),
+            ("HOLTFS_MAX_PIPE_STAGES", "21"),
         ]);
         let mut flags = ConfigArgs {
             config: Some(file.path().to_path_buf()),
@@ -457,6 +499,7 @@ limits:
         flags.database.url = Some("sqlite://flag.db".to_string());
         flags.storage.s3.credentials.secret_access_key = Some("flag-secret".to_string());
         flags.limits.files.max_file_size = Some(3000);
+        flags.limits.shell.max_source_bytes = Some(301);
 
         let config = load_with_environment(&flags, |name| {
             environment.get(name).map(|value| (*value).to_string())
@@ -466,6 +509,9 @@ limits:
         assert_eq!(config.db.schema, "environment_schema");
         assert_eq!(config.db.pool_size, 3);
         assert_eq!(config.limits.max_file_size, 3000);
+        assert_eq!(config.limits.max_source_bytes, 301);
+        assert_eq!(config.limits.max_pipe_stages, 21);
+        assert_eq!(config.limits.max_command_count, 7);
         let StorageBackend::S3(s3) = &config.storage.backend else {
             panic!("expected S3 backend");
         };

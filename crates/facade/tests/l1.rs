@@ -103,6 +103,7 @@ async fn l1_full_chain() {
     // grep
     let hits = fs.grep(&p("/notes"), "second", false).await.expect("grep");
     assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path.as_str(), "/notes/2026/plan.md");
     assert_eq!(hits[0].line_number, 2);
 
     // stat

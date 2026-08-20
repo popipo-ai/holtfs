@@ -823,8 +823,11 @@ async fn db_search_and_log_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> 
         .context("grep contract file")?;
     ensure!(grep.len() == 1, "grep returned {} entries", grep.len());
     ensure!(
-        grep.first()
-            .is_some_and(|hit| hit.line_number == 1 && hit.line == "second line"),
+        grep.first().is_some_and(|hit| {
+            hit.path.as_str() == "/docs/contract.md"
+                && hit.line_number == 1
+                && hit.line == "second line"
+        }),
         "grep returned the wrong line"
     );
 
@@ -2267,6 +2270,11 @@ async fn l1_search_move_and_audit_contract(fs: &WorkspaceFs, label: &str) -> Res
         .await
         .context("L1 grep")?;
     ensure!(grep.len() == 1, "{label}: L1 grep returned {}", grep.len());
+    ensure!(
+        grep.first()
+            .is_some_and(|hit| hit.path.as_str() == "/notes/inline.md"),
+        "{label}: L1 grep returned the wrong path"
+    );
     fs.r#move(&path("/notes/inline.md")?, &path("/notes/renamed.md")?)
         .await
         .context("L1 move")?;

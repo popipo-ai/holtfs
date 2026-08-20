@@ -50,7 +50,7 @@ ShellExecution {
 
 ## 4. Phases
 
-### Phase 3.0 — contracts and limits
+### Phase 3.0 — contracts and limits ✅
 
 1. 新增三项 shell limit 与 CLI 配置覆盖测试；`max_output_bytes` 从配置项升级为真实执行预算。
 2. `GrepHit` 增加绝对 `path`；SQLite/PG 在 adapter 内构造路径，六组合契约同步断言。

@@ -15,6 +15,9 @@ fn help_surface_snapshot() {
         "doctor   Check database, schema, storage, presign, permissions, and orphan visibility",
         "demo     Run a zero-dependency in-process semantic demonstration",
         "--database-url <URL>",
+        "--max-source-bytes <MAX_SOURCE_BYTES>",
+        "--max-pipe-stages <MAX_PIPE_STAGES>",
+        "--max-command-count <MAX_COMMAND_COUNT>",
         "--json",
     ] {
         assert!(help.contains(expected), "help snapshot lost {expected:?}");
