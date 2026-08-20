@@ -141,6 +141,30 @@ pub struct StorageCaps {
     pub list: bool,
 }
 
+impl StorageCaps {
+    /// 全能力（s3 等远端对象存储）。
+    #[must_use]
+    pub fn full() -> Self {
+        Self {
+            presign_get: true,
+            presign_put: true,
+            range_read: true,
+            list: true,
+        }
+    }
+
+    /// 无 presign（memory/local-fs 等本地后端）。
+    #[must_use]
+    pub fn local() -> Self {
+        Self {
+            presign_get: false,
+            presign_put: false,
+            range_read: true,
+            list: true,
+        }
+    }
+}
+
 /// 对象存储 adapter：内容字节的存取端口。
 ///
 /// 实现约束：全异步；**presign 无能力的后端返回结构化 `unsupported` 错误，

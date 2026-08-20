@@ -1,6 +1,6 @@
 [package]
 name = "holtfs-storage"
-description = "HoltFS object storage adapter: StorageAdapter trait over object_store (s3/local/memory), staging and orphan GC"
+description = "HoltFS object storage adapter: StorageAdapter trait over object_store (s3/local/memory), content-addressed direct write"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +10,17 @@ homepage.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+holtfs-core.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+http.workspace = true
+object_store.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

@@ -1,24 +1,20 @@
 //! holtfs-storage — 对象存储 adapter。
 //!
-//! 职责（见设计文档 §7）：`StorageAdapter` trait（基于 `object_store` 包装）+
-//! s3 / local-fs / memory 后端 + 写一致性（staging → finalize）与孤儿 GC。
+//! 职责（设计文档 §7）：`holtfs_core::ports::StorageAdapter` 的三个实现：
+//! - **s3**：基于 `object_store` 包装（AWS/R2/MinIO/OSS/Supabase Storage 全覆盖， S3 兼容端点一律
+//!   path-style，见 spike-object-store-presign）
+//! - **local-fs**：开发用（`file://` 根目录直读直写；presign 返回结构化 `unsupported`，不伪装
+//!   URL——评审修订，防暴露宿主路径）
+//! - **memory**：测试用（同上）
 //!
-//! 约束：全异步——禁止同步阻塞方法，任何实现不得 `block_on`。
+//! 约束：全异步（无 `block_on`）；presign 无能力的后端返回结构化 `unsupported`。
 
 #![forbid(unsafe_code)]
 
-/// 返回 crate 版本号（骨架占位，P2 起被真实 API 取代）。
-#[must_use]
-pub fn version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
+pub mod local_fs;
+pub mod memory;
+pub mod s3;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_is_set() {
-        assert!(!version().is_empty());
-    }
-}
+pub use local_fs::LocalFsAdapter;
+pub use memory::MemoryAdapter;
+pub use s3::S3Adapter;

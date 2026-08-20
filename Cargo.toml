@@ -34,6 +34,7 @@ holtfs-shell = { version = "0.1.0", path = "crates/shell" }
 # Async runtime & utilities
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "process", "sync", "time"] }
 async-trait = "0.1"
+http = "1"
 futures = "0.3"
 bytes = "1"
 tracing = "0.1"
@@ -56,6 +57,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-r
 
 # Testing
 proptest = "1"
+tempfile = "3"
 
 # Object storage (P2)
 object_store = { version = "0.12", features = ["aws", "fs"] }
