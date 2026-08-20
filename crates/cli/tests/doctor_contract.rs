@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Parser as _;
 use holtfs::{DbConfig, Dialect, FsConfig, S3Config, StorageBackend, StorageConfig};
-use holtfs_cli::{Cli, doctor, execute};
+use holtfs_cli::{Cli, CommandResult, doctor, execute};
 use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
 use sqlx::{Connection as _, Executor as _};
 use testcontainers_modules::{
@@ -13,6 +13,7 @@ use testcontainers_modules::{
     postgres::Postgres,
     testcontainers::{ImageExt as _, runners::AsyncRunner as _},
 };
+use tokio::process::Command;
 use uuid::Uuid;
 
 const POSTGRES_PORT: u16 = 5432;
@@ -21,6 +22,10 @@ const S3_ACCESS_KEY: &str = "minioadmin";
 const S3_SECRET_KEY: &str = "minioadmin";
 const S3_BUCKET: &str = "holtfs-doctor-contract";
 const S3_REGION: &str = "us-east-1";
+
+fn rendered(result: &CommandResult, json: bool) -> String {
+    String::from_utf8_lossy(&result.render(json)).into_owned()
+}
 
 async fn create_bucket(endpoint: &str) -> Result<()> {
     let endpoint = endpoint.parse().context("parse MinIO endpoint")?;
@@ -81,7 +86,7 @@ async fn verify_limited_role_migration(
         .context("connect limited migration role")?;
     holtfs_schema::migrate(&mut limited_connection, Dialect::Postgres, &schema).await?;
     let report = doctor::run(&config(limited_url, &schema, endpoint, S3_BUCKET)).await;
-    let output = report.render(false);
+    let output = rendered(&report, false);
     ensure!(
         report.exit_code() == 0,
         "optional pg_trgm failure blocked migration:\n{output}"
@@ -107,7 +112,7 @@ async fn verify_postgres_cli_migration(database_url: &str, schema: &str) -> Resu
     .context("parse PostgreSQL migrate up")?;
     let up = execute(&up).await?;
     ensure!(up.exit_code() == 0);
-    ensure!(up.render(true).contains("\"current_version\":2"));
+    ensure!(rendered(&up, true).contains("\"current_version\":2"));
 
     let status = Cli::try_parse_from([
         "holtfs",
@@ -122,7 +127,66 @@ async fn verify_postgres_cli_migration(database_url: &str, schema: &str) -> Resu
     .context("parse PostgreSQL migration status")?;
     let status = execute(&status).await?;
     ensure!(status.exit_code() == 0);
-    ensure!(status.render(true).contains("\"pending\":[]"));
+    ensure!(rendered(&status, true).contains("\"pending\":[]"));
+    Ok(())
+}
+
+async fn verify_postgres_s3_shell(database_url: &str, schema: &str, endpoint: &str) -> Result<()> {
+    let workspace = Uuid::new_v4().to_string();
+    let prefix = format!("shell-contract/{}", Uuid::new_v4());
+    let source = "mkdir -- /shell; echo 0123456789012345678901234567890123456789 > \
+                  /shell/external.txt; cat -- /shell/external.txt | grep 2345; cp -- \
+                  /shell/external.txt /shell/copy.txt; rm -- /shell/copy.txt; restore -- \
+                  /shell/copy.txt; cat -- /shell/copy.txt; url --ttl 60 -- /shell/external.txt";
+    let output = Command::new(env!("CARGO_BIN_EXE_holtfs"))
+        .args([
+            "--database-url",
+            database_url,
+            "--database-schema",
+            schema,
+            "--storage",
+            "s3",
+            "--s3-endpoint",
+            endpoint,
+            "--s3-region",
+            S3_REGION,
+            "--s3-bucket",
+            S3_BUCKET,
+            "--s3-access-key-id",
+            S3_ACCESS_KEY,
+            "--s3-secret-access-key",
+            S3_SECRET_KEY,
+            "--s3-prefix",
+            &prefix,
+            "--inline-threshold",
+            "8",
+            "sh",
+            "--workspace",
+            &workspace,
+            "-c",
+            source,
+        ])
+        .output()
+        .await
+        .context("execute PostgreSQL + S3 shell workflow")?;
+    ensure!(
+        output.status.success(),
+        "real-endpoint shell failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(output.stderr.is_empty(), "shell success emitted stderr");
+    let stdout = String::from_utf8(output.stdout).context("shell stdout was not UTF-8")?;
+    ensure!(
+        stdout
+            .matches("0123456789012345678901234567890123456789\n")
+            .count()
+            == 2,
+        "external grep/copy/restore output mismatch: {stdout}"
+    );
+    ensure!(
+        stdout.lines().any(|line| line.starts_with("http")),
+        "real S3 shell URL was not emitted: {stdout}"
+    );
     Ok(())
 }
 
@@ -167,6 +231,7 @@ async fn doctor_detects_real_endpoint_failures_and_warnings() -> Result<()> {
     verify_limited_role_migration(&mut connection, &limited_url, &endpoint).await?;
 
     verify_postgres_cli_migration(&database_url, &schema).await?;
+    verify_postgres_s3_shell(&database_url, &schema, &endpoint).await?;
     connection
         .execute("CREATE TABLE public.host_business_fixture (id bigint PRIMARY KEY)")
         .await
@@ -174,7 +239,7 @@ async fn doctor_detects_real_endpoint_failures_and_warnings() -> Result<()> {
 
     let healthy_config = config(&database_url, &schema, &endpoint, S3_BUCKET);
     let healthy = doctor::run(&healthy_config).await;
-    let healthy_output = healthy.render(false);
+    let healthy_output = rendered(&healthy, false);
     ensure!(healthy.exit_code() == 0, "doctor failed:\n{healthy_output}");
     ensure!(
         healthy_output.contains("[WARN] database_permissions"),
@@ -194,7 +259,7 @@ async fn doctor_detects_real_endpoint_failures_and_warnings() -> Result<()> {
         .await
         .context("drop optional pg_trgm index")?;
     let degraded = doctor::run(&healthy_config).await;
-    let degraded_output = degraded.render(false);
+    let degraded_output = rendered(&degraded, false);
     ensure!(degraded.exit_code() == 0, "optional index became fatal");
     ensure!(
         degraded_output.contains("[WARN] postgres_trgm"),
@@ -210,7 +275,7 @@ async fn doctor_detects_real_endpoint_failures_and_warnings() -> Result<()> {
     .context("corrupt migration checksum")?;
     let drift = doctor::run(&healthy_config).await;
     ensure!(drift.exit_code() == 5, "schema drift was not fatal");
-    ensure!(drift.render(false).contains("schema drift detected"));
+    ensure!(rendered(&drift, false).contains("schema drift detected"));
 
     let plan = holtfs_schema::plan(Dialect::Postgres, &schema)?;
     let checksum = plan
@@ -231,10 +296,6 @@ async fn doctor_detects_real_endpoint_failures_and_warnings() -> Result<()> {
     let missing_bucket = config(&database_url, &schema, &endpoint, "holtfs-doctor-missing");
     let storage_failure = doctor::run(&missing_bucket).await;
     ensure!(storage_failure.exit_code() == 5);
-    ensure!(
-        storage_failure
-            .render(false)
-            .contains("[FAIL] storage_round_trip")
-    );
+    ensure!(rendered(&storage_failure, false).contains("[FAIL] storage_round_trip"));
     Ok(())
 }

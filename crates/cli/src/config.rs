@@ -215,6 +215,8 @@ fn load_with_environment(
         .set_default("db.schema", "holtfs")
         .and_then(|value| value.set_default("db.pool_size", 10_u32))
         .and_then(|value| value.set_default("storage.backend.kind", "memory"))
+        .and_then(|value| value.set_default("storage.backend.path_style", true))
+        .and_then(|value| value.set_default("storage.backend.prefix", ""))
         .and_then(|value| value.set_default("inline_threshold", 64_u64 * 1024))
         .and_then(|value| value.set_default("limits.max_file_size", defaults.max_file_size))
         .and_then(|value| {
@@ -534,5 +536,24 @@ limits:
         .expect_err("invalid environment value must fail");
         assert_eq!(error.code, ErrorCode::InvalidInput);
         assert!(!format!("{error:?}").contains(secret));
+    }
+
+    #[test]
+    fn s3_flags_inherit_builder_equivalent_optional_defaults() {
+        let mut flags = ConfigArgs::default();
+        flags.database.url = Some("sqlite://defaults.db".to_string());
+        flags.storage.kind = Some(StorageKindArg::S3);
+        flags.storage.s3.endpoint = Some("https://objects.example".to_string());
+        flags.storage.s3.region = Some("test-region".to_string());
+        flags.storage.s3.bucket = Some("test-bucket".to_string());
+        flags.storage.s3.credentials.access_key_id = Some("test-key".to_string());
+        flags.storage.s3.credentials.secret_access_key = Some("test-secret".to_string());
+
+        let config = load_with_environment(&flags, |_| None).expect("S3 flags with defaults");
+        let StorageBackend::S3(s3) = config.storage.backend else {
+            panic!("expected S3 backend");
+        };
+        assert!(s3.path_style);
+        assert!(s3.prefix.is_empty());
     }
 }

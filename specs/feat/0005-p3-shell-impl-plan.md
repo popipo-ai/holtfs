@@ -1,6 +1,6 @@
 # P3 实施计划 —— 受限 shell、命令注册表与交互 CLI
 
-Status: Draft · Owner: holtfs 团队 · Last updated: 2026-08-20
+Status: Implemented · Owner: holtfs 团队 · Last updated: 2026-08-20
 
 ## 0. Readiness and fixed decisions
 
@@ -72,14 +72,14 @@ ShellExecution {
 
 按“读取/过滤 → 树浏览 → 写入 → 历史”顺序实现全部命令；每个公开命令至少 happy/error path，输出用 golden fixture 钉死。`cp` 只复制文件且为整体写；`echo >>` 只做完整 read + checked concat + write，不引入部分写。
 
-### Phase 3.4 — `holtfs sh` and demo
+### Phase 3.4 — `holtfs sh` and demo ✅
 
 1. CLI 新增 `sh --workspace UUID [-c SOURCE]`；`-c` 单次执行，省略时进入 rustyline 交互。
 2. 交互输入运行在专用 `spawn_blocking` task，经 bounded channel 与 async executor 往返；task 被 await，panic/通道关闭转结构化错误。
 3. tab completion 只从 `CommandRegistry::commands()` 生成，不扫描宿主 PATH；`exit`/`quit` 只由 REPL 控制，不注册成可执行命令。
 4. 零依赖 demo 增加可见的 shell 场景摘要。
 
-### Phase 3.5 — matrix and docs closure
+### Phase 3.5 — matrix and docs closure ✅
 
 1. shell 共用行为套件跑六组合；写命令仍触发 adapter 全矩阵。
 2. README 增加 library/CLI shell quickstart、支持命令和明确拒绝面；anchor P3 勾选。

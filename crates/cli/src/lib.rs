@@ -2,24 +2,26 @@
 
 #![forbid(unsafe_code)]
 
+use bytes::Bytes;
 use clap::{Parser, Subcommand};
-use holtfs::{ErrorCode, FsError};
+use holtfs::{ErrorCode, FsError, ShellExecution};
 use serde_json::Value;
 
 pub mod config;
 pub mod demo;
 pub mod doctor;
 mod migration;
+mod shell;
 
 /// HoltFS command line.
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "holtfs",
     version,
-    about = "HoltFS provisioning and diagnostics"
+    about = "HoltFS workspace operations, provisioning, and diagnostics"
 )]
 pub struct Cli {
-    /// Emit one JSON object on stdout or one structured error on stderr.
+    /// Emit JSON for report commands; shell stdout remains raw bytes.
     #[arg(long, global = true)]
     pub json: bool,
     /// Layered database, storage, and runtime configuration.
@@ -43,6 +45,15 @@ pub enum Command {
     Doctor,
     /// Run a zero-dependency in-process semantic demonstration.
     Demo,
+    /// Execute a restricted workspace shell command or start an interactive session.
+    Sh {
+        /// Workspace UUID to bind for the complete shell session.
+        #[arg(long)]
+        workspace: uuid::Uuid,
+        /// Execute one source and exit instead of starting the interactive shell.
+        #[arg(short = 'c', long = "command", value_name = "SOURCE")]
+        source: Option<String>,
+    },
 }
 
 /// Migration operations.
@@ -65,9 +76,15 @@ pub enum MigrateCommand {
 /// Renderable command result and stable process exit code.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandResult {
-    human: String,
-    json: Value,
+    output: CommandOutput,
+    stderr: String,
     exit_code: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum CommandOutput {
+    Report { human: String, json: Value },
+    Raw(Bytes),
 }
 
 impl CommandResult {
@@ -75,8 +92,8 @@ impl CommandResult {
     #[must_use]
     pub fn new(human: String, json: Value, exit_code: u8) -> Self {
         Self {
-            human,
-            json,
+            output: CommandOutput::Report { human, json },
+            stderr: String::new(),
             exit_code,
         }
     }
@@ -93,16 +110,51 @@ impl CommandResult {
         self.exit_code
     }
 
-    /// Render according to the global output mode.
+    /// Render according to the global output mode without losing raw shell bytes.
     #[must_use]
-    pub fn render(&self, json: bool) -> String {
-        if json {
-            serde_json::to_string(&self.json).unwrap_or_else(|_| {
-                r#"{"code":"internal","message":"result serialization failed","retryable":false}"#
-                    .to_string()
-            })
-        } else {
-            self.human.clone()
+    pub fn render(&self, json: bool) -> Bytes {
+        match &self.output {
+            CommandOutput::Report {
+                human: _,
+                json: value,
+            } if json => serde_json::to_vec(value).map_or_else(
+                |_| {
+                    Bytes::from_static(
+                        br#"{"code":"internal","message":"result serialization failed","retryable":false}"#,
+                    )
+                },
+                Bytes::from,
+            ),
+            CommandOutput::Report { human, .. } => Bytes::copy_from_slice(human.as_bytes()),
+            CommandOutput::Raw(bytes) => bytes.clone(),
+        }
+    }
+
+    /// Structured stderr emitted by a shell execution, without a trailing newline.
+    #[must_use]
+    pub fn stderr(&self) -> &str {
+        &self.stderr
+    }
+
+    /// Whether the CLI renderer should append one newline to stdout.
+    #[must_use]
+    pub const fn append_stdout_newline(&self) -> bool {
+        matches!(&self.output, CommandOutput::Report { .. })
+    }
+
+    fn from_shell(execution: ShellExecution) -> Self {
+        Self {
+            output: CommandOutput::Raw(execution.stdout),
+            stderr: execution.stderr,
+            exit_code: execution.status,
+        }
+    }
+
+    fn empty_raw() -> Self {
+        Self {
+            output: CommandOutput::Raw(Bytes::new()),
+            stderr: String::new(),
+            exit_code: 0,
         }
     }
 }
@@ -121,6 +173,10 @@ pub async fn execute(cli: &Cli) -> Result<CommandResult, FsError> {
                 MigrateCommand::Up { dry_run } => migration::up(&config, *dry_run).await,
                 MigrateCommand::Status { dry_run } => migration::status(&config, *dry_run).await,
             }
+        }
+        Command::Sh { workspace, source } => {
+            let config = config::load(&cli.config)?;
+            shell::run(config, *workspace, source.as_deref()).await
         }
     }
 }

@@ -1,6 +1,6 @@
 # P3 验证计划 —— parser 拒绝面、命令语义与交互 shell
 
-Status: Draft · Owner: holtfs 团队 · Last updated: 2026-08-20
+Status: Implemented · Owner: holtfs 团队 · Last updated: 2026-08-20
 
 ## 1. Parser and safety boundary
 
@@ -84,3 +84,10 @@ make typos
 - 无未处理 P0/P1/P2 回归或高优先级 review finding；
 - `0005-p3-shell-impl-plan.md` 与本文件转 Implemented。
 
+## 7. Verification evidence
+
+- PS-01..PS-08：`holtfs-shell` parser corpus、边界/property tests 与 facade 零副作用测试；
+- EX-01..EX-07、CMD-01..CMD-07：facade shell acceptance tests，并复用六组合 contract matrix；
+- CLI3-01..CLI3-06：CLI help、`sh -c` subprocess、bounded-channel REPL、registry-only completion、demo 与配置优先级测试；
+- 真实端点：同一 ignored contract 启动 PostgreSQL 17 + MinIO，执行 CLI migration、external shell workflow、presign 与 doctor；
+- 最终门禁：Makefile 的 build/check/test/fmt/clippy/doc/contract/audit/deny/typos targets 全量执行。

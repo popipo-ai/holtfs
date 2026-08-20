@@ -2,8 +2,8 @@
 
 use bytes::Bytes;
 use holtfs::{
-    Actor, DbConfig, FsConfig, FsError, StorageBackend, StorageConfig, WorkspacePath, WriteOpts,
-    open_with_migration,
+    Actor, DbConfig, ErrorCode, FsConfig, FsError, Shell, StorageBackend, StorageConfig,
+    WorkspacePath, WriteOpts, open_with_migration,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -26,6 +26,8 @@ pub struct DemoReport {
     pub final_content_sha256: String,
     /// Whether undo restored the initial revision bytes.
     pub undo_restored: bool,
+    /// Stable stdout produced by the restricted shell pipeline.
+    pub shell_stdout: String,
 }
 
 /// Run the fully in-process demonstration.
@@ -69,21 +71,41 @@ pub async fn run() -> Result<CommandResult, FsError> {
     filesystem.restore(&final_path).await?;
     filesystem.undo(&final_path, initial_revision).await?;
     let final_content = filesystem.read(&final_path).await?;
+    let shell_execution = Shell::new(filesystem)
+        .exec("echo shell-ready > /demo/shell.txt; cat -- /demo/shell.txt | grep ready")
+        .await;
+    if shell_execution.status != 0 {
+        let error = FsError::from_json_line(&shell_execution.stderr).map_err(|_| {
+            FsError::new(
+                ErrorCode::Internal,
+                "demo shell returned an invalid structured error",
+            )
+        })?;
+        return Err(error);
+    }
+    let shell_stdout = String::from_utf8(shell_execution.stdout.to_vec()).map_err(|_| {
+        FsError::new(
+            ErrorCode::Internal,
+            "demo shell returned non-UTF-8 output for its fixed text pipeline",
+        )
+    })?;
 
     let report = DemoReport {
-        steps_completed: 8,
+        steps_completed: 11,
         final_path: "/demo/moved.txt",
         grep_hits: hits.len(),
         final_content_sha256: sha256(&final_content.data),
         undo_restored: read.data == original && final_content.data == original,
+        shell_stdout,
     };
     let human = format!(
-        "demo completed: {} steps\nfinal path: {}\ngrep hits: {}\nundo restored: {}\ncontent \
-         sha256: {}",
+        "demo completed: {} steps\nfinal path: {}\ngrep hits: {}\nundo restored: {}\nshell \
+         stdout: {:?}\ncontent sha256: {}",
         report.steps_completed,
         report.final_path,
         report.grep_hits,
         report.undo_restored,
+        report.shell_stdout,
         report.final_content_sha256
     );
     Ok(CommandResult::success(human, json!(report)))

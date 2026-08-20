@@ -33,7 +33,7 @@ holtfs-shell = { version = "0.1.0", path = "crates/shell" }
 holtfs = { version = "0.1.0", path = "crates/facade" }
 
 # Async runtime & utilities
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-std", "io-util", "process", "sync", "time"] }
 async-trait = "0.1"
 http = "1"
 futures = "0.3"
@@ -69,6 +69,7 @@ object_store = { version = "0.14.1", features = ["aws", "fs"] }
 # CLI (P2)
 clap = { version = "4.6.6", features = ["derive", "env"] }
 config = { version = "0.15.25", default-features = false, features = ["yaml"] }
+rustyline = { version = "=18.0.1", default-features = false }
 
 # Restricted shell parser (P3; exact pin keeps the exhaustively matched AST stable)
 brush-parser = { version = "=0.4.0", default-features = false }
