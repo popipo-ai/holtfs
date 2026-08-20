@@ -2,7 +2,7 @@
 
 **Embedded workspace filesystem for agents** — the workspace file tree as a first-class citizen in *your own* database.
 
-> ⚠️ **Early stage — P1 implemented.** The Rust L0/L1 API, PostgreSQL/SQLite adapters, memory/local/S3 storage adapters, schema migrations, and the six-combination contract matrix are implemented. P2–P4 (staging, CLI, shell, SDKs, and release pipeline) are still pending, so this is not production-ready.
+> ⚠️ **Early stage — P2 implemented.** The operable Rust API now includes schema v2, atomic multi-operation staging, browser upload finalization, existing-object adoption, orphan GC, configuration, migrations, diagnostics, and a demo CLI. P3–P4 (restricted shell, language SDKs, release pipeline, and production hardening) are still pending, so this is not production-ready.
 
 ## What is this
 
@@ -10,7 +10,7 @@ HoltFS is a library (not a service, not a mount) that gives your agent a workspa
 
 - **File tree in your database** — a fixed, versioned schema (PostgreSQL or SQLite) holding directories, files, and an immutable revision chain
 - **Bytes in your object storage** — large/binary content lives in S3-compatible storage, indexed in the DB, delivered via presigned URLs
-- **Three-layer API** — op primitives → semantic interface (`read`/`write`/`move`/`grep`…) → a shell layer (`ls`, `cat`, `grep`, `mv`) agents already know
+- **Layered API** — implemented op primitives and semantic Rust interface (`read`/`write`/`move`/`grep`…), with the restricted shell layer scheduled for P3
 - **Auditable by default** — every write lands in an op log with actor (session/turn), idempotency key, and CAS conflict detection
 
 ## Why not just a `files` table
@@ -38,6 +38,25 @@ Three structural capabilities that mount-based platforms (S3 Files, `@cloudflare
 
 Platform-independent: Supabase + R2, self-hosted PG + MinIO, or local SQLite + in-memory storage all work.
 
+## Try it
+
+Run the deterministic, zero-dependency semantic demo:
+
+```sh
+cargo run -p holtfs-cli -- demo
+```
+
+Provision and inspect a local SQLite database (the file must already exist):
+
+```sh
+touch /tmp/holtfs.db
+cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db migrate up
+cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db migrate status
+cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db doctor
+```
+
+Add `--json` for machine-readable output. Command-line flags override `HOLTFS_*` environment variables, which override YAML configuration. PostgreSQL deployments should provision the target schema for the runtime role before migration; `doctor` reports schema drift, endpoint failures, optional index warnings, storage behavior, and excessive privileges without exposing credentials.
+
 ## When *not* to use HoltFS
 
 We'd rather lose you here than in production:
@@ -46,11 +65,14 @@ We'd rather lose you here than in production:
 - You're already all-in on AWS with data in S3 and no need for transactional co-location with a business DB
 - Single-tenant, local-first agent with modest file needs
 
+Current limits are intentional: memory and local storage do not issue browser-facing presigned URLs; direct browser upload requires S3-compatible storage. HoltFS does not mount a filesystem or execute user code. The P3 shell and P4 language SDKs are not available yet.
+
 ## Status & docs
 
-- **Current milestone**: P0 and P1 complete; the Rust API passes zero-dependency tests plus the PostgreSQL 17 + MinIO six-combination contract matrix
+- **Current milestone**: P0–P2 complete; the Rust API and CLI pass zero-dependency tests plus the PostgreSQL 17 + MinIO six-combination and real-endpoint diagnostic contracts
 - **Design spec**: [specs/feat/0001-holtfs-design.md](specs/feat/0001-holtfs-design.md) — positioning, architecture, data model, phased plan
 - **P1 implementation plan**: [specs/feat/0002-p1-core-impl-plan.md](specs/feat/0002-p1-core-impl-plan.md) — implemented deliverables and exit gates
+- **P2 implementation and verification**: [specs/feat/0003-p2-staging-cli-impl-plan.md](specs/feat/0003-p2-staging-cli-impl-plan.md), [specs/feat/0004-p2-verification-plan.md](specs/feat/0004-p2-verification-plan.md)
 - **ADRs**: [docs/adr/](docs/adr/README.md) — why a library not a mount, why direct use not sync, table ownership boundary
 - **Research**: [docs/research/](docs/index.md#research) — competitive landscape survey and design spikes
 - **Specs index**: [specs/README.md](specs/README.md)

@@ -1,6 +1,6 @@
 # P2 实施计划 —— staging、直传/adopt、孤儿 GC、facade 与 CLI
 
-Status: Draft · Owner: holtfs 团队 · Last updated: 2026-08-20
+Status: Implemented · Owner: holtfs 团队 · Last updated: 2026-08-20
 
 ## 0. Readiness assessment
 
@@ -110,13 +110,13 @@ Exit gate ✅：open 对 v1 返回 `schema_version_too_old` 且不执行 DDL；m
 
 Exit gate ✅：CLI parser/help 快照、SQLite migrate/status/dry-run、零依赖 demo 全通过；doctor 在真实 PG17+MinIO 通过，并能识别 schema drift、错误 bucket、hash mismatch 与超额权限 warning。
 
-## 8. Phase 2.6 — 合约矩阵、可用性与文档
+## 8. Phase 2.6 — 合约矩阵、可用性与文档 ✅
 
-1. 现有 db{sqlite,pg} × storage{memory,local,s3} 六组合全部加入 staging/adopt/GC 行为；浏览器 presign 流程只在 s3 成功，其他后端断言 structured unsupported。
-2. 增加 v1→v2 upgrade fixture，证明既有节点/revision/op log 可读且 metadata 回填正确。
-3. README 状态更新为 P2；anchor P2 行勾选；本 spec 转 Implemented。
-4. Rust 门禁：build/test/nightly fmt/clippy strict/doc/audit/deny/typos + Docker full matrix。
-5. 代表可用性流程：CLI migrate→doctor→demo；Rust API multi-file atomic commit；真实 presigned PUT→finalize→read；adopt→read；制造过期孤儿→dry-run/report→delete。
+1. ✅ 现有 db{sqlite,pg} × storage{memory,local,s3} 六组合全部加入 staging/adopt/GC 行为；浏览器 presign 流程只在 s3 成功，其他后端断言 structured unsupported。
+2. ✅ 增加 SQLite 与 PostgreSQL v1→v2 upgrade fixture，证明既有节点/revision/op log 可读且 metadata 回填正确。
+3. ✅ README 状态更新为 P2；anchor P2 行勾选；本 spec 转 Implemented。
+4. ✅ Rust 门禁：build/test/nightly fmt/clippy strict/doc/audit/deny/typos + Docker full matrix。
+5. ✅ 代表可用性流程：CLI migrate→doctor→demo；Rust API multi-file atomic commit；真实 presigned PUT→finalize→read；adopt→read；制造过期孤儿→dry-run/report→delete。
 
 ## 9. Definition of Done
 

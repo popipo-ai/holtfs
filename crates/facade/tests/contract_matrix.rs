@@ -9,19 +9,25 @@ use std::{
     fmt,
     fmt::Write as _,
     num::{NonZeroU64, NonZeroUsize},
+    ops::Range,
     str::FromStr as _,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
+use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt as _;
 use holtfs_core::{
-    Actor, AdoptMode, ByteStream, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, GcOptions,
-    IntegrityStatus, Limits, NewRevision, NewUpload, NodeKind, ObjectLease, OpCtx, OpFilter,
-    OpKind, RevisionContent, RevisionStatus, RuntimeOptions, S3Config, StagedOp, StagingStatus,
-    StorageAdapter, UploadStatus, WorkspaceFs, WorkspacePath, WriteOpts,
+    Actor, AdoptMode, ByteStream, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, FsError,
+    GcOptions, IntegrityStatus, Limits, NewRevision, NewUpload, NodeKind, ObjectInfoStream,
+    ObjectLease, OpCtx, OpFilter, OpKind, RevisionContent, RevisionStatus, RuntimeOptions,
+    S3Config, StagedOp, StagingStatus, StorageAdapter, StorageCaps, UploadStatus, WorkspaceFs,
+    WorkspacePath, WriteOpts,
 };
 use holtfs_db::{PostgresAdapter, SqliteAdapter};
 use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
@@ -78,6 +84,77 @@ impl fmt::Display for StorageKind {
 struct StorageFixture {
     adapter: Arc<dyn StorageAdapter>,
     _local_root: Option<TempDir>,
+}
+
+/// Fault-injection boundary for proving post-commit cleanup and GC convergence.
+struct DeleteFailureStorage {
+    inner: Arc<dyn StorageAdapter>,
+    failed_key: String,
+    enabled: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for DeleteFailureStorage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeleteFailureStorage")
+            .field("failed_key", &self.failed_key)
+            .field("enabled", &self.enabled.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl StorageAdapter for DeleteFailureStorage {
+    fn capabilities(&self) -> StorageCaps {
+        self.inner.capabilities()
+    }
+
+    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError> {
+        self.inner.put(key, data, mime).await
+    }
+
+    async fn get(
+        &self,
+        key: &str,
+        range: Option<Range<u64>>,
+        max_bytes: NonZeroU64,
+    ) -> Result<Bytes, FsError> {
+        self.inner.get(key, range, max_bytes).await
+    }
+
+    async fn head(&self, key: &str) -> Result<holtfs_core::ObjectInfo, FsError> {
+        self.inner.head(key).await
+    }
+
+    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError> {
+        self.inner.get_stream(key).await
+    }
+
+    fn list_stream(&self, prefix: &str) -> ObjectInfoStream {
+        self.inner.list_stream(prefix)
+    }
+
+    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError> {
+        self.inner.copy(from, to).await
+    }
+
+    async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
+        self.inner.presign_get(key, ttl).await
+    }
+
+    async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
+        self.inner.presign_put(key, ttl).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), FsError> {
+        if key == self.failed_key && self.enabled.load(Ordering::Relaxed) {
+            return Err(FsError::new(
+                ErrorCode::Backend,
+                "injected storage delete failure",
+            ));
+        }
+        self.inner.delete(key).await
+    }
 }
 
 fn path(value: &str) -> Result<WorkspacePath> {
@@ -1147,6 +1224,42 @@ async fn append_staged_lifecycle(db: &dyn DbAdapter, session: Uuid) -> Result<()
     Ok(())
 }
 
+async fn append_idempotent_staged_mkdir(db: &dyn DbAdapter, session_id: Uuid) -> Result<()> {
+    let mkdir_id = Uuid::new_v4();
+    let mkdir = StagedOp::Mkdir {
+        path: path("/staged")?,
+        parents: true,
+    };
+    let first_record = db
+        .append_staged(session_id, mkdir_id, mkdir.clone(), op_ctx())
+        .await
+        .context("append staged mkdir")?;
+    let replayed_record = db
+        .append_staged(session_id, mkdir_id, mkdir, op_ctx())
+        .await
+        .context("replay staged mkdir")?;
+    ensure!(
+        first_record == replayed_record,
+        "staged append replay changed result"
+    );
+    let changed_operation = db
+        .append_staged(
+            session_id,
+            mkdir_id,
+            StagedOp::Mkdir {
+                path: path("/changed-staged-path")?,
+                parents: true,
+            },
+            op_ctx(),
+        )
+        .await;
+    ensure!(
+        changed_operation.is_err_and(|error| error.code == ErrorCode::IdempotencyConflict),
+        "staged append accepted changed payload under the same operation id"
+    );
+    Ok(())
+}
+
 async fn db_v2_staging_commit_contract(db: &dyn DbAdapter) -> Result<()> {
     let workspace = Uuid::new_v4();
     let ttl = Duration::from_mins(5);
@@ -1171,23 +1284,7 @@ async fn db_v2_staging_commit_contract(db: &dyn DbAdapter) -> Result<()> {
         "staging begin accepted a changed TTL under the same idempotency key"
     );
 
-    let mkdir_id = Uuid::new_v4();
-    let mkdir = StagedOp::Mkdir {
-        path: path("/staged")?,
-        parents: true,
-    };
-    let first_record = db
-        .append_staged(session.id, mkdir_id, mkdir.clone(), op_ctx())
-        .await
-        .context("append staged mkdir")?;
-    let replayed_record = db
-        .append_staged(session.id, mkdir_id, mkdir, op_ctx())
-        .await
-        .context("replay staged mkdir")?;
-    ensure!(
-        first_record == replayed_record,
-        "staged append replay changed result"
-    );
+    append_idempotent_staged_mkdir(db, session.id).await?;
     db.append_staged(
         session.id,
         Uuid::new_v4(),
@@ -1211,17 +1308,22 @@ async fn db_v2_staging_commit_contract(db: &dyn DbAdapter) -> Result<()> {
         hidden.is_err_and(|error| error.code == ErrorCode::NotFound),
         "open staged node was visible in the committed tree"
     );
-    let committed = db
-        .commit_staged(session.id, op_ctx())
-        .await
-        .context("commit staging session")?;
-    let replayed_commit = db
-        .commit_staged(session.id, op_ctx())
-        .await
-        .context("replay staging commit")?;
+    let (committed, replayed_commit) = tokio::join!(
+        db.commit_staged(session.id, op_ctx()),
+        db.commit_staged(session.id, op_ctx())
+    );
+    let committed = committed.context("commit staging session")?;
+    let replayed_commit = replayed_commit.context("concurrent staging commit replay")?;
     ensure!(
         committed == replayed_commit,
-        "staging commit replay changed result"
+        "concurrent staging commit replay changed result"
+    );
+    ensure!(
+        db.commit_staged(session.id, op_ctx())
+            .await
+            .context("sequential staging commit replay")?
+            == committed,
+        "sequential staging commit replay changed result"
     );
     ensure!(
         committed.operations.len() == 5,
@@ -1341,12 +1443,96 @@ async fn db_v2_staging_rollback_contract(db: &dyn DbAdapter) -> Result<()> {
             == StagingStatus::Open,
         "failed staging commit changed the session state"
     );
-    db.abort_staged(rollback_session.id, op_ctx())
+    abort_staging_is_terminal(db, rollback_session.id).await?;
+    Ok(())
+}
+
+async fn abort_staging_is_terminal(db: &dyn DbAdapter, session_id: Uuid) -> Result<()> {
+    db.abort_staged(session_id, op_ctx())
         .await
         .context("abort failed staging session")?;
-    db.abort_staged(rollback_session.id, op_ctx())
+    db.abort_staged(session_id, op_ctx())
         .await
         .context("replay staging abort")?;
+    ensure!(
+        db.commit_staged(session_id, op_ctx())
+            .await
+            .is_err_and(|error| error.code == ErrorCode::Conflict),
+        "aborted staging session was committed"
+    );
+    Ok(())
+}
+
+async fn db_v2_staging_path_rollback_contract(db: &dyn DbAdapter) -> Result<()> {
+    let workspace = Uuid::new_v4();
+    let session = db
+        .begin_staging(workspace, Duration::from_mins(5), op_ctx())
+        .await
+        .context("begin path-failure staging session")?;
+    db.append_staged(
+        session.id,
+        Uuid::new_v4(),
+        StagedOp::Write {
+            path: path("/must-not-survive.txt")?,
+            revision: NewRevision::inline_text("temporary", "text/plain"),
+        },
+        op_ctx(),
+    )
+    .await
+    .context("append path rollback first write")?;
+    db.append_staged(
+        session.id,
+        Uuid::new_v4(),
+        StagedOp::Write {
+            path: path("/missing/child.txt")?,
+            revision: NewRevision::inline_text("unreachable", "text/plain"),
+        },
+        op_ctx(),
+    )
+    .await
+    .context("append path rollback missing-parent write")?;
+    let log_count_before = db
+        .query_ops(workspace, OpFilter::new(), DbReadCtx::autonomous())
+        .await
+        .context("count operation log before path failure")?
+        .len();
+    let error = db
+        .commit_staged(session.id, op_ctx())
+        .await
+        .expect_err("missing staged parent must fail the whole commit");
+    ensure!(
+        error.code == ErrorCode::NotFound && error.path.as_deref() == Some("/missing"),
+        "missing staged parent returned an unstable structured error: {error:?}"
+    );
+    ensure!(
+        db.resolve_path(
+            workspace,
+            &path("/must-not-survive.txt")?,
+            DbReadCtx::autonomous(),
+        )
+        .await
+        .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "path failure left a partial staged node"
+    );
+    ensure!(
+        db.query_ops(workspace, OpFilter::new(), DbReadCtx::autonomous())
+            .await
+            .context("count operation log after path failure")?
+            .len()
+            == log_count_before,
+        "path failure left partial operation logs"
+    );
+    ensure!(
+        db.get_staging(session.id, DbReadCtx::autonomous())
+            .await
+            .context("read path-failure staging session")?
+            .status
+            == StagingStatus::Open,
+        "path failure changed the staging session state"
+    );
+    db.abort_staged(session.id, op_ctx())
+        .await
+        .context("abort path-failure staging session")?;
     Ok(())
 }
 
@@ -1378,6 +1564,12 @@ async fn db_v2_staging_expiry_contract(db: &dyn DbAdapter) -> Result<()> {
             .status
             == StagingStatus::Aborted,
         "expired staging session did not become aborted"
+    );
+    ensure!(
+        db.commit_staged(expiring_session.id, op_ctx())
+            .await
+            .is_err_and(|error| error.code == ErrorCode::Conflict),
+        "expired staging session was committed"
     );
     Ok(())
 }
@@ -1470,6 +1662,16 @@ async fn db_v2_upload_terminal_contract(db: &dyn DbAdapter) -> Result<()> {
             == UploadStatus::Aborted,
         "aborted upload did not reach aborted state"
     );
+    ensure!(
+        db.commit_upload(
+            aborted_upload_id,
+            managed_external_revision(&"a".repeat(64), 1, "application/octet-stream", None),
+            op_ctx(),
+        )
+        .await
+        .is_err_and(|error| error.code == ErrorCode::Conflict),
+        "aborted upload was committed"
+    );
 
     let expired_upload_id = Uuid::new_v4();
     db.create_upload(
@@ -1511,6 +1713,16 @@ async fn db_v2_upload_terminal_contract(db: &dyn DbAdapter) -> Result<()> {
             .status
             == UploadStatus::Aborted,
         "expired upload did not become aborted"
+    );
+    ensure!(
+        db.commit_upload(
+            expired_upload_id,
+            managed_external_revision(&"b".repeat(64), 1, "application/octet-stream", None),
+            op_ctx(),
+        )
+        .await
+        .is_err_and(|error| error.code == ErrorCode::Conflict),
+        "expired upload was committed"
     );
     Ok(())
 }
@@ -1711,6 +1923,7 @@ async fn db_v2_reference_batch_contract(db: &dyn DbAdapter) -> Result<()> {
 async fn db_v2_state_machine_contract(db: &dyn DbAdapter) -> Result<()> {
     db_v2_staging_commit_contract(db).await?;
     db_v2_staging_rollback_contract(db).await?;
+    db_v2_staging_path_rollback_contract(db).await?;
     db_v2_staging_expiry_contract(db).await?;
     db_v2_upload_commit_contract(db).await?;
     db_v2_upload_terminal_contract(db).await?;
@@ -2165,6 +2378,111 @@ async fn l1_staging_contract(fs: &WorkspaceFs, label: &str) -> Result<()> {
     Ok(())
 }
 
+async fn l1_adopt_replay_and_cas_contract(
+    fs: &WorkspaceFs,
+    borrowed_key: &str,
+    body_size: u64,
+    label: &str,
+) -> Result<()> {
+    let adopt_opts = || {
+        WriteOpts::new()
+            .with_mime_type("application/octet-stream")
+            .with_idempotency_key(format!("l1-adopt-{label}"))
+    };
+    let adopted = fs
+        .adopt(
+            &path("/borrowed.bin")?,
+            borrowed_key,
+            AdoptMode::Verify,
+            adopt_opts(),
+        )
+        .await
+        .context("L1 verify adopt")?;
+    let replayed_adopt = fs
+        .adopt(
+            &path("/borrowed.bin")?,
+            borrowed_key,
+            AdoptMode::Verify,
+            adopt_opts(),
+        )
+        .await
+        .context("L1 verify adopt replay")?;
+    ensure!(
+        replayed_adopt.id == adopted.id
+            && replayed_adopt.current_revision_id == adopted.current_revision_id,
+        "{label}: L1 adopt replay changed its result"
+    );
+    let changed_replay = fs
+        .adopt(
+            &path("/borrowed.bin")?,
+            borrowed_key,
+            AdoptMode::Declare {
+                sha256: migration_checksum("matrix borrowed bytes"),
+                size_bytes: body_size,
+            },
+            adopt_opts(),
+        )
+        .await;
+    ensure!(
+        changed_replay.is_err_and(|error| error.code == ErrorCode::IdempotencyConflict),
+        "{label}: L1 adopt accepted changed payload under one idempotency key"
+    );
+    let stale_cas = fs
+        .adopt(
+            &path("/borrowed.bin")?,
+            borrowed_key,
+            AdoptMode::Verify,
+            WriteOpts::new().with_base_revision(Uuid::new_v4()),
+        )
+        .await;
+    ensure!(
+        stale_cas.is_err_and(|error| error.code == ErrorCode::Conflict),
+        "{label}: L1 adopt ignored a stale CAS base"
+    );
+    Ok(())
+}
+
+async fn l1_adopt_error_contract(fs: &WorkspaceFs, borrowed_key: &str, label: &str) -> Result<()> {
+    let mismatch = fs
+        .adopt(
+            &path("/bad-declare.bin")?,
+            borrowed_key,
+            AdoptMode::Declare {
+                sha256: migration_checksum("matrix borrowed bytes"),
+                size_bytes: 1,
+            },
+            WriteOpts::new(),
+        )
+        .await;
+    ensure!(
+        mismatch.is_err_and(|error| error.code == ErrorCode::Conflict),
+        "{label}: L1 declared size mismatch was not rejected"
+    );
+    ensure!(
+        fs.stat(&path("/bad-declare.bin")?)
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: failed adopt published a node"
+    );
+    for (index, key) in ["content/reserved", "staging/reserved"]
+        .into_iter()
+        .enumerate()
+    {
+        ensure!(
+            fs.adopt(
+                &path(&format!("/reserved-adopt-{index}.bin"))?,
+                key,
+                AdoptMode::Verify,
+                WriteOpts::new(),
+            )
+            .await
+            .is_err_and(|error| error.code == ErrorCode::InvalidInput),
+            "{label}: L1 adopt accepted reserved key {key}"
+        );
+    }
+    Ok(())
+}
+
 async fn l1_adopt_contract(
     fs: &WorkspaceFs,
     storage: &dyn StorageAdapter,
@@ -2176,34 +2494,8 @@ async fn l1_adopt_contract(
         .put(&borrowed_key, body.clone(), "application/octet-stream")
         .await
         .context("put L1 borrowed object")?;
-    let adopt_opts = || {
-        WriteOpts::new()
-            .with_mime_type("application/octet-stream")
-            .with_idempotency_key(format!("l1-adopt-{label}"))
-    };
-    let adopted = fs
-        .adopt(
-            &path("/borrowed.bin")?,
-            &borrowed_key,
-            AdoptMode::Verify,
-            adopt_opts(),
-        )
-        .await
-        .context("L1 verify adopt")?;
-    let replayed_adopt = fs
-        .adopt(
-            &path("/borrowed.bin")?,
-            &borrowed_key,
-            AdoptMode::Verify,
-            adopt_opts(),
-        )
-        .await
-        .context("L1 verify adopt replay")?;
-    ensure!(
-        replayed_adopt.id == adopted.id
-            && replayed_adopt.current_revision_id == adopted.current_revision_id,
-        "{label}: L1 adopt replay changed its result"
-    );
+    let body_size = u64::try_from(body.len()).context("borrowed object length")?;
+    l1_adopt_replay_and_cas_contract(fs, &borrowed_key, body_size, label).await?;
     ensure!(
         fs.read(&path("/borrowed.bin")?)
             .await
@@ -2217,7 +2509,7 @@ async fn l1_adopt_contract(
         &borrowed_key,
         AdoptMode::Declare {
             sha256: migration_checksum("matrix borrowed bytes"),
-            size_bytes: u64::try_from(body.len()).context("borrowed object length")?,
+            size_bytes: body_size,
         },
         WriteOpts::new().with_mime_type("application/octet-stream"),
     )
@@ -2240,27 +2532,7 @@ async fn l1_adopt_contract(
             && declared_stat.content_ownership == Some(ContentOwnership::Borrowed),
         "{label}: L1 stat lost declared/borrowed provenance"
     );
-    let mismatch = fs
-        .adopt(
-            &path("/bad-declare.bin")?,
-            &borrowed_key,
-            AdoptMode::Declare {
-                sha256: migration_checksum("matrix borrowed bytes"),
-                size_bytes: 1,
-            },
-            WriteOpts::new(),
-        )
-        .await;
-    ensure!(
-        mismatch.is_err_and(|error| error.code == ErrorCode::Conflict),
-        "{label}: L1 declared size mismatch was not rejected"
-    );
-    ensure!(
-        fs.stat(&path("/bad-declare.bin")?)
-            .await
-            .is_err_and(|error| error.code == ErrorCode::NotFound),
-        "{label}: failed adopt published a node"
-    );
+    l1_adopt_error_contract(fs, &borrowed_key, label).await?;
     Ok(borrowed_key)
 }
 
@@ -2369,6 +2641,37 @@ async fn l1_mismatched_upload_contract(fs: &WorkspaceFs, label: &str) -> Result<
             .is_err_and(|error| error.code == ErrorCode::NotFound),
         "{label}: browser hash mismatch published a revision"
     );
+
+    let size_mismatch_body = Bytes::from_static(b"wrong-size-browser-bytes");
+    let size_mismatch_ticket = fs
+        .request_upload(
+            &path("/browser-size-mismatch.bin")?,
+            &migration_checksum("wrong-size-browser-bytes"),
+            u64::try_from(size_mismatch_body.len())
+                .context("size mismatch upload length")?
+                .checked_add(1)
+                .context("size mismatch upload length overflow")?,
+            "application/octet-stream",
+            Duration::from_mins(5),
+            WriteOpts::new(),
+        )
+        .await
+        .context("request size-mismatched browser upload")?;
+    send_presigned_upload(&size_mismatch_ticket, size_mismatch_body).await?;
+    let size_mismatch = fs.finalize_upload(size_mismatch_ticket.upload_id).await;
+    ensure!(
+        size_mismatch.is_err_and(|error| {
+            error.code == ErrorCode::Conflict
+                && error.constraint.as_deref() == Some("expected_size")
+        }),
+        "{label}: browser size mismatch was not rejected"
+    );
+    ensure!(
+        fs.stat(&path("/browser-size-mismatch.bin")?)
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: browser size mismatch published a revision"
+    );
     Ok(NewUpload::canonical_staging_key(
         fs.workspace_id(),
         mismatch_ticket.upload_id,
@@ -2403,6 +2706,168 @@ async fn l1_upload_contract(
     l1_mismatched_upload_contract(fs, label).await.map(Some)
 }
 
+async fn l1_expired_upload_gc_contract(
+    fs: &WorkspaceFs,
+    db: &dyn DbAdapter,
+    storage: &dyn StorageAdapter,
+    label: &str,
+) -> Result<()> {
+    let body = Bytes::from_static(b"expired pending upload");
+    let upload_id = Uuid::new_v4();
+    let staging_key = NewUpload::canonical_staging_key(fs.workspace_id(), upload_id);
+    db.create_upload(
+        NewUpload::builder()
+            .id(upload_id)
+            .workspace_id(fs.workspace_id())
+            .path(path("/expired-pending-upload.bin")?)
+            .staging_key(staging_key.clone())
+            .expected_hash(migration_checksum("expired pending upload"))
+            .expected_size(u64::try_from(body.len()).context("expired upload length")?)
+            .mime_type("application/octet-stream".to_string())
+            .expires_at(chrono::Utc::now() + chrono::Duration::milliseconds(10))
+            .build(),
+        op_ctx(),
+    )
+    .await
+    .context("create expired L1 upload")?;
+    storage
+        .put(&staging_key, body, "application/octet-stream")
+        .await
+        .context("put expired L1 upload object")?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    ensure!(
+        fs.finalize_upload(upload_id)
+            .await
+            .is_err_and(|error| error.code == ErrorCode::Conflict),
+        "{label}: expired L1 upload was finalized"
+    );
+    ensure!(
+        db.get_upload(upload_id, DbReadCtx::autonomous())
+            .await
+            .context("read expired L1 upload")?
+            .status
+            == UploadStatus::Aborted,
+        "{label}: finalizing expired L1 upload did not persist terminal state"
+    );
+    let report = fs
+        .gc_orphans(GcOptions::new(
+            Duration::from_nanos(1),
+            item_limit(2),
+            false,
+        )?)
+        .await
+        .context("collect expired L1 upload")?;
+    ensure!(
+        report.deleted_keys.contains(&staging_key),
+        "{label}: GC did not delete expired upload staging data"
+    );
+    Ok(())
+}
+
+async fn l1_cleanup_failure_gc_contract(
+    db: Arc<dyn DbAdapter>,
+    storage: Arc<dyn StorageAdapter>,
+    label: &str,
+) -> Result<()> {
+    let workspace_id = Uuid::new_v4();
+    let upload_id = Uuid::new_v4();
+    let staging_key = NewUpload::canonical_staging_key(workspace_id, upload_id);
+    let failure_enabled = Arc::new(AtomicBool::new(true));
+    let faulting_storage: Arc<dyn StorageAdapter> = Arc::new(DeleteFailureStorage {
+        inner: storage.clone(),
+        failed_key: staging_key.clone(),
+        enabled: failure_enabled.clone(),
+    });
+    let fs = WorkspaceFs::new(
+        db.clone(),
+        faulting_storage,
+        workspace_id,
+        Actor::agent("matrix-cleanup-failure", label),
+        RuntimeOptions::new(32, Limits::default())?,
+    )?;
+    let body = Bytes::from_static(b"cleanup failure upload");
+    db.create_upload(
+        NewUpload::builder()
+            .id(upload_id)
+            .workspace_id(workspace_id)
+            .path(path("/cleanup-failure.bin")?)
+            .staging_key(staging_key.clone())
+            .expected_hash(migration_checksum("cleanup failure upload"))
+            .expected_size(u64::try_from(body.len()).context("cleanup failure upload length")?)
+            .mime_type("application/octet-stream".to_string())
+            .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
+            .build(),
+        op_ctx(),
+    )
+    .await
+    .context("create cleanup-failure upload")?;
+    storage
+        .put(&staging_key, body.clone(), "application/octet-stream")
+        .await
+        .context("put cleanup-failure upload")?;
+    fs.finalize_upload(upload_id)
+        .await
+        .context("finalize despite staging cleanup failure")?;
+    ensure!(
+        fs.read(&path("/cleanup-failure.bin")?)
+            .await
+            .context("read upload committed before cleanup failure")?
+            .data
+            == body,
+        "{label}: cleanup failure changed committed upload data"
+    );
+    storage
+        .head(&staging_key)
+        .await
+        .context("staging cleanup failure did not retain its object")?;
+
+    let mut orphan_keys = Vec::with_capacity(5);
+    for index in 0..5 {
+        let orphan_body = format!("cleanup-orphan-{label}-{index}-{}", Uuid::new_v4());
+        let key = format!("content/{}", migration_checksum(&orphan_body));
+        storage
+            .put(&key, Bytes::from(orphan_body), "application/octet-stream")
+            .await
+            .context("put multi-batch orphan")?;
+        orphan_keys.push(key);
+    }
+    let first_report = fs
+        .gc_orphans(GcOptions::new(
+            Duration::from_nanos(1),
+            item_limit(2),
+            false,
+        )?)
+        .await
+        .context("run partial-failure GC")?;
+    ensure!(
+        orphan_keys
+            .iter()
+            .all(|key| first_report.deleted_keys.contains(key)),
+        "{label}: one deletion failure stopped later GC batches"
+    );
+    ensure!(
+        first_report.failures.iter().any(|failure| {
+            failure.key == staging_key && failure.error.code == ErrorCode::Backend
+        }),
+        "{label}: GC did not report the injected per-key deletion failure"
+    );
+
+    failure_enabled.store(false, Ordering::Relaxed);
+    let converged = fs
+        .gc_orphans(GcOptions::new(
+            Duration::from_nanos(1),
+            item_limit(2),
+            false,
+        )?)
+        .await
+        .context("rerun GC after delete recovery")?;
+    ensure!(
+        converged.deleted_keys.contains(&staging_key),
+        "{label}: GC did not converge retained upload staging data"
+    );
+    Ok(())
+}
+
 async fn l1_gc_contract(
     fs: &WorkspaceFs,
     storage: &dyn StorageAdapter,
@@ -2412,6 +2877,7 @@ async fn l1_gc_contract(
 ) -> Result<()> {
     let orphan_body = format!("orphan-{label}-{}", Uuid::new_v4());
     let orphan_key = format!("content/{}", migration_checksum(&orphan_body));
+    let unmanaged_key = format!("unmanaged/{}", Uuid::new_v4());
     storage
         .put(
             &orphan_key,
@@ -2420,6 +2886,30 @@ async fn l1_gc_contract(
         )
         .await
         .context("put L1 orphan object")?;
+    storage
+        .put(
+            &unmanaged_key,
+            Bytes::from_static(b"outside managed prefixes"),
+            "application/octet-stream",
+        )
+        .await
+        .context("put unmanaged-prefix object")?;
+    let too_young = fs
+        .gc_orphans(GcOptions::new(
+            Duration::from_mins(1),
+            item_limit(2),
+            false,
+        )?)
+        .await
+        .context("L1 GC grace check")?;
+    ensure!(
+        !too_young.deleted_keys.contains(&orphan_key),
+        "{label}: L1 GC deleted an object inside its grace period"
+    );
+    storage
+        .head(&orphan_key)
+        .await
+        .context("L1 grace check deleted its young orphan")?;
     let dry_run = fs
         .gc_orphans(GcOptions::new(
             Duration::from_nanos(1),
@@ -2465,6 +2955,10 @@ async fn l1_gc_contract(
             .await
             .context("L1 GC deleted a pending upload")?;
     }
+    storage
+        .head(&unmanaged_key)
+        .await
+        .context("L1 GC deleted an object outside managed prefixes")?;
     fs.read(&path("/p2-atomic/data.bin")?)
         .await
         .context("L1 GC deleted committed staged content")?;
@@ -2479,7 +2973,9 @@ async fn l1_p2_contract(
 ) -> Result<()> {
     l1_staging_contract(fs, label).await?;
     let borrowed_key = l1_adopt_contract(fs, &*storage, label).await?;
-    let pending_staging_key = l1_upload_contract(fs, db, storage.clone(), label).await?;
+    l1_expired_upload_gc_contract(fs, &*db, &*storage, label).await?;
+    let pending_staging_key = l1_upload_contract(fs, db.clone(), storage.clone(), label).await?;
+    l1_cleanup_failure_gc_contract(db, storage.clone(), label).await?;
     l1_gc_contract(
         fs,
         &*storage,
@@ -2520,6 +3016,46 @@ async fn l1_limits_contract(
     l1_file_and_direct_node_limits(db.clone(), storage.clone(), label).await?;
     l1_staged_node_limit(db.clone(), storage.clone(), label).await?;
     l1_search_limits(db, storage, label).await
+}
+
+async fn l1_concurrent_node_limit_contract(
+    db: Arc<dyn DbAdapter>,
+    storage: Arc<dyn StorageAdapter>,
+    label: &str,
+) -> Result<()> {
+    let concurrent = WorkspaceFs::new(
+        db,
+        storage,
+        Uuid::new_v4(),
+        Actor::agent("matrix-concurrent-node-limit", label),
+        RuntimeOptions::new(32, Limits::builder().max_nodes_per_workspace(1).build())?,
+    )?;
+    let left_path = path("/left")?;
+    let right_path = path("/right")?;
+    let (left, right) = tokio::join!(
+        concurrent.mkdir(&left_path, false),
+        concurrent.mkdir(&right_path, false)
+    );
+    let outcomes = [left, right];
+    ensure!(
+        outcomes.iter().filter(|result| result.is_ok()).count() == 1
+            && outcomes
+                .iter()
+                .filter(|result| {
+                    result.as_ref().is_err_and(|error| {
+                        error.code == ErrorCode::QuotaExceeded
+                            && error.constraint.as_deref() == Some("max_nodes_per_workspace")
+                    })
+                })
+                .count()
+                == 1,
+        "{label}: concurrent creates crossed the strict workspace node limit"
+    );
+    ensure!(
+        concurrent.list(&WorkspacePath::root()).await?.len() == 1,
+        "{label}: concurrent node-limit race persisted more than one node"
+    );
+    Ok(())
 }
 
 async fn l1_file_and_direct_node_limits(
@@ -2609,7 +3145,8 @@ async fn l1_file_and_direct_node_limits(
             && error.constraint.as_deref() == Some("max_nodes_per_workspace"),
         "{label}: adapter did not enforce max_nodes_per_workspace"
     );
-    Ok(())
+
+    l1_concurrent_node_limit_contract(db, storage, label).await
 }
 
 async fn l1_staged_node_limit(

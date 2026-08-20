@@ -458,7 +458,7 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 |---|---|---|
 | P0 ✅ | spec + ADR 冻结（树模型/revision 链/三层 API/错误体系/写一致性/schema 契约 `specs/schema/0001-contract.md`）；技术验证：object_store presign、sqlx 双方言、PG15 `NULLS NOT DISTINCT`、SQLite 唯一索引模拟、**brush-parser AST 拒绝量级、just-bash IFileSystem conformance（§14，阻塞 ADR-0004）**；仓库卫生：`CLAUDE.md`（构建/测试命令）、`CHANGELOG.md`（keep-a-changelog + semver）骨架 | docs/adr/* + CLAUDE.md + CHANGELOG.md |
 | P1 ✅ | core + db(sqlite+pg) + storage(memory/local/最小 s3) + L0/L1 + op log + 六组合契约测试套件 | 可跑通的 Rust API |
-| P2 | schema v2 + staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + facade/config + CLI migrate/doctor/demo | 可运维的 Rust API + 单二进制基础 |
+| P2 ✅ | schema v2 + staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + facade/config + CLI migrate/doctor/demo | 可运维的 Rust API + 单二进制基础 |
 | P3 | shell L2（含命令注册表）+ 错误 JSON + `holtfs sh` + shell demo 场景 | shell 可用 |
 | P4 | sdk-node + sdk-python + **sdk-golang（§4.1：先竖切 gate，再扩全 API）** + 发布流水线 + 文档站 | OSS 首发 |
 | P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、审批事件接口、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
@@ -474,8 +474,8 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 
 ## 14. 开放问题
 
-- **浏览器直传上传流程（设计已定，P2 实现中）**：申请时把声明 sha256/size/mime 与 `staging/<workspace>/<upload-id>` 授权写入 `upload_requests`，返回 presigned PUT；finalize 流式重算 hash/size、server-side copy 到 `content/<sha256>`，再原子提交 revision/result，最后幂等清理 staging key。pending row 与 object lease 把在途对象排除在 GC 外。
-- **存量对象 adopt（设计已定，P2 实现中）**：按 key 登记 borrowed external revision，不搬字节并永不由 HoltFS GC；`Verify` 流式计算 hash/size，`Declare` 用 HEAD 校验 size 且显式标记 `integrity=declared`。`content/` / `staging/` 为 managed 保留前缀，禁止 adopt，避免所有权歧义。
+- **浏览器直传上传流程（P2 已实现）**：申请时把声明 sha256/size/mime 与 `staging/<workspace>/<upload-id>` 授权写入 `upload_requests`，返回 presigned PUT；finalize 流式重算 hash/size、server-side copy 到 `content/<sha256>`，再原子提交 revision/result，最后幂等清理 staging key。pending row 与 object lease 把在途对象排除在 GC 外。
+- **存量对象 adopt（P2 已实现）**：按 key 登记 borrowed external revision，不搬字节并永不由 HoltFS GC；`Verify` 流式计算 hash/size，`Declare` 用 HEAD 校验 size 且显式标记 `integrity=declared`。`content/` / `staging/` 为 managed 保留前缀，禁止 adopt，避免所有权歧义。
 - SDK 的第三层事务语义在真实宿主上的体感：staging 可补偿两步提交（§7）在 P4 落地后回访，确认 saga 模式对 Node/Python/Go 用户是否够用，或需要在 SDK 侧补一层 helper（不得违反 §2 硬约束 6）
 - ~~shell 层复用策略~~：两个 spike 已通过，结论已由 [ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md) 以 `Accepted` 状态固化（Rust 侧 `brush-parser`，Node 侧 just-bash `IFileSystem`）。
 - **VFS 接口标准化站位**（**归 P4**，sdk-node 排期前定论）：`@cloudflare/dofs` 已发布 VFS 抽象与 `@platformatic/vfs` provider。若 Node 侧 VFS 接口形成事实标准，sdk-node 是否应实现该 provider 接口，把生态站位从"竞争"改为"实现"。→ `spike-platformatic-vfs-provider.md`
