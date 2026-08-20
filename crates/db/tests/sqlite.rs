@@ -6,13 +6,17 @@
 use std::str::FromStr as _;
 
 use holtfs_core::{
-    Actor, DbAdapter, DbReadCtx, ErrorCode, NewRevision, NodeKind, OpCtx, OpFilter, OpKind,
-    WorkspacePath,
+    Actor, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, IntegrityStatus, NewRevision,
+    NodeKind, OpCtx, OpFilter, OpKind, WorkspacePath,
 };
 use holtfs_db::SqliteAdapter;
 use sqlx::ConnectOptions as _;
 
 async fn fresh() -> SqliteAdapter {
+    fresh_with_url().await.1
+}
+
+async fn fresh_with_url() -> (String, SqliteAdapter) {
     // 共享内存库：migrate 与 adapter 用同一个 URI，跨连接可见。
     // 每个 fresh() 用唯一库名——同一测试二进制的并发测试若共享库名会在
     // 同一内存库上互相锁死（SQLITE_LOCKED / deadlock）。
@@ -29,7 +33,8 @@ async fn fresh() -> SqliteAdapter {
     holtfs_schema::migrate(&mut c, holtfs_core::Dialect::Sqlite, "holtfs")
         .await
         .expect("migrate shared");
-    SqliteAdapter::connect(&url).await.expect("adapter connect")
+    let adapter = SqliteAdapter::connect(&url).await.expect("adapter connect");
+    (url, adapter)
 }
 
 fn ctx() -> OpCtx<'static> {
@@ -200,6 +205,45 @@ async fn write_revision_cas_and_oplog() {
     assert_eq!(ops.len(), 2, "expected create + write entries, got {ops:?}");
     assert_eq!(ops[0].op, OpKind::Write); // created_at DESC，最新在前
     assert_eq!(ops[1].op, OpKind::Create);
+}
+
+#[tokio::test]
+async fn revision_metadata_missing_row_uses_v1_compatibility_defaults() {
+    let (url, adapter) = fresh_with_url().await;
+    let workspace = uuid::Uuid::new_v4();
+    let file = adapter
+        .create_node(
+            workspace,
+            None,
+            "legacy.md",
+            NodeKind::File,
+            Some(NewRevision::inline_text("legacy", "text/markdown")),
+            ctx(),
+        )
+        .await
+        .expect("create revision with metadata");
+    let revision = adapter
+        .read_current(file.id, DbReadCtx::autonomous())
+        .await
+        .expect("read current revision");
+
+    let mut connection = sqlx::any::AnyConnectOptions::from_str(&url)
+        .expect("parse shared URL")
+        .connect()
+        .await
+        .expect("connect shared database");
+    sqlx::query("DELETE FROM holtfs_revision_metadata WHERE revision_id=?")
+        .bind(revision.id.to_string())
+        .execute(&mut connection)
+        .await
+        .expect("remove metadata to simulate a v1 compatibility row");
+
+    let compatible = adapter
+        .read_current(file.id, DbReadCtx::autonomous())
+        .await
+        .expect("missing metadata must use compatibility defaults");
+    assert_eq!(compatible.integrity_status, IntegrityStatus::Verified);
+    assert_eq!(compatible.content_ownership, ContentOwnership::Managed);
 }
 
 #[tokio::test]

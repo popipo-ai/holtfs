@@ -17,9 +17,9 @@ use std::{
 
 use async_trait::async_trait;
 use holtfs_core::{
-    DbAdapter, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit, NewRevision, Node, NodeEntry,
-    NodeKind, OpCtx, OpEntry, OpFilter, OpKind, Revision, RevisionContent, RevisionStatus, Storage,
-    WorkspacePath, validate_name_glob,
+    ContentOwnership, DbAdapter, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit, IntegrityStatus,
+    NewRevision, Node, NodeEntry, NodeKind, OpCtx, OpEntry, OpFilter, OpKind, Revision,
+    RevisionContent, RevisionStatus, Storage, WorkspacePath, validate_name_glob,
 };
 use sqlx::{
     Connection as _, Row as _,
@@ -258,6 +258,14 @@ fn row_to_revision(r: &sqlx::sqlite::SqliteRow) -> Result<Revision, FsError> {
     let status_str: String = r
         .try_get("status")
         .map_err(|e| map_db_err("read status", &e))?;
+    let integrity_status = optional_sqlite_text(r, "integrity_status")?
+        .map_or(Ok(IntegrityStatus::Verified), |value| {
+            IntegrityStatus::try_from(value.as_str())
+        })?;
+    let content_ownership = optional_sqlite_text(r, "content_ownership")?
+        .map_or(Ok(ContentOwnership::Managed), |value| {
+            ContentOwnership::try_from(value.as_str())
+        })?;
     Ok(Revision::new(
         parse_uuid(
             &r.try_get::<String, _>("id")
@@ -285,7 +293,16 @@ fn row_to_revision(r: &sqlx::sqlite::SqliteRow) -> Result<Revision, FsError> {
             &r.try_get::<String, _>("created_at")
                 .map_err(|e| map_db_err("read created_at", &e))?,
         )?,
-    ))
+    )
+    .with_provenance(integrity_status, content_ownership))
+}
+
+fn optional_sqlite_text(
+    row: &sqlx::sqlite::SqliteRow,
+    column: &str,
+) -> Result<Option<String>, FsError> {
+    row.try_get(column)
+        .map_err(|error| map_db_err("read revision metadata", &error))
 }
 
 fn row_to_opentry(r: &sqlx::sqlite::SqliteRow) -> Result<OpEntry, FsError> {
@@ -535,8 +552,9 @@ impl DbAdapter for SqliteAdapter {
     async fn read_current(&self, node: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
         let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
         let row = sqlx::query(
-            "SELECT r.* FROM holtfs_revisions r
+            "SELECT r.*, m.integrity_status, m.content_ownership FROM holtfs_revisions r
              JOIN holtfs_nodes n ON n.current_revision_id = r.id
+             LEFT JOIN holtfs_revision_metadata m ON m.revision_id = r.id
              WHERE n.id=? AND r.node_id=n.id AND n.deleted_at IS NULL AND r.status='committed'",
         )
         .bind(node.to_string())
@@ -551,11 +569,14 @@ impl DbAdapter for SqliteAdapter {
 
     async fn read_revision(&self, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
         let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let row = sqlx::query("SELECT * FROM holtfs_revisions WHERE id=?")
-            .bind(id.to_string())
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| map_db_err("read_revision", &e))?;
+        let row = sqlx::query(
+            "SELECT r.*, m.integrity_status, m.content_ownership FROM holtfs_revisions r
+             LEFT JOIN holtfs_revision_metadata m ON m.revision_id = r.id WHERE r.id=?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| map_db_err("read_revision", &e))?;
         let Some(row) = row else {
             return Err(FsError::not_found(format!("revision {id}")));
         };
@@ -688,6 +709,17 @@ impl DbAdapter for SqliteAdapter {
             .execute(&mut *tx)
             .await
             .map_err(|e| map_db_err("create_node revision", &e))?;
+            sqlx::query(
+                "INSERT INTO holtfs_revision_metadata \
+                 (revision_id,integrity_status,content_ownership,created_at) VALUES (?,?,?,?)",
+            )
+            .bind(&rid)
+            .bind(r.integrity_status.as_str())
+            .bind(r.content_ownership.as_str())
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("create_node revision metadata", &e))?;
             sqlx::query("UPDATE holtfs_nodes SET current_revision_id=? WHERE id=?")
                 .bind(&rid)
                 .bind(&node_id)
@@ -774,11 +806,14 @@ impl DbAdapter for SqliteAdapter {
             let rid = replay.revision_id.ok_or_else(|| {
                 FsError::new(ErrorCode::Internal, "write replay is missing revision_id")
             })?;
-            let row = sqlx::query("SELECT * FROM holtfs_revisions WHERE id=?")
-                .bind(&rid)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| map_db_err("write_revision replay readback", &e))?;
+            let row = sqlx::query(
+                "SELECT r.*, m.integrity_status, m.content_ownership FROM holtfs_revisions r
+                 LEFT JOIN holtfs_revision_metadata m ON m.revision_id = r.id WHERE r.id=?",
+            )
+            .bind(&rid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("write_revision replay readback", &e))?;
             let out = row_to_revision(&row)?;
             tx.commit().await?;
             return Ok(out);
@@ -824,6 +859,17 @@ impl DbAdapter for SqliteAdapter {
         .execute(&mut *tx)
         .await
         .map_err(|e| map_db_err("write_revision insert", &e))?;
+        sqlx::query(
+            "INSERT INTO holtfs_revision_metadata \
+             (revision_id,integrity_status,content_ownership,created_at) VALUES (?,?,?,?)",
+        )
+        .bind(&rid)
+        .bind(rev.integrity_status.as_str())
+        .bind(rev.content_ownership.as_str())
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err("write_revision metadata", &e))?;
         let updated = if let Some(expected) = &expected {
             sqlx::query(
                 "UPDATE holtfs_nodes SET current_revision_id=? WHERE id=? AND \
@@ -861,11 +907,14 @@ impl DbAdapter for SqliteAdapter {
             serde_json::json!({ "request_fingerprint": fp }),
         )
         .await?;
-        let row = sqlx::query("SELECT * FROM holtfs_revisions WHERE id=?")
-            .bind(&rid)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("write_revision readback", &e))?;
+        let row = sqlx::query(
+            "SELECT r.*, m.integrity_status, m.content_ownership FROM holtfs_revisions r
+             LEFT JOIN holtfs_revision_metadata m ON m.revision_id = r.id WHERE r.id=?",
+        )
+        .bind(&rid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err("write_revision readback", &e))?;
         let out = row_to_revision(&row)?;
         tx.commit().await?;
         Ok(out)

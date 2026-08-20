@@ -19,9 +19,10 @@ use std::{
 
 use async_trait::async_trait;
 use holtfs_core::{
-    DbAdapter, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit, NewRevision, Node, NodeEntry,
-    NodeKind, OpCtx, OpEntry, OpFilter, OpKind, Revision, RevisionContent, RevisionStatus, Storage,
-    WorkspacePath, validate_name_glob, validate_schema_name,
+    ContentOwnership, DbAdapter, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit, IntegrityStatus,
+    NewRevision, Node, NodeEntry, NodeKind, OpCtx, OpEntry, OpFilter, OpKind, Revision,
+    RevisionContent, RevisionStatus, Storage, WorkspacePath, validate_name_glob,
+    validate_schema_name,
 };
 use sqlx::{
     Connection as _, Row as _,
@@ -361,6 +362,14 @@ fn row_to_revision(r: &PgRow) -> Result<Revision, FsError> {
     let status_str: String = r
         .try_get("status")
         .map_err(|e| map_db_err("read status", &e))?;
+    let integrity_status = optional_postgres_text(r, "integrity_status")?
+        .map_or(Ok(IntegrityStatus::Verified), |value| {
+            IntegrityStatus::try_from(value.as_str())
+        })?;
+    let content_ownership = optional_postgres_text(r, "content_ownership")?
+        .map_or(Ok(ContentOwnership::Managed), |value| {
+            ContentOwnership::try_from(value.as_str())
+        })?;
     Ok(Revision::new(
         r.try_get("id").map_err(|e| map_db_err("read id", &e))?,
         r.try_get("node_id")
@@ -379,7 +388,13 @@ fn row_to_revision(r: &PgRow) -> Result<Revision, FsError> {
             .map_err(|e| map_db_err("read actor", &e))?,
         r.try_get("created_at")
             .map_err(|e| map_db_err("read created_at", &e))?,
-    ))
+    )
+    .with_provenance(integrity_status, content_ownership))
+}
+
+fn optional_postgres_text(row: &PgRow, column: &str) -> Result<Option<String>, FsError> {
+    row.try_get(column)
+        .map_err(|error| map_db_err("read revision metadata", &error))
 }
 
 fn row_to_opentry(r: &PgRow) -> Result<OpEntry, FsError> {
@@ -605,10 +620,15 @@ impl DbAdapter for PostgresAdapter {
 
     async fn read_current(&self, node: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let (rev, nodes) = (self.t("revisions"), self.t("nodes"));
+        let (rev, nodes, metadata) = (
+            self.t("revisions"),
+            self.t("nodes"),
+            self.t("revision_metadata"),
+        );
         let row = sqlx::query(&format!(
-            "SELECT r.* FROM {rev} r
+            "SELECT r.*, m.integrity_status, m.content_ownership FROM {rev} r
              JOIN {nodes} n ON n.current_revision_id = r.id
+             LEFT JOIN {metadata} m ON m.revision_id = r.id
              WHERE n.id=$1 AND r.node_id=n.id AND n.deleted_at IS NULL AND r.status='committed'"
         ))
         .bind(node)
@@ -624,11 +644,15 @@ impl DbAdapter for PostgresAdapter {
     async fn read_revision(&self, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
         let revisions = self.t("revisions");
-        let row = sqlx::query(&format!("SELECT * FROM {revisions} WHERE id=$1"))
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| map_db_err("read_revision", &e))?;
+        let metadata = self.t("revision_metadata");
+        let row = sqlx::query(&format!(
+            "SELECT r.*, m.integrity_status, m.content_ownership FROM {revisions} r
+             LEFT JOIN {metadata} m ON m.revision_id = r.id WHERE r.id=$1"
+        ))
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| map_db_err("read_revision", &e))?;
         let Some(row) = row else {
             return Err(FsError::not_found(format!("revision {id}")));
         };
@@ -688,6 +712,7 @@ impl DbAdapter for PostgresAdapter {
         ]);
         let nodes = self.t("nodes");
         let revisions = self.t("revisions");
+        let metadata = self.t("revision_metadata");
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
         lock_postgres_workspace_tree(&mut tx, ws).await?;
         lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
@@ -763,6 +788,16 @@ impl DbAdapter for PostgresAdapter {
             .await
             .map_err(|e| map_db_err("create_node revision", &e))?;
             sqlx::query(&format!(
+                "INSERT INTO {metadata} (revision_id,integrity_status,content_ownership) VALUES \
+                 ($1,$2,$3)"
+            ))
+            .bind(rid)
+            .bind(r.integrity_status.as_str())
+            .bind(r.content_ownership.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("create_node revision metadata", &e))?;
+            sqlx::query(&format!(
                 "UPDATE {nodes} SET current_revision_id=$1 WHERE id=$2"
             ))
             .bind(rid)
@@ -819,6 +854,7 @@ impl DbAdapter for PostgresAdapter {
         ]);
         let nodes = self.t("nodes");
         let revisions = self.t("revisions");
+        let metadata = self.t("revision_metadata");
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
 
         let row = sqlx::query(&format!(
@@ -862,11 +898,14 @@ impl DbAdapter for PostgresAdapter {
             let rid = replay.revision_id.ok_or_else(|| {
                 FsError::new(ErrorCode::Internal, "write replay is missing revision_id")
             })?;
-            let row = sqlx::query(&format!("SELECT * FROM {revisions} WHERE id=$1"))
-                .bind(rid)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| map_db_err("write_revision replay readback", &e))?;
+            let row = sqlx::query(&format!(
+                "SELECT r.*, m.integrity_status, m.content_ownership FROM {revisions} r
+                 LEFT JOIN {metadata} m ON m.revision_id = r.id WHERE r.id=$1"
+            ))
+            .bind(rid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("write_revision replay readback", &e))?;
             let out = row_to_revision(&row)?;
             tx.commit().await?;
             return Ok(out);
@@ -909,6 +948,16 @@ impl DbAdapter for PostgresAdapter {
         .execute(&mut *tx)
         .await
         .map_err(|e| map_db_err("write_revision insert", &e))?;
+        sqlx::query(&format!(
+            "INSERT INTO {metadata} (revision_id,integrity_status,content_ownership) VALUES \
+             ($1,$2,$3)"
+        ))
+        .bind(rid)
+        .bind(rev.integrity_status.as_str())
+        .bind(rev.content_ownership.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err("write_revision metadata", &e))?;
         let updated = if let Some(expected) = rev.base_revision_id {
             sqlx::query(&format!(
                 "UPDATE {nodes} SET current_revision_id=$1 WHERE id=$2 AND current_revision_id=$3"
@@ -947,11 +996,14 @@ impl DbAdapter for PostgresAdapter {
             &self.schema,
         )
         .await?;
-        let row = sqlx::query(&format!("SELECT * FROM {revisions} WHERE id=$1"))
-            .bind(rid)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("write_revision readback", &e))?;
+        let row = sqlx::query(&format!(
+            "SELECT r.*, m.integrity_status, m.content_ownership FROM {revisions} r
+             LEFT JOIN {metadata} m ON m.revision_id = r.id WHERE r.id=$1"
+        ))
+        .bind(rid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err("write_revision readback", &e))?;
         let out = row_to_revision(&row)?;
         tx.commit().await?;
         Ok(out)
