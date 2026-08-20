@@ -16,7 +16,7 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use crate::{
-    RuntimeOptions,
+    config::{Limits, RuntimeOptions},
     error::{ErrorCode, FsError},
     ops,
     path::WorkspacePath,
@@ -350,9 +350,10 @@ impl WorkspaceFs {
 
     /// 子树 glob 检索。
     pub async fn find(&self, path: &WorkspacePath, glob: &str) -> Result<Vec<NodeEntry>, FsError> {
-        within_operation_timeout(
+        within_configured_timeout(
             self.options.limits().operation_timeout,
             "find",
+            "operation_timeout",
             ops::find(
                 &*self.db,
                 self.ws,
@@ -372,9 +373,11 @@ impl WorkspaceFs {
         pattern: &str,
         ignore_case: bool,
     ) -> Result<Vec<GrepHit>, FsError> {
-        within_operation_timeout(
-            self.options.limits().operation_timeout,
+        let (timeout, constraint) = effective_grep_timeout(self.options.limits());
+        within_configured_timeout(
+            timeout,
             "grep",
+            constraint,
             ops::grep(
                 &*self.db,
                 self.ws,
@@ -570,9 +573,10 @@ impl ScopedFs<'_> {
     ) -> Result<Vec<NodeEntry>, FsError> {
         let fs = self.fs;
         let read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
-        within_operation_timeout(
+        within_configured_timeout(
             fs.options.limits().operation_timeout,
             "find",
+            "operation_timeout",
             ops::find(
                 &*fs.db,
                 fs.ws,
@@ -594,9 +598,11 @@ impl ScopedFs<'_> {
     ) -> Result<Vec<GrepHit>, FsError> {
         let fs = self.fs;
         let read_ctx = DbReadCtx::in_host_tx(&mut *self.tx);
-        within_operation_timeout(
-            fs.options.limits().operation_timeout,
+        let (timeout, constraint) = effective_grep_timeout(fs.options.limits());
+        within_configured_timeout(
+            timeout,
             "grep",
+            constraint,
             ops::grep(
                 &*fs.db,
                 fs.ws,
@@ -646,17 +652,26 @@ impl ScopedFs<'_> {
     }
 }
 
-async fn within_operation_timeout<T>(
+fn effective_grep_timeout(limits: &Limits) -> (Duration, &'static str) {
+    if limits.grep_timeout <= limits.operation_timeout {
+        (limits.grep_timeout, "grep_timeout")
+    } else {
+        (limits.operation_timeout, "operation_timeout")
+    }
+}
+
+async fn within_configured_timeout<T>(
     timeout: Duration,
     operation: &'static str,
+    constraint: &'static str,
     future: impl std::future::Future<Output = Result<T, FsError>>,
 ) -> Result<T, FsError> {
     tokio::time::timeout(timeout, future).await.map_err(|_| {
         FsError::new(
             ErrorCode::Timeout,
-            format!("{operation} exceeded its configured operation timeout"),
+            format!("{operation} exceeded its configured timeout"),
         )
-        .with_constraint("operation_timeout")
+        .with_constraint(constraint)
         .with_retryable(true)
     })?
 }
@@ -665,17 +680,62 @@ async fn within_operation_timeout<T>(
 mod tests {
     use super::*;
 
+    struct CancellationSignal(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for CancellationSignal {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     #[tokio::test]
     async fn operation_timeout_is_structured_and_retryable() {
-        let error = within_operation_timeout(
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = CancellationSignal(cancelled.clone());
+        let error = within_configured_timeout(
             Duration::from_millis(1),
             "find",
-            std::future::pending::<Result<(), FsError>>(),
+            "operation_timeout",
+            async move {
+                let _signal = signal;
+                std::future::pending::<Result<(), FsError>>().await
+            },
         )
         .await
         .expect_err("pending operation must time out");
         assert_eq!(error.code, ErrorCode::Timeout);
         assert_eq!(error.constraint.as_deref(), Some("operation_timeout"));
         assert!(error.retryable);
+        assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            within_configured_timeout(
+                Duration::from_secs(1),
+                "find",
+                "operation_timeout",
+                std::future::ready(Ok::<_, FsError>(7)),
+            )
+            .await
+            .expect("a later operation must remain usable"),
+            7
+        );
+    }
+
+    #[test]
+    fn grep_timeout_uses_the_stricter_deadline() {
+        let mut limits = Limits {
+            operation_timeout: Duration::from_secs(10),
+            grep_timeout: Duration::from_secs(2),
+            ..Limits::default()
+        };
+        assert_eq!(
+            effective_grep_timeout(&limits),
+            (Duration::from_secs(2), "grep_timeout")
+        );
+
+        limits.operation_timeout = Duration::from_secs(1);
+        assert_eq!(
+            effective_grep_timeout(&limits),
+            (Duration::from_secs(1), "operation_timeout")
+        );
     }
 }

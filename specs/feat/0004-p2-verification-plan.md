@@ -1,6 +1,6 @@
 # P2 验证计划 —— 状态机、对象一致性、CLI 与升级
 
-Status: Draft · Owner: holtfs 团队 · Last updated: 2026-08-20
+Status: Implemented · Owner: holtfs 团队 · Last updated: 2026-08-20
 
 ## 1. 验证原则
 
@@ -75,7 +75,7 @@ P2 的验收对象是失败窗口，不是方法数量。每个场景必须同�
 
 | ID | 场景 | 断言 |
 |---|---|---|
-| L2-01 | file/node/find/grep/output limits | 边界值成功，越界 structured quota error；并发 create 不越节点上限 |
+| L2-01 | file/node/find/grep limits | 边界值成功，越界 structured quota error；并发 create 不越节点上限 |
 | L2-02 | grep/operation timeout | future 被取消，后续调用可用，无部分 DB commit |
 | F2-01 | facade open v2 | 只读检查后正确装配全部 backend |
 | F2-02 | config YAML/env/flag | flag > env > YAML；非法值早失败；Debug/错误无 secret |
@@ -85,7 +85,26 @@ P2 的验收对象是失败窗口，不是方法数量。每个场景必须同�
 | C2-04 | demo | 零依赖完整 L1 流程，输出稳定且重复运行成功 |
 | C2-05 | `--json` 与退出码 | JSON schema/单行错误稳定，无凭证与原始 SQL |
 
-## 8. 门禁与验收命令
+`max_output_bytes` 在 P2 完成配置解析与构造验证，但 P2 没有输出命令执行面；实际输出截断归 P3 shell/执行器验证，不能用 CLI 运维命令伪装成已覆盖。
+
+## 8. 自动化证据映射
+
+| IDs | 自动化证据 |
+|---|---|
+| S2-01..S2-04 | `holtfs-schema` 的 `sqlite_migrate_is_idempotent_and_verifies`、`sqlite_upgrades_v1_and_backfills_revision_metadata`、`sqlite_v2_migration_resumes_after_version_row_is_lost`、shape/checksum drift 测试；`contract_matrix::verify_postgres_v1_upgrade` 在真实 PG17 重复验证升级数据与 metadata |
+| S2-05、F2-01 | `crates/facade/tests/open.rs` 断言只读 open 拒绝 v1/缺失 schema 且不执行 DDL，显式 migration 后可打开；六组合矩阵验证全部 DB/storage 装配行为 |
+| ST-01..ST-10 | `contract_matrix::{db_v2_staging_commit_contract,db_v2_staging_rollback_contract,db_v2_staging_path_rollback_contract,db_v2_staging_expiry_contract,db_v2_reference_contract}` 与 `l1_staging_contract`；同一函数跑双方言和六种组合，覆盖异载荷、并发重放、CAS/路径/配额原子回滚及 lease 保护 |
+| O2-01..O2-03 | `contract_matrix::{storage_read_contract,storage_copy_and_list_contract,storage_boundary_contract}` 跑三后端；`crates/storage/tests/contract.rs::local_fs_streaming_surfaces_reject_symlink_escape` 覆盖 local 全流式边界 |
+| UP-01..UP-06 | `contract_matrix::{db_v2_upload_commit_contract,db_v2_upload_terminal_contract,l1_successful_upload_contract,l1_mismatched_upload_contract,l1_expired_upload_gc_contract,l1_cleanup_failure_gc_contract}`；S3 使用真实 MinIO HTTP PUT，memory/local 断言 `unsupported` |
+| AD-01..AD-06 | `contract_matrix::{l1_adopt_contract,db_v2_reference_contract}` 覆盖 verify/declare、错误 key/size、保留前缀、CAS/幂等、borrowed GC 保护 |
+| GC-01..GC-10 | `contract_matrix::{db_v2_reference_contract,db_v2_reference_batch_contract,l1_gc_contract,l1_expired_upload_gc_contract,l1_cleanup_failure_gc_contract}`；2-item batch + 5 orphan fixture 证明跨批继续与逐项失败报告，在途保护窗口由 pending/open/lease 引用覆盖 |
+| L2-01..L2-02 | `contract_matrix::{l1_file_and_direct_node_limits,l1_concurrent_node_limit_contract,l1_staged_node_limit,l1_search_limits}` 在六组合覆盖严格节点并发上限和各数据配额；`holtfs_core::fs` 单测覆盖双 timeout 取严、future 取消、结构化 retryable error 与后续调用 |
+| F2-02 | `holtfs_cli::config::tests` 覆盖 flag > env > YAML、非法值与 secret redaction；配置构造在 CLI/doctor 与六组合装配中继续验证 |
+| C2-01..C2-05 | `crates/cli/tests/cli.rs` 覆盖 parser/help、纯 dry-run、SQLite migrate/status/doctor、可重复 demo；`doctor_contract.rs` 在真实 PG17+MinIO 覆盖 migrate、presign、权限/index warning、drift、hash mismatch 与错误 bucket；CLI 单测覆盖 PG<15 分类、稳定退出码和顶层错误脱敏 |
+
+六组合与真实端点测试统一由 `make test-contract` 接线，Docker 不可用时测试直接失败，不会静默跳过。
+
+## 9. 门禁与验收命令
 
 每轮 Rust 实现至少执行对应 crate 测试；adapter/storage/schema 收口必须执行：
 
@@ -108,7 +127,7 @@ make typos
 2. PostgreSQL 17 + MinIO：migrate → doctor → presigned upload/finalize/read → multi-op staging commit → adopt/read → GC dry-run/execute。
 3. `git diff --check`、文档链接检查、独立发布词扫描、`cargo tree` 分层检查。
 
-## 9. Exit criteria
+## 10. Exit criteria
 
 - 本计划全部 ID 有自动化测试或明确的真实端点验收记录；
 - 六组合约矩阵全绿且 Docker 缺失时明确失败；

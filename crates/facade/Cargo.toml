@@ -24,6 +24,7 @@ sqlx.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 holtfs-core.workspace = true
 holtfs-db.workspace = true
 holtfs-schema.workspace = true
