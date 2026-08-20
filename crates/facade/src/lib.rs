@@ -81,7 +81,7 @@ async fn open_inner(
     provisioning: Provisioning,
 ) -> Result<WorkspaceFs, FsError> {
     config.validate()?;
-    let dialect = dialect_from_url(&config.db.url)?;
+    let dialect = database_dialect(&config.db.url)?;
     reject_isolated_memory_database(&config.db.url, dialect)?;
     sqlx::any::install_default_drivers();
     let mut connection = sqlx::AnyConnection::connect(&config.db.url)
@@ -131,7 +131,16 @@ async fn assemble(
                 .map_err(|error| adapter_open_error("SQLite", &error))?,
         ),
     };
-    let storage: Arc<dyn StorageAdapter> = match &config.storage.backend {
+    let storage = build_storage(&config.storage)?;
+    WorkspaceFs::new(db, storage, workspace, actor, config.runtime_options()?)
+}
+
+/// Construct the configured storage adapter without opening the database.
+///
+/// Diagnostics use this entry point so concrete adapter selection remains centralized in the
+/// facade while storage health can still be checked when the database is unavailable.
+pub fn build_storage(config: &StorageConfig) -> Result<Arc<dyn StorageAdapter>, FsError> {
+    let storage: Arc<dyn StorageAdapter> = match &config.backend {
         StorageBackend::Memory => Arc::new(MemoryAdapter::new()),
         StorageBackend::LocalFs { root } => Arc::new(LocalFsAdapter::new(root)),
         StorageBackend::S3(s3) => Arc::new(S3Adapter::new(s3).map_err(|error| {
@@ -145,7 +154,7 @@ async fn assemble(
             ));
         }
     };
-    WorkspaceFs::new(db, storage, workspace, actor, config.runtime_options()?)
+    Ok(storage)
 }
 
 fn adapter_open_error(adapter: &'static str, error: &FsError) -> FsError {
@@ -154,20 +163,6 @@ fn adapter_open_error(adapter: &'static str, error: &FsError) -> FsError {
         format!("failed to initialize {adapter} adapter"),
     )
     .with_retryable(error.retryable)
-}
-
-fn dialect_from_url(url: &str) -> Result<Dialect, FsError> {
-    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-        Ok(Dialect::Postgres)
-    } else if url.starts_with("sqlite:") {
-        Ok(Dialect::Sqlite)
-    } else {
-        Err(FsError::new(
-            ErrorCode::InvalidInput,
-            "database URL must use the postgres, postgresql, or sqlite scheme",
-        )
-        .with_constraint("database_url"))
-    }
 }
 
 fn reject_isolated_memory_database(url: &str, dialect: Dialect) -> Result<(), FsError> {

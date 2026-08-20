@@ -99,16 +99,16 @@ Exit gate ✅：L1 happy/error path 齐全；hash/size mismatch 不提交 revisi
 
 Exit gate ✅：open 对 v1 返回 `schema_version_too_old` 且不执行 DDL；migration convenience 升到 v2；配置优先级与 secret redaction 有测试；全部超限返回 `quota_exceeded`/结构化错误。
 
-## 7. Phase 2.5 — CLI migrate、doctor、demo
+## 7. Phase 2.5 — CLI migrate、doctor、demo ✅
 
 | # | Deliverable | Lands in |
 |---|---|---|
-| 2.5.1 | `holtfs migrate up|status [--dry-run]`：PG/SQLite、可配 schema；dry-run 只输出版本/checksum/SQL，不连接执行 DDL | `holtfs-cli` + `holtfs-schema::plan` |
-| 2.5.2 | `doctor`：DB 连通、PG≥15、schema conformance、trgm 提示、超额表权限告警；storage put/get/head/list/copy/delete + S3 presign PUT/GET 真请求；orphan 只扫描不删除 | `holtfs-cli` |
-| 2.5.3 | `demo`：SQLite shared-memory + memory storage 零依赖完成 mkdir→write→read→grep→move→remove→restore→undo，并输出稳定摘要 | `holtfs-cli` |
-| 2.5.4 | human 与 `--json` 输出；顶层错误转稳定退出码并可选单行结构化 JSON，连接串/secret/底层 SQL 不回显 | `holtfs-cli` |
+| 2.5.1 ✅ | `holtfs migrate up|status [--dry-run]`：PG/SQLite、可配 schema；dry-run 只输出版本/checksum/SQL，不连接执行 DDL | `holtfs-cli` + `holtfs-schema::plan` |
+| 2.5.2 ✅ | `doctor`：DB 连通、PG≥15、schema conformance、trgm 提示、超额表权限告警；storage put/get/head/list/copy/delete + S3 presign PUT/GET 真请求；orphan 只扫描不删除 | `holtfs-cli` |
+| 2.5.3 ✅ | `demo`：SQLite shared-memory + memory storage 零依赖完成 mkdir→write→read→grep→move→remove→restore→undo，并输出稳定摘要 | `holtfs-cli` |
+| 2.5.4 ✅ | human 与 `--json` 输出；顶层错误转稳定退出码并可选单行结构化 JSON，连接串/secret/底层 SQL 不回显 | `holtfs-cli` |
 
-Exit gate：CLI parser/help 快照、SQLite migrate/status/dry-run、零依赖 demo 全通过；doctor 在真实 PG17+MinIO 通过，并能识别 schema drift、错误 bucket、hash mismatch 与超额权限 warning。
+Exit gate ✅：CLI parser/help 快照、SQLite migrate/status/dry-run、零依赖 demo 全通过；doctor 在真实 PG17+MinIO 通过，并能识别 schema drift、错误 bucket、hash mismatch 与超额权限 warning。
 
 ## 8. Phase 2.6 — 合约矩阵、可用性与文档
 

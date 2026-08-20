@@ -4,13 +4,13 @@ use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
 use config::{Config, ConfigBuilder, File, FileFormat, builder::DefaultState};
-use holtfs_core::{ErrorCode, FsConfig, FsError, Limits};
+use holtfs::{ErrorCode, FsConfig, FsError, Limits};
 
 /// Global configuration arguments shared by CLI subcommands.
 #[derive(Clone, Debug, Default, Args)]
 pub struct ConfigArgs {
     /// YAML configuration file. `HOLTFS_CONFIG` is used when this flag is absent.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", global = true)]
     pub config: Option<PathBuf>,
     /// Database overrides.
     #[command(flatten)]
@@ -27,13 +27,13 @@ pub struct ConfigArgs {
 #[derive(Clone, Debug, Default, Args)]
 pub struct DatabaseArgs {
     /// PostgreSQL or SQLite connection URL.
-    #[arg(long = "database-url")]
+    #[arg(long = "database-url", visible_alias = "db", global = true)]
     pub url: Option<String>,
     /// PostgreSQL schema namespace.
-    #[arg(long = "database-schema")]
+    #[arg(long = "database-schema", visible_alias = "schema", global = true)]
     pub schema: Option<String>,
     /// Adapter connection-pool size.
-    #[arg(long = "database-pool-size")]
+    #[arg(long = "database-pool-size", global = true)]
     pub pool_size: Option<u32>,
 }
 
@@ -41,10 +41,10 @@ pub struct DatabaseArgs {
 #[derive(Clone, Debug, Default, Args)]
 pub struct StorageArgs {
     /// Storage backend kind.
-    #[arg(long = "storage", value_enum)]
+    #[arg(long = "storage", value_enum, global = true)]
     pub kind: Option<StorageKindArg>,
     /// Root directory for local-fs storage.
-    #[arg(long = "local-root")]
+    #[arg(long = "local-root", global = true)]
     pub local_root: Option<String>,
     /// S3-compatible backend overrides.
     #[command(flatten)]
@@ -55,13 +55,13 @@ pub struct StorageArgs {
 #[derive(Clone, Debug, Default, Args)]
 pub struct S3Args {
     /// S3-compatible endpoint.
-    #[arg(long = "s3-endpoint")]
+    #[arg(long = "s3-endpoint", global = true)]
     pub endpoint: Option<String>,
     /// S3 region.
-    #[arg(long = "s3-region")]
+    #[arg(long = "s3-region", global = true)]
     pub region: Option<String>,
     /// S3 bucket.
-    #[arg(long = "s3-bucket")]
+    #[arg(long = "s3-bucket", global = true)]
     pub bucket: Option<String>,
     /// S3 credentials.
     #[command(flatten)]
@@ -75,10 +75,10 @@ pub struct S3Args {
 #[derive(Clone, Debug, Default, Args)]
 pub struct S3CredentialArgs {
     /// S3 access-key ID.
-    #[arg(long = "s3-access-key-id")]
+    #[arg(long = "s3-access-key-id", global = true)]
     pub access_key_id: Option<String>,
     /// S3 secret access key.
-    #[arg(long = "s3-secret-access-key")]
+    #[arg(long = "s3-secret-access-key", global = true)]
     pub secret_access_key: Option<String>,
 }
 
@@ -86,10 +86,10 @@ pub struct S3CredentialArgs {
 #[derive(Clone, Debug, Default, Args)]
 pub struct S3OptionArgs {
     /// Enable or disable path-style requests.
-    #[arg(long = "s3-path-style", action = clap::ArgAction::Set)]
+    #[arg(long = "s3-path-style", action = clap::ArgAction::Set, global = true)]
     pub path_style: Option<bool>,
     /// Logical object-key prefix.
-    #[arg(long = "s3-prefix")]
+    #[arg(long = "s3-prefix", global = true)]
     pub prefix: Option<String>,
 }
 
@@ -111,16 +111,16 @@ pub struct LimitArgs {
 #[derive(Clone, Debug, Default, Args)]
 pub struct FileLimitArgs {
     /// Inline text threshold in bytes.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub inline_threshold: Option<u64>,
     /// Maximum bytes in one file.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub max_file_size: Option<u64>,
     /// Maximum persisted nodes in one workspace.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub max_nodes_per_workspace: Option<u64>,
     /// Maximum bytes emitted by one command.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub max_output_bytes: Option<u64>,
 }
 
@@ -128,16 +128,16 @@ pub struct FileLimitArgs {
 #[derive(Clone, Debug, Default, Args)]
 pub struct SearchLimitArgs {
     /// Maximum find results.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub max_find_results: Option<u64>,
     /// Maximum grep hits.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub max_grep_results: Option<u64>,
     /// Grep-specific timeout in seconds.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub grep_timeout: Option<u64>,
     /// Database operation timeout in seconds.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub operation_timeout: Option<u64>,
 }
 
@@ -145,16 +145,16 @@ pub struct SearchLimitArgs {
 #[derive(Clone, Debug, Default, Args)]
 pub struct LifecycleLimitArgs {
     /// Maximum staging TTL in seconds.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub staging_ttl: Option<u64>,
     /// Maximum browser-upload TTL in seconds.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub upload_ttl: Option<u64>,
     /// Default orphan grace in seconds.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub orphan_grace: Option<u64>,
     /// Default GC reference-query batch size.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub gc_batch_size: Option<u64>,
 }
 
@@ -197,6 +197,7 @@ fn load_with_environment(
     let mut builder = Config::builder()
         .set_default("db.schema", "holtfs")
         .and_then(|value| value.set_default("db.pool_size", 10_u32))
+        .and_then(|value| value.set_default("storage.backend.kind", "memory"))
         .and_then(|value| value.set_default("inline_threshold", 64_u64 * 1024))
         .and_then(|value| value.set_default("limits.max_file_size", defaults.max_file_size))
         .and_then(|value| {
@@ -408,7 +409,7 @@ fn invalid_configuration(message: &'static str) -> FsError {
 mod tests {
     use std::{collections::HashMap, io::Write as _};
 
-    use holtfs_core::StorageBackend;
+    use holtfs::StorageBackend;
 
     use super::*;
 
