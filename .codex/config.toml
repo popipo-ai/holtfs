@@ -1,3 +1,5 @@
+# SECURITY: Access to the Docker daemon is equivalent to host root access.
+# Use this profile only for trusted code and review every Docker-backed command.
 default_permissions = "holtfs-docker"
 
 [features]
