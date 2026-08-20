@@ -5,7 +5,7 @@
 ## Project Rules（HoltFS 特有，优先级最高）
 
 1. **独立发布红线**：仓库任何文件（代码、文档、注释、commit message、测试数据）**不得出现 pir / popipo 字样**（GitHub org URL `popipo-ai` 除外）。本仓库独立开源发布，宿主集成信息不落地于此。
-2. **三层 API 依赖方向不可反转**：`L0 ops → L1 fs → L2 shell`（`holtfs-core` 内部），`shell → core → adapters`（crate 间）。shell 只经 `CommandRegistry` 分发命令，不绕过注册表直连 core。
+2. **分层方向不可反转**：调用方向 `shell → core → adapters`；crate 依赖方向 `shell → core ← db/storage`（**port trait 与领域类型定义在 `holtfs-core`，adapter 实现 crate 依赖 core，core 不依赖任何 adapter crate**，装配在 facade）。`holtfs-shell` 只经 `CommandRegistry` 分发命令，不绕过注册表直连 core。
 3. **Adapter 全异步**：`DbAdapter` / `StorageAdapter` 一律 async，**禁止同步阻塞方法，任何实现不得 `block_on`**。`clippy.toml` 已禁 `std::fs::*`/`std::process::Command` 作为互保。
 4. **迁移只在 `holtfs-schema`**：`holtfs-db` 与 `holtfs-core` 永不执行 DDL；runtime 只读检查契约版本（`SELECT max(version)`）。契约唯一事实源是 `specs/schema/`，DDL 变更必须同步契约文档与 `SCHEMA_VERSION`。
 5. **Adapter 改动必须跑契约测试全矩阵**：db{sqlite, pg} × storage{memory, local, s3} 的行为测试套件参数化全跑，不得只测单后端。

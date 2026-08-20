@@ -84,7 +84,9 @@ CREATE TABLE holtfs_nodes (
                             AND name <> '.' AND name <> '..'
                         ),
     kind                TEXT NOT NULL CHECK (kind IN ('file','directory')),
-    current_revision_id TEXT,
+    -- 内联前向引用 FK（SQLite 无 ALTER TABLE ADD CONSTRAINT；建表顺序
+    -- 不影响约束声明，DML 时目标表已存在即正常强制——已实测验证）：
+    current_revision_id TEXT REFERENCES holtfs_revisions(id),
     deleted_at          TEXT,
     created_at          TEXT NOT NULL,
     modified_at         TEXT NOT NULL
@@ -124,7 +126,25 @@ CREATE TABLE holtfs.revisions (
 );
 CREATE INDEX revisions_node_idx ON holtfs.revisions (node_id, created_at DESC);
 
--- sqlite：同构，UUID/TIMESTAMPTZ/JSONB 按 §2 约定映射为 TEXT
+-- sqlite（UUID/TIMESTAMPTZ 按 §2 约定映射为 TEXT）
+CREATE TABLE holtfs_revisions (
+    id               TEXT PRIMARY KEY,
+    node_id          TEXT NOT NULL REFERENCES holtfs_nodes(id),
+    base_revision_id TEXT,
+    storage          TEXT NOT NULL CHECK (storage IN ('inline','external')),
+    content_text     TEXT,
+    content_key      TEXT,
+    content_hash     TEXT NOT NULL,
+    size_bytes       INTEGER NOT NULL CHECK (size_bytes >= 0),
+    mime_type        TEXT NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'committed'
+                     CHECK (status IN ('committed','staging','abandoned')),
+    actor            TEXT,
+    created_at       TEXT NOT NULL,
+    CHECK (storage = 'inline'   AND content_text IS NOT NULL AND content_key IS NULL
+        OR storage = 'external' AND content_key  IS NOT NULL)
+);
+CREATE INDEX revisions_node_idx ON holtfs_revisions (node_id, created_at DESC);
 ```
 
 **语义不变量**：
@@ -154,7 +174,24 @@ CREATE UNIQUE INDEX op_log_idem_idx ON holtfs.op_log (workspace_id, idempotency_
 CREATE INDEX op_log_ws_time_idx ON holtfs.op_log (workspace_id, created_at DESC);
 CREATE INDEX op_log_node_idx  ON holtfs.op_log (node_id, created_at DESC);
 
--- sqlite：同构 TEXT 映射；两个唯一/普通部分索引写法一致（SQLite 支持部分索引）
+-- sqlite（同构 TEXT 映射；部分索引 SQLite 同样支持）
+CREATE TABLE holtfs_op_log (
+    log_id          TEXT PRIMARY KEY,
+    workspace_id    TEXT NOT NULL,
+    node_id         TEXT,
+    op              TEXT NOT NULL CHECK (op IN
+                    ('create','write','mkdir','move','delete','restore','commit','undo')),
+    actor           TEXT,
+    idempotency_key TEXT,
+    from_revision_id TEXT,
+    to_revision_id   TEXT,
+    detail          TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL
+);
+CREATE UNIQUE INDEX op_log_idem_idx ON holtfs_op_log (workspace_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+CREATE INDEX op_log_ws_time_idx ON holtfs_op_log (workspace_id, created_at DESC);
+CREATE INDEX op_log_node_idx  ON holtfs_op_log (node_id, created_at DESC);
 ```
 
 **语义不变量**：`op_log` 只插不改不删（append-only）；唯一索引 `(workspace_id, idempotency_key)` 是 at-most-once 的物理保证——重复键冲突时读回首次条目返回。
@@ -169,7 +206,12 @@ CREATE TABLE holtfs.schema_migrations (
     checksum    TEXT NOT NULL              -- 迁移文件内容的 sha256，用于 drift 检测
 );
 
--- sqlite：同构（version INTEGER PRIMARY KEY, applied_at TEXT, checksum TEXT）
+-- sqlite
+CREATE TABLE holtfs_schema_migrations (
+    version     INTEGER PRIMARY KEY,
+    applied_at  TEXT NOT NULL,
+    checksum    TEXT NOT NULL
+);
 ```
 
 ### 3.6 可选：pg_trgm 加速（仅 postgres）

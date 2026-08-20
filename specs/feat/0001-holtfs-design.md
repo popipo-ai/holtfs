@@ -75,10 +75,10 @@ HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定 sch
 ```
 Cargo.toml (workspace)
 crates/
-  core/        # holtfs-core：树模型、路径解析、L0 ops、L1 语义接口、op log、FsError、配置
-  db/          # holtfs-db：DbAdapter trait + postgres + sqlite（假设契约已满足，不含迁移逻辑）
+  core/        # holtfs-core：树模型、路径解析、port trait（DbAdapter/StorageAdapter 定义在此）、L0 ops、L1 语义接口、op log、FsError、配置
+  db/          # holtfs-db：DbAdapter 的 postgres/sqlite 实现（依赖 core 的 port 与领域类型；不含迁移逻辑）
   schema/      # holtfs-schema：双方言规范 DDL + SCHEMA_VERSION + migrate()/status()/verify() API
-  storage/     # holtfs-storage：StorageAdapter trait（object_store 包装）+ staging/GC
+  storage/     # holtfs-storage：StorageAdapter 的 s3/local/memory 实现（object_store 包装）+ staging/GC
   shell/       # holtfs-shell：shell 解析器、命令注册表、命令集、输出格式
   cli/         # holtfs-cli：二进制 holtfs（migrate / doctor / sh / demo；migrate/doctor 接线 holtfs-schema）
   sdk-node/    # napi-rs 绑定 → npm @holtfs/sdk
@@ -186,11 +186,13 @@ CREATE TABLE holtfs.op_log (               -- 审计 + 幂等
 - **软删除保证逻辑引用永不悬空**：`remove` 写 `deleted_at` 而非物理 `DELETE`，被引用的行始终存在，宿主侧的悬空引用问题从根上消失。物理清理只发生在显式的 GC 流程中，且必须在文档中标注为「会使外部逻辑引用失效」的破坏性操作。
 - **方向性**：引用由宿主持有并发起 join，HoltFS 不知道也不查询谁引用了它——与 §2 硬约束 6 一致。
 
+**依赖方向（crate 级，不可反转）**：调用方向 `shell → core → adapters`；依赖方向 `db/storage → core ← shell`——`DbAdapter`/`StorageAdapter` 作为 **port trait 与领域类型（`Node`/`Revision`/`FsError`/`OpCtx`）一起定义在 `holtfs-core`**，adapter 实现 crate 依赖 core，core 不依赖任何 adapter crate，装配（构造具体 adapter 注入 core）在 facade crate。由此不存在 core↔adapter 依赖环。
+
 ## 7. Adapter 设计
 
 **全异步规则（day 1 执行）**：DbAdapter 与 StorageAdapter 一律 `async_trait`，**禁止同步阻塞方法，任何实现不得 `block_on`**——host 可能在 Tokio 等运行时内调用，同步阻塞会卡死整个 executor。此规则写入两个 trait 的文档注释与 crate README。
 
-### DbAdapter（语义操作级 trait，不暴露裸 SQL；不含迁移逻辑——契约由 holtfs-schema 满足，见 §5；各方言自行实现 recursive CTE 与 `NULLS NOT DISTINCT` 差异）
+### DbAdapter（语义操作级 port trait，**定义在 `holtfs-core`**；实现在 `holtfs-db`。不暴露裸 SQL；不含迁移逻辑——契约由 holtfs-schema 满足，见 §5；各方言自行实现 recursive CTE 与 `NULLS NOT DISTINCT` 差异）
 
 ```rust
 #[async_trait]
@@ -223,6 +225,8 @@ pub trait DbAdapter: Send + Sync {
 
 后端：**postgres**（主目标，Supabase 兼容，sqlx；要求 PG15+，doctor 检测）、**sqlite**（dev/test/嵌入式）。
 
+**grep 的双方言一致语义**（§8 `grep` 的实现依据）：匹配语义统一定义为**大小写敏感的子串匹配**（PG 用 `position($1 in content_text) > 0`，SQLite 用 `instr(content_text, $1) > 0`）——两侧行为逐字节一致、无正则、无 ReDoS 面、无 LIKE 通配符转义问题。`grep -i`（大小写不敏感）双方言都以 `LOWER(content_text)` 对 `LOWER($1)` 实现（仅 ASCII 折叠两侧一致，Unicode 折叠差异在文档声明）。L2 的正则/glob 模式在 shell 层翻译成上述子串/大小写语义，不进 DbAdapter。pattern 一律参数化绑定。
+
 **`OpCtx` 与外部事务句柄**（§1 差异化第 1 条的兑现机制；决策依据见 [`docs/research/spike-external-transaction-handle.md`](../../docs/research/spike-external-transaction-handle.md)）：
 
 ```rust
@@ -252,11 +256,13 @@ pub struct OpCtx<'t> {
 
 第三层跨不过 FFI 的原因是 PG 事务边界即连接边界：Node/Python 宿主的业务表由其自身 driver（Prisma / asyncpg…）在另一条 TCP 连接上访问，napi/PyO3 内部的 sqlx 连接无法与之合并（XA / `PREPARE TRANSACTION` 不在考虑范围——托管 PG 多数默认关闭 `max_prepared_transactions`）。**SDK 用户需要第三层语义时，用 staging 做可补偿两步提交**：业务事务提交成功后 `commit_staged`，失败则 abort，残留对象交孤儿 sweeper。这是应用层 saga 模式，不是 HoltFS 的原子性承诺，文档必须如实措辞。**不为第三层开任何裸 SQL 通道**（§2 硬约束 6）。
 
-### StorageAdapter（基于 `object_store` crate 包装）
+### StorageAdapter（port trait 定义在 `holtfs-core`；`holtfs-storage` 基于 `object_store` crate 包装实现）
 
 ```rust
 #[async_trait]
 pub trait StorageAdapter: Send + Sync {
+    /// 后端能力声明：L1 的 read_url 等仅在对应能力为真时开放，否则返回结构化 `unsupported`。
+    fn capabilities(&self) -> StorageCaps;   // { presign_get, presign_put, range_read, list }
     async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError>;
     async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, FsError>;
     async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
@@ -266,9 +272,13 @@ pub trait StorageAdapter: Send + Sync {
 }
 ```
 
-后端：s3（endpoint/region/path-style 可配 → AWS/R2/MinIO/OSS/Supabase Storage 全覆盖）、local-fs、memory。object_store 不覆盖的厂商特殊语义时允许自实现 trait。
+后端：s3（endpoint/region/path-style 可配 → AWS/R2/MinIO/OSS/Supabase Storage 全覆盖）、local-fs、memory。object_store 不覆盖的厂商特殊语义时允许自实现 trait。**presign 是 s3 系后端独有能力**：memory/local-fs 的 `capabilities()` 返回 `presign_* = false` 且对应方法返回结构化 `unsupported`——**不得返回 `file://` 伪装的 presign URL**（会暴露宿主文件系统路径并绕过内容访问边界）。
 
-**写一致性**（external 内容）：`staging/<uuid>` 上传 → 同事务写 revision（content_key 指向 staging key）→ 后台 finalize（rename 到 `content/<hash>`）→ 孤儿 sweeper（list staging/ 超龄对象删除）。inline 阈值默认 64KB 可配；文本优先 inline（grep 可下推），二进制一律 external。
+**写一致性（external 内容，服务端路径）**：**hash 先行，直写终态 key**——先计算内容 sha256，把字节写入内容寻址终态 key（`content/<sha256>`，对象级原子 put，重复写幂等），然后在**单个 DB 事务**内提交 revision 行（含 content_key 指向终态 key）+ op log 行 + 幂等键占位。DB 提交失败时对象成为孤儿，由孤儿 sweeper（P2）回收；不存在「committed revision 指向暂态 key 被移走」的窗口。浏览器直传的 staging 流程（presign PUT 到 staging key → 客户端直传 → 回调校验并转 committed）归 P2，以显式幂等的状态转换实现（§14）。
+
+**幂等与审计的原子性规则**：写 adapter 方法必须在**同一个 DB 事务**内完成——幂等指纹检查（同键同指纹→返回首次结果；同键不同指纹→`idempotency_conflict`）→ 数据变更（树/revision）→ op log 写入。core 不在操作完成后单独补写日志，避免「数据已改但日志缺失」的崩溃窗口。
+
+**inline 阈值**默认 64KB 可配；文本优先 inline（grep 可下推），二进制一律 external。
 
 ## 8. 三层 API
 
