@@ -1,6 +1,6 @@
 # Schema 契约 v2：staging、直传、对象租约与 revision 来源元数据
 
-Status: Draft · Version: 2 · Last updated: 2026-08-20
+Status: Implemented · Version: 2 · Last updated: 2026-08-20
 
 ## 1. 范围与不变量
 

@@ -1039,6 +1039,7 @@ dependencies = [
  "holtfs-storage",
  "reqwest 0.12.28",
  "rusty-s3",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "testcontainers-modules",

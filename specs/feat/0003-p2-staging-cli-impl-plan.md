@@ -26,7 +26,7 @@ P0/P1 已关闭并通过 PostgreSQL 17 + MinIO 六组合约矩阵。P2 的主要
 
 | # | Deliverable | Lands in |
 |---|---|---|
-| 2.0.1 | 双方言 v2 migration + checksum + `SCHEMA_VERSION=2`；empty→v2、v1→v2、重跑、drift 验证 | `specs/schema/0002-staging-contract.md`、`holtfs-schema` |
+| 2.0.1 ✅ | 双方言 v2 migration + checksum + `SCHEMA_VERSION=2`；empty→v2、v1→v2、重跑、drift 验证 | `specs/schema/0002-staging-contract.md`、`holtfs-schema` |
 | 2.0.2 | staging 类型：`StagingStatus`、`StagingSessionInfo`、`StagedOp`、`StagedOpRecord`、`StagedCommit`/result；公开类型 serde + `Debug` + `#[non_exhaustive]` | `holtfs-core/src/types.rs` |
 | 2.0.3 | upload/adopt/GC 类型：`UploadRequest`/`UploadTicket`/status、`IntegrityStatus`、`ContentOwnership`、`AdoptMode`、`ObjectInfo`、`ObjectLease`、`GcOptions`/`GcReport` | `holtfs-core` |
 | 2.0.4 | `Revision`/`NewRevision` 显式携带 integrity + ownership；v1 行缺 metadata 时只在兼容读取中映射为 verified+managed | `holtfs-core`、`holtfs-db` |

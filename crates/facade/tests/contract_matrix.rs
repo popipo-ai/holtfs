@@ -5,7 +5,7 @@
 //! testcontainers 启动固定 PostgreSQL 17 与 MinIO 镜像，因此默认忽略；CI 与本地
 //! `make test-contract` 显式运行，Docker 不可用时直接失败。
 
-use std::{fmt, str::FromStr as _, sync::Arc, time::Duration};
+use std::{fmt, fmt::Write as _, str::FromStr as _, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
@@ -16,7 +16,8 @@ use holtfs_core::{
 use holtfs_db::{PostgresAdapter, SqliteAdapter};
 use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
 use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
-use sqlx::ConnectOptions as _;
+use sha2::{Digest as _, Sha256};
+use sqlx::{ConnectOptions as _, Executor as _, Row as _};
 use tempfile::TempDir;
 use testcontainers_modules::{
     minio::MinIO,
@@ -84,6 +85,135 @@ fn idempotent_ctx(key: &str) -> OpCtx<'static> {
 struct DbHandle {
     adapter: Arc<dyn DbAdapter>,
     url: String,
+}
+
+fn migration_checksum(sql: &str) -> String {
+    Sha256::digest(sql.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut encoded, byte| {
+            let _ = write!(encoded, "{byte:02x}");
+            encoded
+        })
+}
+
+fn postgres_v1_fixture_migration(schema: &str) -> String {
+    let checksum = migration_checksum(holtfs_schema::POSTGRES_0001);
+    holtfs_schema::POSTGRES_0001
+        .replace("$CHECKSUM$", &checksum)
+        .replace(
+            "SCHEMA IF NOT EXISTS holtfs",
+            &format!("SCHEMA IF NOT EXISTS {schema}"),
+        )
+        .replace("SCHEMA holtfs", &format!("SCHEMA {schema}"))
+        .replace("holtfs.", &format!("{schema}."))
+}
+
+async fn apply_postgres_v1_fixture(
+    connection: &mut sqlx::AnyConnection,
+    schema: &str,
+) -> Result<String> {
+    for statement in postgres_v1_fixture_migration(schema)
+        .split(';')
+        .map(|part| {
+            part.lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .map(|statement| statement.trim().to_string())
+        .filter(|statement| !statement.is_empty())
+    {
+        (&mut *connection)
+            .execute(statement.as_str())
+            .await
+            .context("apply PostgreSQL v1 fixture migration")?;
+    }
+
+    let workspace_id = Uuid::new_v4().to_string();
+    let node_id = Uuid::new_v4().to_string();
+    let revision_id = Uuid::new_v4().to_string();
+    sqlx::query(&format!(
+        "INSERT INTO {schema}.workspaces (id,name) VALUES ($1::uuid,'upgrade-fixture')"
+    ))
+    .bind(workspace_id.as_str())
+    .execute(&mut *connection)
+    .await
+    .context("insert PostgreSQL v1 workspace fixture")?;
+    sqlx::query(&format!(
+        "INSERT INTO {schema}.nodes (id,workspace_id,name,kind) VALUES \
+         ($1::uuid,$2::uuid,'legacy.txt','file')"
+    ))
+    .bind(node_id.as_str())
+    .bind(workspace_id.as_str())
+    .execute(&mut *connection)
+    .await
+    .context("insert PostgreSQL v1 node fixture")?;
+    sqlx::query(&format!(
+        "INSERT INTO {schema}.revisions \
+         (id,node_id,storage,content_text,content_hash,size_bytes,mime_type,status) VALUES \
+         ($1::uuid,$2::uuid,'inline','legacy','\
+         c49fea7425fa7f8699897a97c159c6690267d9003bb78c53cd781c530af100e1',6,'text/plain','\
+         committed')"
+    ))
+    .bind(revision_id.as_str())
+    .bind(node_id.as_str())
+    .execute(&mut *connection)
+    .await
+    .context("insert PostgreSQL v1 revision fixture")?;
+    sqlx::query(&format!(
+        "UPDATE {schema}.nodes SET current_revision_id=$1::uuid WHERE id=$2::uuid"
+    ))
+    .bind(revision_id.as_str())
+    .bind(node_id.as_str())
+    .execute(&mut *connection)
+    .await
+    .context("link PostgreSQL v1 revision fixture")?;
+    Ok(revision_id)
+}
+
+async fn verify_postgres_v1_upgrade(postgres_url: &str) -> Result<()> {
+    sqlx::any::install_default_drivers();
+    let schema = format!("holtfs_upgrade_{}", Uuid::new_v4().simple());
+    let mut connection = sqlx::any::AnyConnectOptions::from_str(postgres_url)
+        .context("parse PostgreSQL upgrade URL")?
+        .connect()
+        .await
+        .context("connect PostgreSQL upgrade database")?;
+    let revision_id = apply_postgres_v1_fixture(&mut connection, &schema).await?;
+
+    let old_version =
+        holtfs_schema::ensure_schema(&mut connection, holtfs_core::Dialect::Postgres, &schema)
+            .await
+            .expect_err("runtime must reject PostgreSQL contract v1");
+    ensure!(
+        old_version.code == ErrorCode::SchemaVersionTooOld,
+        "unexpected v1 runtime error: {old_version:?}"
+    );
+    let applied = holtfs_schema::migrate(&mut connection, holtfs_core::Dialect::Postgres, &schema)
+        .await
+        .context("upgrade PostgreSQL fixture from v1 to v2")?;
+    ensure!(
+        applied == [2],
+        "unexpected PostgreSQL upgrade plan: {applied:?}"
+    );
+    let row = sqlx::query(&format!(
+        "SELECT integrity_status, content_ownership FROM {schema}.revision_metadata WHERE \
+         revision_id=$1::uuid"
+    ))
+    .bind(revision_id.as_str())
+    .fetch_one(&mut connection)
+    .await
+    .context("read PostgreSQL revision metadata backfill")?;
+    ensure!(
+        row.try_get::<String, _>("integrity_status")? == "verified"
+            && row.try_get::<String, _>("content_ownership")? == "managed",
+        "PostgreSQL revision metadata backfill is incorrect"
+    );
+    let drifts = holtfs_schema::verify(&mut connection, holtfs_core::Dialect::Postgres, &schema)
+        .await
+        .context("verify upgraded PostgreSQL schema")?;
+    ensure!(drifts.is_empty(), "upgraded PostgreSQL drift: {drifts:?}");
+    Ok(())
 }
 
 async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle> {
@@ -1278,6 +1408,7 @@ async fn all_six_adapter_combinations() -> Result<()> {
         .context("resolve PostgreSQL testcontainer port")?;
     let postgres_url =
         format!("postgres://postgres:postgres@{postgres_host}:{postgres_port}/postgres");
+    verify_postgres_v1_upgrade(&postgres_url).await?;
 
     let minio = MinIO::default()
         .with_env_var("MINIO_ROOT_USER", S3_ACCESS_KEY)

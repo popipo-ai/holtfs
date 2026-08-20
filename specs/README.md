@@ -28,7 +28,7 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | Spec | Type | Status | Description |
 |------|------|--------|-------------|
 | [schema/0001-contract](./schema/0001-contract.md) | Design | Implemented | Schema 契约 v1：双方言（PG/SQLite）文件树、revision、op log 与迁移记账 |
-| [schema/0002-staging-contract](./schema/0002-staging-contract.md) | Design | Draft | Schema 契约 v2：staging session/op、直传授权、对象 lease、revision 完整性与所有权 metadata |
+| [schema/0002-staging-contract](./schema/0002-staging-contract.md) | Design | Implemented | Schema 契约 v2：staging session/op、直传授权、对象 lease、revision 完整性与所有权 metadata |
 
 ## Reading Order
 
