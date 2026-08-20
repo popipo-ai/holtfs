@@ -1,6 +1,6 @@
 //! holtfs — 统一入口 facade crate。
 //!
-//! P1 re-export L0/L1 API 与 DB/storage adapters；L2 shell 在后续阶段接入。
+//! Re-export L0/L1 API 与 DB/storage adapters；L2 shell 在后续阶段接入。
 //! feature `migrate`（默认开）提供 [`open_with_migration`]，在调用方构造 adapter
 //! 前显式完成迁移与只读契约检查；provision 逻辑不进入 core 或 DB adapter。
 

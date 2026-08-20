@@ -10,6 +10,12 @@ use uuid::Uuid;
 use super::{Actor, is_sha256_hex};
 use crate::{ErrorCode, FsError, WorkspacePath};
 
+/// Maximum candidate keys accepted by one parameterized DB reference query.
+///
+/// Keeping this bound in the core contract prevents GC callers and adapter implementations from
+/// drifting to different parameter limits.
+pub const MAX_REFERENCE_KEY_BATCH: usize = 256;
+
 /// How strongly HoltFS verified a revision's content digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -616,17 +622,31 @@ impl GcOptions {
         batch_size: NonZeroUsize,
         dry_run: bool,
     ) -> Result<Self, FsError> {
-        if grace_period.is_zero() {
+        let options = Self {
+            grace_period,
+            batch_size,
+            dry_run,
+        };
+        options.validate()?;
+        Ok(options)
+    }
+
+    /// Revalidate deserialized or otherwise reconstructed options at the operation boundary.
+    pub fn validate(&self) -> Result<(), FsError> {
+        if self.grace_period.is_zero() {
             return Err(FsError::new(
                 ErrorCode::InvalidInput,
                 "GC grace period must be non-zero",
             ));
         }
-        Ok(Self {
-            grace_period,
-            batch_size,
-            dry_run,
-        })
+        if self.batch_size.get() > MAX_REFERENCE_KEY_BATCH {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                format!("GC batch_size must not exceed {MAX_REFERENCE_KEY_BATCH} keys"),
+            )
+            .with_constraint("gc_batch_size"));
+        }
+        Ok(())
     }
 }
 
@@ -735,5 +755,14 @@ mod tests {
             mode.validate().expect_err("invalid digest").code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn gc_options_enforce_the_db_reference_batch_contract() {
+        let too_large = NonZeroUsize::new(MAX_REFERENCE_KEY_BATCH + 1).unwrap_or(NonZeroUsize::MIN);
+        let error = GcOptions::new(Duration::from_secs(1), too_large, false)
+            .expect_err("oversized DB reference batches must fail");
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        assert_eq!(error.constraint.as_deref(), Some("gc_batch_size"));
     }
 }

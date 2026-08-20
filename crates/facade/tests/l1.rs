@@ -4,7 +4,10 @@
 use std::{num::NonZeroUsize, str::FromStr as _, sync::Arc};
 
 use bytes::Bytes;
-use holtfs_core::{Actor, FsError, WorkspaceFs, WorkspacePath, WriteOpts};
+use holtfs_core::{
+    Actor, AdoptMode, ErrorCode, FsError, GcOptions, StorageAdapter as _, WorkspaceFs,
+    WorkspacePath, WriteOpts,
+};
 use holtfs_db::SqliteAdapter;
 use holtfs_storage::MemoryAdapter;
 use sqlx::ConnectOptions as _;
@@ -49,6 +52,19 @@ async fn fresh() -> WorkspaceFs {
 
 fn p(s: &str) -> WorkspacePath {
     WorkspacePath::new(s).expect("valid path")
+}
+
+fn sha256(data: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    Sha256::digest(data)
+        .iter()
+        .fold(String::new(), |mut output, byte| {
+            use std::fmt::Write as _;
+
+            let _ = write!(output, "{byte:02x}");
+            output
+        })
 }
 
 #[tokio::test]
@@ -203,6 +219,226 @@ async fn l1_external_content_roundtrip() {
     let c = fs.read(&p("/big.bin")).await.expect("read big");
     assert!(!c.inline, "big binary must be external");
     assert_eq!(c.data.len(), 128 * 1024);
+}
+
+#[tokio::test]
+async fn l1_staging_is_invisible_atomic_and_replayable() {
+    let (fs, _url, _storage) = fresh_fixture(4).await;
+    let ttl = std::time::Duration::from_mins(5);
+    let session = fs
+        .stage(ttl, Some("l1-staging-replay"))
+        .await
+        .expect("begin staging");
+    let replay = fs
+        .stage(ttl, Some("l1-staging-replay"))
+        .await
+        .expect("replay staging begin");
+    assert_eq!(session.id(), replay.id());
+
+    session
+        .mkdir(&p("/atomic"), false)
+        .await
+        .expect("stage mkdir");
+    session
+        .write(
+            &p("/atomic/blob.bin"),
+            Bytes::from_static(b"external staged bytes"),
+            WriteOpts::new().with_mime_type("application/octet-stream"),
+        )
+        .await
+        .expect("stage external write");
+    assert!(
+        fs.stat(&p("/atomic"))
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "staged namespace must remain invisible"
+    );
+    let committed = session.commit().await.expect("commit staging");
+    assert_eq!(committed.operations.len(), 2);
+    assert_eq!(
+        session.commit().await.expect("replay staging commit"),
+        committed
+    );
+    assert_eq!(
+        fs.read(&p("/atomic/blob.bin"))
+            .await
+            .expect("read committed staged bytes")
+            .data,
+        Bytes::from_static(b"external staged bytes")
+    );
+
+    fs.write(
+        &p("/cas.txt"),
+        Bytes::from_static(b"base"),
+        WriteOpts::new().with_mime_type("text/plain"),
+    )
+    .await
+    .expect("create CAS fixture");
+    let rollback = fs.stage(ttl, None).await.expect("begin rollback session");
+    rollback
+        .mkdir(&p("/must-not-publish"), false)
+        .await
+        .expect("stage rollback mkdir");
+    rollback
+        .edit(&p("/cas.txt"), "base", "staged", WriteOpts::new())
+        .await
+        .expect("stage CAS edit");
+    fs.write(
+        &p("/cas.txt"),
+        Bytes::from_static(b"concurrent"),
+        WriteOpts::new().with_mime_type("text/plain"),
+    )
+    .await
+    .expect("advance CAS fixture");
+    let conflict = rollback
+        .commit()
+        .await
+        .expect_err("stale staged edit must roll back the whole session");
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+    assert!(
+        fs.stat(&p("/must-not-publish"))
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound)
+    );
+    assert_eq!(
+        fs.read(&p("/cas.txt")).await.expect("read CAS winner").data,
+        Bytes::from_static(b"concurrent")
+    );
+    rollback
+        .abort()
+        .await
+        .expect("abort failed staging session");
+}
+
+async fn prepare_borrowed_object(fs: &WorkspaceFs, storage: &MemoryAdapter) -> &'static str {
+    let borrowed_key = "imports/existing.bin";
+    let borrowed = Bytes::from_static(b"borrowed bytes");
+    storage
+        .put(borrowed_key, borrowed.clone(), "application/octet-stream")
+        .await
+        .expect("put borrowed fixture");
+    fs.adopt(
+        &p("/borrowed.bin"),
+        borrowed_key,
+        AdoptMode::Verify,
+        WriteOpts::new().with_mime_type("application/octet-stream"),
+    )
+    .await
+    .expect("verify and adopt object");
+    assert_eq!(
+        fs.read(&p("/borrowed.bin"))
+            .await
+            .expect("read adopted object")
+            .data,
+        borrowed
+    );
+    let reserved = fs
+        .adopt(
+            &p("/reserved.bin"),
+            &format!("content/{}", "a".repeat(64)),
+            AdoptMode::Declare {
+                sha256: "a".repeat(64),
+                size_bytes: 1,
+            },
+            WriteOpts::new(),
+        )
+        .await
+        .expect_err("reserved managed prefixes cannot be adopted");
+    assert_eq!(reserved.code, ErrorCode::InvalidInput);
+    borrowed_key
+}
+
+#[tokio::test]
+async fn l1_adopt_and_gc_preserve_owned_and_borrowed_references() {
+    let (fs, _url, storage) = fresh_fixture(1).await;
+    let borrowed_key = prepare_borrowed_object(&fs, &storage).await;
+    fs.write(
+        &p("/managed.bin"),
+        Bytes::from_static(b"managed bytes"),
+        WriteOpts::new().with_mime_type("application/octet-stream"),
+    )
+    .await
+    .expect("write managed fixture");
+    let staged = fs
+        .stage(std::time::Duration::from_mins(5), None)
+        .await
+        .expect("begin protected staging session");
+    staged
+        .write(
+            &p("/pending.bin"),
+            Bytes::from_static(b"pending bytes"),
+            WriteOpts::new().with_mime_type("application/octet-stream"),
+        )
+        .await
+        .expect("stage protected object");
+    let orphan_key = format!("content/{}", sha256(b"orphan bytes"));
+    storage
+        .put(
+            &orphan_key,
+            Bytes::from_static(b"orphan bytes"),
+            "application/octet-stream",
+        )
+        .await
+        .expect("put orphan fixture");
+
+    let options = GcOptions::new(
+        std::time::Duration::from_nanos(1),
+        NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN),
+        true,
+    )
+    .expect("valid dry-run options");
+    let dry_run = fs.gc_orphans(options).await.expect("dry-run GC");
+    assert!(dry_run.would_delete_keys.contains(&orphan_key));
+    assert!(dry_run.protected_objects >= 2);
+    storage
+        .head(&orphan_key)
+        .await
+        .expect("dry run preserves orphan");
+
+    let options = GcOptions::new(
+        std::time::Duration::from_nanos(1),
+        NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN),
+        false,
+    )
+    .expect("valid execute options");
+    let report = fs.gc_orphans(options).await.expect("execute GC");
+    assert!(report.deleted_keys.contains(&orphan_key));
+    assert_eq!(
+        storage
+            .head(&orphan_key)
+            .await
+            .expect_err("orphan must be deleted")
+            .code,
+        ErrorCode::NotFound
+    );
+    storage
+        .head(borrowed_key)
+        .await
+        .expect("borrowed key must remain outside managed GC prefixes");
+    fs.read(&p("/managed.bin"))
+        .await
+        .expect("committed managed object must remain readable");
+    staged
+        .abort()
+        .await
+        .expect("abort protected staging session");
+}
+
+#[tokio::test]
+async fn l1_browser_upload_requires_presign_put_capability() {
+    let fs = fresh().await;
+    let error = fs
+        .request_upload(
+            &p("/upload.bin"),
+            &sha256(b"upload"),
+            6,
+            "application/octet-stream",
+            std::time::Duration::from_mins(5),
+            WriteOpts::new(),
+        )
+        .await
+        .expect_err("memory storage cannot presign PUT");
+    assert_eq!(error.code, ErrorCode::Unsupported);
 }
 
 #[tokio::test]

@@ -1,12 +1,14 @@
 //! L1 语义接口：`WorkspaceFs` —— agent 与应用的主力 API（anchor spec §8）。
 //!
 //! 组合 `DbAdapter` + `StorageAdapter` 两个 port，对外暴露语义化方法
-//! （read/write/mkdir/move/remove/restore/list/find/grep/stat/read_url/log/undo），
+//! （read/write/mkdir/move/remove/restore/list/find/grep/stat/read_url/log/undo，以及 P2 的
+//! staging/upload/adopt/GC lifecycle），
 //! 内部经 [`crate::ops`] 编排 inline/external 分流、hash 先行写一致性、
 //! 幂等与审计。
 //!
-//! `with_tx` 是「同事务域」（§1 差异化第 1 条）的门面：返回的 [`ScopedFs`]
-//! 与 `WorkspaceFs` 同形，所有写 op 落在宿主事务里。
+//! `with_tx` 是「同事务域」（§1 差异化第 1 条）的单 op 门面：返回的 [`ScopedFs`]
+//! 把树与 revision 写入宿主事务；跨多次 DB/object-store 步骤的 lifecycle API 只由
+//! `WorkspaceFs` 提供。
 
 use std::{sync::Arc, time::Duration};
 
@@ -18,7 +20,10 @@ use crate::{
     ops,
     path::WorkspacePath,
     ports::{DbAdapter, StorageAdapter},
-    types::{Actor, DbReadCtx, GrepHit, Node, NodeEntry, OpCtx, OpEntry, Revision},
+    types::{
+        Actor, ContentOwnership, DbReadCtx, GrepHit, IntegrityStatus, Node, NodeEntry, OpCtx,
+        OpEntry, Revision,
+    },
 };
 
 /// 写选项。
@@ -88,11 +93,16 @@ pub struct NodeStat {
     pub mime_type: String,
     /// 当前 revision 的 id（CAS 用；目录为 None）。
     pub current_revision_id: Option<Uuid>,
+    /// 当前 revision 的完整性证明级别（目录为 None）。
+    pub integrity_status: Option<IntegrityStatus>,
+    /// 当前 revision 的对象所有权（目录为 None）。
+    pub content_ownership: Option<ContentOwnership>,
 }
 
 /// workspace 文件系统（L1 主力 API）。
 ///
 /// 构造见 [`WorkspaceFs::new`]；所有方法全异步、错误结构化（[`FsError`]）。
+#[derive(Clone)]
 pub struct WorkspaceFs {
     pub(crate) db: Arc<dyn DbAdapter>,
     pub(crate) storage: Arc<dyn StorageAdapter>,
@@ -128,6 +138,12 @@ impl WorkspaceFs {
             actor,
             inline_threshold,
         }
+    }
+
+    /// Workspace boundary enforced by every operation on this facade.
+    #[must_use]
+    pub fn workspace_id(&self) -> Uuid {
+        self.ws
     }
 
     /// 加入宿主事务（同事务域，§1 差异化第 1 条）。
@@ -197,7 +213,7 @@ impl WorkspaceFs {
         self.write(path, updated, opts).await
     }
 
-    async fn prepare_edit(
+    pub(crate) async fn prepare_edit(
         &self,
         path: &WorkspacePath,
         old: &str,
@@ -246,9 +262,16 @@ impl WorkspaceFs {
             .with_hint("include more surrounding context to disambiguate"));
         }
         let updated = text.replacen(old, new, 1);
-        if opts.base_revision_id.is_none() {
-            opts.base_revision_id = Some(base_revision);
+        if opts
+            .base_revision_id
+            .is_some_and(|requested| requested != base_revision)
+        {
+            return Err(FsError::conflict(
+                path.as_str(),
+                "requested edit base_revision_id is not the observed current revision",
+            ));
         }
+        opts.base_revision_id = Some(base_revision);
         if opts.mime_type.is_none() {
             opts.mime_type = Some(content.mime_type);
         }
@@ -345,6 +368,7 @@ impl ScopedFs<'_> {
         OpCtx {
             actor: self.fs.actor.clone(),
             idempotency_key: None,
+            semantic_fingerprint: None,
             tx: Some(&mut *self.tx),
         }
     }

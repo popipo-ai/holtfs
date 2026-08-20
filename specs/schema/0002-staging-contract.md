@@ -19,7 +19,7 @@ Status: Implemented · Version: 2 · Last updated: 2026-08-20
 3. 同一 session 的 `ordinal` 唯一；`op_id` 全局唯一。相同 `op_id` + 相同指纹是重放，不同指纹返回 `idempotency_conflict`。
 4. `staged_ops.payload` 必须能反序列化为公开 `StagedOp`；adapter 在写入和读取两端验证。external write 的 `content_key` 冗余列必须与 payload 一致，供 GC 做参数化引用检查。
 5. upload 只能 `pending → committed` 或 `pending → aborted`；finalize 必须逐字节计算 SHA-256 与 size，并与申请时声明值相等，之后才可提交 revision。
-6. `object_leases` 只保护对象，不代表文件可见性。GC 必须把未过期 lease、open staged op、pending upload 与 committed revision 都视为引用。
+6. `object_leases` 只保护对象，不代表文件可见性。GC 必须把未过期 lease、未过期 open staged op、未过期 pending upload 与 committed revision 都视为引用；deadline 之后即使清理状态转换尚未执行，也不得永久阻挡孤儿回收。
 7. `revision_metadata.integrity_status = declared` 表示 hash 由 adopt 调用方声明、仅用 HEAD 验证 size；`verified` 表示 HoltFS 已逐字节计算。`content_ownership = borrowed` 的对象永不由 HoltFS GC 删除。
 8. 缺少 `revision_metadata` 行只允许作为 v1 兼容读取，解释为 `verified + managed`；v2 migration 必须为既有 revision 回填显式行。
 9. `content/` 与 `staging/` 是 HoltFS 管理前缀。adopt 必须拒绝这两个前缀，避免 borrowed/managed 所有权歧义。
@@ -224,7 +224,7 @@ VALUES (2, strftime('%Y-%m-%dT%H:%M:%fZ','now'), '$CHECKSUM$');
 
 ### 4.3 Object GC
 
-GC 只扫描 `content/` 与 `staging/`；从不枚举或删除 borrowed adopt key。候选对象必须同时满足：last_modified 早于 grace cutoff；不被 committed revision、open staged op、pending upload 或未过期 object lease 引用。引用查询按固定小批次参数化绑定；删除失败逐项记录并继续，不静默吞掉。
+GC 只扫描 `content/` 与 `staging/`；从不枚举或删除 borrowed adopt key。候选对象必须同时满足：last_modified 早于 grace cutoff；不被 committed revision、未过期 open staged op、未过期 pending upload 或未过期 object lease 引用。引用查询按固定小批次参数化绑定；删除失败逐项记录并继续，不静默吞掉。
 
 ## 5. 版本规则
 

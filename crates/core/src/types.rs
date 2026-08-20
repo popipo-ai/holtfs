@@ -12,7 +12,8 @@ use std::{any::Any, fmt};
 use chrono::{DateTime, Utc};
 pub use objects::{
     AdoptMode, ContentDigest, ContentOwnership, GcFailure, GcOptions, GcReport, IntegrityStatus,
-    NewUpload, ObjectInfo, ObjectLease, UploadCommit, UploadRequest, UploadStatus, UploadTicket,
+    MAX_REFERENCE_KEY_BATCH, NewUpload, ObjectInfo, ObjectLease, UploadCommit, UploadRequest,
+    UploadStatus, UploadTicket,
 };
 use serde::{Deserialize, Serialize};
 pub use staging::{
@@ -835,6 +836,15 @@ impl fmt::Display for Actor {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct SemanticFingerprint(String);
+
+impl SemanticFingerprint {
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+}
+
 /// 操作上下文：每一次写操作穿过全部层时携带的身份与幂等信息。
 ///
 /// `tx` 字段是「同事务域」的实现机制（spike-external-transaction-handle）：
@@ -846,6 +856,10 @@ pub struct OpCtx<'t> {
     pub actor: Actor,
     /// 调用方幂等键；`Some` 时同键重放返回首次结果、异指纹报 `idempotency_conflict`。
     pub idempotency_key: Option<String>,
+    /// Core-orchestrated semantic fingerprint used when one L1 operation may dispatch to
+    /// different adapter primitives across retries (for example create-then-overwrite).
+    /// Low-level callers normally leave this as `None`.
+    pub(crate) semantic_fingerprint: Option<SemanticFingerprint>,
     /// 宿主事务句柄（解引用后的方言连接）。
     pub tx: Option<&'t mut (dyn Any + Send)>,
 }
@@ -855,6 +869,13 @@ impl fmt::Debug for OpCtx<'_> {
         f.debug_struct("OpCtx")
             .field("actor", &self.actor)
             .field("idempotency_key", &self.idempotency_key)
+            .field(
+                "semantic_fingerprint",
+                &self
+                    .semantic_fingerprint
+                    .as_ref()
+                    .map(|_| "<core semantic fingerprint>"),
+            )
             .field("tx", &self.tx.as_ref().map(|_| "<host tx>"))
             .finish()
     }
@@ -867,6 +888,7 @@ impl<'t> OpCtx<'t> {
         Self {
             actor,
             idempotency_key: None,
+            semantic_fingerprint: None,
             tx: None,
         }
     }
@@ -878,12 +900,22 @@ impl<'t> OpCtx<'t> {
         self
     }
 
+    /// Core-generated fingerprint for adapter idempotency checks.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn semantic_fingerprint(&self) -> Option<&str> {
+        self.semantic_fingerprint
+            .as_ref()
+            .map(|fingerprint| fingerprint.0.as_str())
+    }
+
     /// 加入宿主事务的上下文。`tx` 必须是解引用后的方言连接（`&mut *tx`）。
     #[must_use]
     pub fn in_host_tx(actor: Actor, tx: &'t mut (dyn Any + Send)) -> Self {
         Self {
             actor,
             idempotency_key: None,
+            semantic_fingerprint: None,
             tx: Some(tx),
         }
     }

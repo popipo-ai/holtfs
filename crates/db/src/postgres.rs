@@ -881,14 +881,19 @@ impl DbAdapter for PostgresAdapter {
         let revision_fp = rev
             .as_ref()
             .map_or_else(|| "none".to_string(), NewRevision::request_fingerprint);
-        let fp = fingerprint(&[
-            ("op", "create"),
-            ("ws", &ws.to_string()),
-            ("parent", &parent.map(|p| p.to_string()).unwrap_or_default()),
-            ("name", name),
-            ("kind", kind.as_str()),
-            ("revision", &revision_fp),
-        ]);
+        let fp = ctx.semantic_fingerprint().map_or_else(
+            || {
+                fingerprint(&[
+                    ("op", "create"),
+                    ("ws", &ws.to_string()),
+                    ("parent", &parent.map(|p| p.to_string()).unwrap_or_default()),
+                    ("name", name),
+                    ("kind", kind.as_str()),
+                    ("revision", &revision_fp),
+                ])
+            },
+            str::to_string,
+        );
         let nodes = self.t("nodes");
         let revisions = self.t("revisions");
         let metadata = self.t("revision_metadata");
@@ -1026,11 +1031,16 @@ impl DbAdapter for PostgresAdapter {
     ) -> Result<Revision, FsError> {
         rev.validate_committed()?;
         let revision_fp = rev.request_fingerprint();
-        let fp = fingerprint(&[
-            ("op", rev.operation.as_str()),
-            ("node", &node.to_string()),
-            ("revision", &revision_fp),
-        ]);
+        let fp = ctx.semantic_fingerprint().map_or_else(
+            || {
+                fingerprint(&[
+                    ("op", rev.operation.as_str()),
+                    ("node", &node.to_string()),
+                    ("revision", &revision_fp),
+                ])
+            },
+            str::to_string,
+        );
         let nodes = self.t("nodes");
         let revisions = self.t("revisions");
         let metadata = self.t("revision_metadata");
@@ -1459,23 +1469,14 @@ impl DbAdapter for PostgresAdapter {
     async fn begin_staging(
         &self,
         ws: Uuid,
-        expires_at: chrono::DateTime<chrono::Utc>,
+        ttl: std::time::Duration,
         ctx: OpCtx<'_>,
     ) -> Result<StagingSessionInfo, FsError> {
-        if expires_at <= chrono::Utc::now() {
-            return Err(FsError::new(
-                ErrorCode::InvalidInput,
-                "staging expiry must be in the future",
-            ));
-        }
-        let request_fingerprint = serde_json::json!({
-            "expires_at": expires_at,
-            "workspace": ws,
-        })
-        .to_string();
         let table = self.t("staging_sessions");
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
         lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
+        let (created_at, expires_at, request_fingerprint) =
+            crate::staging::staging_window(ws, ttl)?;
         if let Some(key) = ctx.idempotency_key.as_deref() {
             if let Some(row) = sqlx::query(&format!(
                 "SELECT * FROM {table} WHERE workspace_id=$1 AND idempotency_key=$2 FOR UPDATE"
@@ -1497,8 +1498,10 @@ impl DbAdapter for PostgresAdapter {
         let id = Uuid::now_v7();
         let row = sqlx::query(&format!(
             "INSERT INTO {table}
-             (id,workspace_id,status,actor,idempotency_key,request_fingerprint,expires_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *"
+             \
+             (id,workspace_id,status,actor,idempotency_key,request_fingerprint,expires_at,\
+             created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *"
         ))
         .bind(id)
         .bind(ws)
@@ -1507,6 +1510,7 @@ impl DbAdapter for PostgresAdapter {
         .bind(ctx.idempotency_key.as_deref())
         .bind(&request_fingerprint)
         .bind(expires_at)
+        .bind(created_at)
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| map_db_err("begin staging", &error))?;
@@ -2111,12 +2115,12 @@ impl DbAdapter for PostgresAdapter {
         now: chrono::DateTime<chrono::Utc>,
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<String>, FsError> {
-        if keys.len() > crate::staging::MAX_REFERENCE_KEY_BATCH {
+        if keys.len() > holtfs_core::MAX_REFERENCE_KEY_BATCH {
             return Err(FsError::new(
                 ErrorCode::InvalidInput,
                 format!(
                     "object reference batch exceeds {} keys",
-                    crate::staging::MAX_REFERENCE_KEY_BATCH
+                    holtfs_core::MAX_REFERENCE_KEY_BATCH
                 ),
             ));
         }
@@ -2134,15 +2138,23 @@ impl DbAdapter for PostgresAdapter {
                      WHERE r.status='committed' AND r.content_key=c.key)
              OR EXISTS (SELECT 1 FROM {} o
                         JOIN {} s ON s.id=o.session_id
-                        WHERE s.status='open' AND o.content_key=c.key)
-             OR EXISTS (SELECT 1 FROM {} u
-                        WHERE u.status='pending' AND u.staging_key=c.key)
-             OR EXISTS (SELECT 1 FROM {} l
-                        WHERE l.content_key=c.key AND l.expires_at > ",
+                        WHERE s.status='open' AND s.expires_at > ",
             self.t("revisions"),
             self.t("staged_ops"),
             self.t("staging_sessions"),
+        ));
+        query.push_bind(now);
+        query.push(format!(
+            " AND o.content_key=c.key)
+             OR EXISTS (SELECT 1 FROM {} u
+                        WHERE u.status='pending' AND u.expires_at > ",
             self.t("upload_requests"),
+        ));
+        query.push_bind(now);
+        query.push(format!(
+            " AND u.staging_key=c.key)
+             OR EXISTS (SELECT 1 FROM {} l
+                        WHERE l.content_key=c.key AND l.expires_at > ",
             self.t("object_leases"),
         ));
         query.push_bind(now);

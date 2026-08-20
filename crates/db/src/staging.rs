@@ -4,7 +4,7 @@
 //! one validated staged operation into the existing P1 semantic write methods while reusing the
 //! adapter's outer transaction through `OpCtx.tx`.
 
-use std::any::Any;
+use std::{any::Any, time::Duration};
 
 use holtfs_core::{
     Actor, DbAdapter, DbReadCtx, ErrorCode, FsError, NewRevision, Node, NodeKind, OpCtx, OpKind,
@@ -12,7 +12,46 @@ use holtfs_core::{
 };
 use uuid::Uuid;
 
-pub(crate) const MAX_REFERENCE_KEY_BATCH: usize = 256;
+pub(crate) fn staging_window(
+    workspace_id: Uuid,
+    ttl: Duration,
+) -> Result<
+    (
+        chrono::DateTime<chrono::Utc>,
+        chrono::DateTime<chrono::Utc>,
+        String,
+    ),
+    FsError,
+> {
+    if ttl.is_zero() {
+        return Err(
+            FsError::new(ErrorCode::InvalidInput, "staging TTL must be non-zero")
+                .with_constraint("staging_ttl"),
+        );
+    }
+    let delta = chrono::TimeDelta::from_std(ttl).map_err(|_| {
+        FsError::new(
+            ErrorCode::InvalidInput,
+            "staging TTL exceeds the supported timestamp range",
+        )
+        .with_constraint("staging_ttl")
+    })?;
+    let created_at = chrono::Utc::now();
+    let expires_at = created_at.checked_add_signed(delta).ok_or_else(|| {
+        FsError::new(
+            ErrorCode::InvalidInput,
+            "staging TTL overflows the supported timestamp range",
+        )
+        .with_constraint("staging_ttl")
+    })?;
+    let request_fingerprint = serde_json::json!({
+        "ttl_nanos": ttl.subsec_nanos(),
+        "ttl_secs": ttl.as_secs(),
+        "workspace": workspace_id,
+    })
+    .to_string();
+    Ok((created_at, expires_at, request_fingerprint))
+}
 
 pub(crate) fn same_database_timestamp(
     left: chrono::DateTime<chrono::Utc>,

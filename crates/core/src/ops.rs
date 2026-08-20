@@ -21,10 +21,12 @@ use crate::{
     path::WorkspacePath,
     ports::{ByteStream, DbAdapter, StorageAdapter},
     types::{
-        Actor, ContentDigest, DbReadCtx, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpCtx,
-        OpEntry, OpFilter, Revision, RevisionContent, RevisionStatus,
+        Actor, ContentDigest, DbReadCtx, GrepHit, NewRevision, Node, NodeEntry, NodeKind,
+        ObjectLease, OpCtx, OpEntry, OpFilter, Revision, RevisionContent, RevisionStatus,
     },
 };
+
+pub(crate) const DEFAULT_OBJECT_LEASE_TTL: std::time::Duration = std::time::Duration::from_mins(5);
 
 /// sha256 hex（内容寻址 key 的来源）。
 fn sha256_hex(data: &[u8]) -> String {
@@ -88,12 +90,12 @@ pub async fn digest_stream(
     Ok(ContentDigest::new(sha256, size_bytes))
 }
 
-enum WriteTarget {
+pub(crate) enum WriteTarget {
     Existing(Node),
     New { parent: Option<Uuid>, name: String },
 }
 
-async fn resolve_write_target(
+pub(crate) async fn resolve_write_target(
     db: &dyn DbAdapter,
     ws: Uuid,
     path: &WorkspacePath,
@@ -135,6 +137,108 @@ async fn resolve_write_target(
             })
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Build a validated committed revision without performing storage or database I/O.
+///
+/// Keeping content classification in one helper makes direct writes and staged writes share the
+/// exact same inline/external, digest, MIME, and size semantics.
+pub(crate) fn prepare_write_revision(
+    path: &WorkspacePath,
+    content: &Bytes,
+    opts: &WriteOpts,
+    inline_threshold: u64,
+) -> Result<NewRevision, FsError> {
+    if path.is_root() {
+        return Err(FsError::new(
+            ErrorCode::InvalidPath,
+            "the workspace root cannot be written as a file",
+        )
+        .with_path(path.as_str()));
+    }
+    let hash = sha256_hex(content);
+    let mime = opts.mime_type.clone().unwrap_or_else(|| guess_mime(path));
+    let size = i64::try_from(content.len()).map_err(|_| {
+        FsError::new(
+            ErrorCode::InvalidInput,
+            "content size exceeds the supported i64 range",
+        )
+    })?;
+    let content_size = u64::try_from(content.len()).map_err(|_| {
+        FsError::new(
+            ErrorCode::InvalidInput,
+            "content size exceeds the supported u64 range",
+        )
+    })?;
+    let is_text =
+        mime.starts_with("text/") || mime == "application/json" || mime == "application/xml";
+    let revision_content = if is_text && content_size <= inline_threshold {
+        RevisionContent::Inline {
+            text: String::from_utf8(content.to_vec()).map_err(|_| {
+                FsError::new(
+                    ErrorCode::InvalidInput,
+                    format!("{path} is not valid UTF-8"),
+                )
+            })?,
+        }
+    } else {
+        RevisionContent::External {
+            content_key: format!("content/{hash}"),
+        }
+    };
+    let revision = NewRevision::new(
+        opts.base_revision_id,
+        revision_content,
+        hash,
+        size,
+        mime,
+        RevisionStatus::Committed,
+    );
+    revision.validate_committed()?;
+    Ok(revision)
+}
+
+/// Persist a prepared revision at a previously resolved file target.
+pub(crate) async fn apply_write_target(
+    db: &dyn DbAdapter,
+    ws: Uuid,
+    target: WriteTarget,
+    mut revision: NewRevision,
+    ctx: OpCtx<'_>,
+) -> Result<Node, FsError> {
+    match target {
+        WriteTarget::Existing(mut node) => {
+            let committed = db.write_revision(node.id, revision, ctx).await?;
+            node.current_revision_id = Some(committed.id);
+            Ok(node)
+        }
+        WriteTarget::New { parent, name } => {
+            revision.base_revision_id = None;
+            db.create_node(ws, parent, &name, NodeKind::File, Some(revision), ctx)
+                .await
+        }
+    }
+}
+
+/// Give an L1 file write one identity even when the first call creates a node and a replay sees an
+/// existing node and dispatches to `write_revision`.
+pub(crate) fn configure_file_write_idempotency(
+    ctx: &mut OpCtx<'_>,
+    ws: Uuid,
+    path: &WorkspacePath,
+    revision: &NewRevision,
+) {
+    if ctx.idempotency_key.is_some() && ctx.semantic_fingerprint.is_none() {
+        ctx.semantic_fingerprint = Some(crate::types::SemanticFingerprint::new(
+            serde_json::json!({
+                "operation": "write_at_path",
+                "path": path,
+                "revision": revision.request_fingerprint(),
+                "workspace": ws,
+            })
+            .to_string(),
+        ));
     }
 }
 
@@ -230,13 +334,7 @@ pub async fn write(
     inline_threshold: u64,
     host_tx: Option<OpCtx<'_>>,
 ) -> Result<Node, FsError> {
-    if path.is_root() {
-        return Err(FsError::new(
-            ErrorCode::InvalidPath,
-            "the workspace root cannot be written as a file",
-        )
-        .with_path(path.as_str()));
-    }
+    let joins_host_transaction = host_tx.is_some();
     let mut ctx = host_tx.unwrap_or_else(|| {
         let mut c = OpCtx::autonomous(actor.clone());
         if let Some(k) = opts.idempotency_key.clone() {
@@ -248,63 +346,63 @@ pub async fn write(
         ctx.idempotency_key.clone_from(&opts.idempotency_key);
     }
 
-    let hash = sha256_hex(&content);
-    let mime = opts.mime_type.clone().unwrap_or_else(|| guess_mime(path));
-    let size = i64::try_from(content.len()).map_err(|_| {
-        FsError::new(
-            ErrorCode::InvalidInput,
-            "content size exceeds the supported i64 range",
-        )
-    })?;
+    let revision = prepare_write_revision(path, &content, &opts, inline_threshold)?;
+    configure_file_write_idempotency(&mut ctx, ws, path, &revision);
 
     // 先完成纯 DB 边界校验，避免目标路径本身非法时仍向外部存储写入孤儿对象。
     let target = resolve_write_target(db, ws, path, &mut ctx).await?;
 
-    // inline/external 分流
-    let is_text =
-        mime.starts_with("text/") || mime == "application/json" || mime == "application/xml";
-    let rev_content = if is_text && (content.len() as u64) <= inline_threshold {
-        RevisionContent::Inline {
-            text: String::from_utf8(content.to_vec()).map_err(|_| {
-                FsError::new(
-                    ErrorCode::InvalidInput,
-                    format!("{path} is not valid UTF-8"),
-                )
-            })?,
-        }
-    } else {
+    let lease_id = if let RevisionContent::External { content_key } = &revision.content {
+        let lease_id = Uuid::new_v4();
+        let created_at = chrono::Utc::now();
+        let expires_at = object_lease_deadline(created_at)?;
+        let lease = ObjectLease::new(lease_id, ws, content_key.clone(), expires_at, created_at);
+        let lease_context = match ctx.tx.as_deref_mut() {
+            Some(tx) => OpCtx::in_host_tx(actor.clone(), tx),
+            None => OpCtx::autonomous(actor.clone()),
+        };
+        db.acquire_object_lease(lease, lease_context).await?;
         // hash 先行：先写终态 key（对象级原子、重复写幂等），再提交 DB。
-        let key = format!("content/{hash}");
-        storage.put(&key, content.clone(), &mime).await?;
-        RevisionContent::External { content_key: key }
+        storage
+            .put(content_key, content, &revision.mime_type)
+            .await?;
+        Some(lease_id)
+    } else {
+        None
     };
-
-    match target {
-        WriteTarget::Existing(node) => {
-            let rev = NewRevision::new(
-                opts.base_revision_id,
-                rev_content,
-                hash,
-                size,
-                mime,
-                RevisionStatus::Committed,
-            );
-            db.write_revision(node.id, rev, ctx).await?;
-            Ok(node)
-        }
-        WriteTarget::New { parent, name } => {
-            let rev = NewRevision::new(
-                None,
-                rev_content,
-                hash,
-                size,
-                mime,
-                RevisionStatus::Committed,
-            );
-            db.create_node(ws, parent, &name, NodeKind::File, Some(rev), ctx)
+    let result = apply_write_target(db, ws, target, revision, ctx).await;
+    if result.is_ok() && !joins_host_transaction {
+        if let Some(lease_id) = lease_id {
+            if let Err(error) = db
+                .release_object_lease(lease_id, OpCtx::autonomous(actor.clone()))
                 .await
+            {
+                tracing::warn!(
+                    lease_id = %lease_id,
+                    error_code = %error.code,
+                    "failed to release committed write lease; expiry will converge it"
+                );
+            }
         }
     }
+    result
+}
+
+pub(crate) fn object_lease_deadline(
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>, FsError> {
+    let delta = chrono::TimeDelta::from_std(DEFAULT_OBJECT_LEASE_TTL).map_err(|_| {
+        FsError::new(
+            ErrorCode::Internal,
+            "default object lease TTL exceeds the supported timestamp range",
+        )
+    })?;
+    created_at.checked_add_signed(delta).ok_or_else(|| {
+        FsError::new(
+            ErrorCode::Internal,
+            "default object lease TTL overflows the supported timestamp range",
+        )
+    })
 }
 
 /// 建目录。`parents=false` 且父不存在返回 not_found。
@@ -408,6 +506,7 @@ fn ctx_for<'a>(ctx: &'a mut OpCtx<'_>) -> OpCtx<'a> {
     OpCtx {
         actor: ctx.actor.clone(),
         idempotency_key: ctx.idempotency_key.clone(),
+        semantic_fingerprint: ctx.semantic_fingerprint.clone(),
         tx: ctx.tx.as_deref_mut(),
     }
 }
@@ -583,15 +682,17 @@ pub async fn stat(
     mut read_ctx: DbReadCtx<'_>,
 ) -> Result<NodeStat, FsError> {
     let node = db.resolve_path(ws, path, read_ctx.reborrow()).await?;
-    let (size, mime, rev_id) = if node.kind == NodeKind::File {
+    let (size, mime, rev_id, integrity, ownership) = if node.kind == NodeKind::File {
         let revision = db.read_current(node.id, read_ctx).await?;
         (
             revision.size_bytes,
             revision.mime_type.clone(),
             Some(revision.id),
+            Some(revision.integrity_status),
+            Some(revision.content_ownership),
         )
     } else {
-        (0, String::new(), None)
+        (0, String::new(), None, None, None)
     };
     Ok(NodeStat {
         node,
@@ -599,6 +700,8 @@ pub async fn stat(
         size_bytes: size,
         mime_type: mime,
         current_revision_id: rev_id,
+        integrity_status: integrity,
+        content_ownership: ownership,
     })
 }
 
@@ -673,7 +776,7 @@ pub async fn undo(
 }
 
 /// 猜测 MIME（按扩展名的最小表）。
-fn guess_mime(path: &WorkspacePath) -> String {
+pub(crate) fn guess_mime(path: &WorkspacePath) -> String {
     match path.name().and_then(|n| n.rsplit('.').next()) {
         Some("md") => "text/markdown",
         Some("txt") => "text/plain",

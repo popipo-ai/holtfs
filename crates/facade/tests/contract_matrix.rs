@@ -18,10 +18,10 @@ use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
 use futures::TryStreamExt as _;
 use holtfs_core::{
-    Actor, ByteStream, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, IntegrityStatus,
-    NewRevision, NewUpload, NodeKind, ObjectLease, OpCtx, OpFilter, OpKind, RevisionContent,
-    RevisionStatus, S3Config, StagedOp, StagingStatus, StorageAdapter, UploadStatus, WorkspaceFs,
-    WorkspacePath, WriteOpts,
+    Actor, AdoptMode, ByteStream, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, GcOptions,
+    IntegrityStatus, NewRevision, NewUpload, NodeKind, ObjectLease, OpCtx, OpFilter, OpKind,
+    RevisionContent, RevisionStatus, S3Config, StagedOp, StagingStatus, StorageAdapter,
+    UploadStatus, WorkspaceFs, WorkspacePath, WriteOpts,
 };
 use holtfs_db::{PostgresAdapter, SqliteAdapter};
 use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
@@ -1140,19 +1140,26 @@ async fn append_staged_lifecycle(db: &dyn DbAdapter, session: Uuid) -> Result<()
 
 async fn db_v2_staging_commit_contract(db: &dyn DbAdapter) -> Result<()> {
     let workspace = Uuid::new_v4();
-    let expiry = chrono::Utc::now() + chrono::Duration::minutes(5);
+    let ttl = Duration::from_mins(5);
     let staging_ctx = || op_ctx().with_idempotency_key("v2-staging-session");
     let session = db
-        .begin_staging(workspace, expiry, staging_ctx())
+        .begin_staging(workspace, ttl, staging_ctx())
         .await
         .context("begin staging session")?;
     let replayed_session = db
-        .begin_staging(workspace, expiry, staging_ctx())
+        .begin_staging(workspace, ttl, staging_ctx())
         .await
         .context("replay staging session")?;
     ensure!(
         session == replayed_session,
         "staging begin replay changed result"
+    );
+    let changed_ttl = db
+        .begin_staging(workspace, Duration::from_mins(6), staging_ctx())
+        .await;
+    ensure!(
+        changed_ttl.is_err_and(|error| error.code == ErrorCode::IdempotencyConflict),
+        "staging begin accepted a changed TTL under the same idempotency key"
     );
 
     let mkdir_id = Uuid::new_v4();
@@ -1235,7 +1242,7 @@ async fn db_v2_staging_commit_contract(db: &dyn DbAdapter) -> Result<()> {
 
 async fn db_v2_staging_rollback_contract(db: &dyn DbAdapter) -> Result<()> {
     let workspace = Uuid::new_v4();
-    let expiry = chrono::Utc::now() + chrono::Duration::minutes(5);
+    let ttl = Duration::from_mins(5);
     let atomic_file = db
         .create_node(
             workspace,
@@ -1259,7 +1266,7 @@ async fn db_v2_staging_rollback_contract(db: &dyn DbAdapter) -> Result<()> {
     .await
     .context("advance atomic rollback fixture")?;
     let rollback_session = db
-        .begin_staging(workspace, expiry, op_ctx())
+        .begin_staging(workspace, ttl, op_ctx())
         .await
         .context("begin rollback staging session")?;
     db.append_staged(
@@ -1336,21 +1343,21 @@ async fn db_v2_staging_rollback_contract(db: &dyn DbAdapter) -> Result<()> {
 
 async fn db_v2_staging_expiry_contract(db: &dyn DbAdapter) -> Result<()> {
     let workspace = Uuid::new_v4();
-    let expiry = chrono::Utc::now() + chrono::Duration::minutes(5);
+    let ttl = Duration::from_mins(5);
     let expiring_session = db
-        .begin_staging(workspace, expiry, op_ctx())
+        .begin_staging(workspace, ttl, op_ctx())
         .await
         .context("begin expiring staging session")?;
     db.expire_staging(
         expiring_session.id,
-        expiry + chrono::Duration::seconds(1),
+        expiring_session.expires_at + chrono::Duration::seconds(1),
         op_ctx(),
     )
     .await
     .context("expire staging session")?;
     db.expire_staging(
         expiring_session.id,
-        expiry + chrono::Duration::seconds(2),
+        expiring_session.expires_at + chrono::Duration::seconds(2),
         op_ctx(),
     )
     .await
@@ -1547,14 +1554,48 @@ async fn db_v2_upload_mismatch_contract(db: &dyn DbAdapter) -> Result<()> {
     Ok(())
 }
 
+async fn assert_reference_expiry_contract(
+    db: &dyn DbAdapter,
+    candidates: &[String],
+    lease: &ObjectLease,
+    session_expires_at: chrono::DateTime<chrono::Utc>,
+    upload_expires_at: chrono::DateTime<chrono::Utc>,
+    committed_hash: &str,
+) -> Result<()> {
+    let after_lease_expiry = db
+        .referenced_object_keys(
+            candidates,
+            lease.expires_at + chrono::Duration::seconds(1),
+            DbReadCtx::autonomous(),
+        )
+        .await
+        .context("query protected keys after lease expiry")?;
+    ensure!(
+        !after_lease_expiry.contains(&lease.content_key),
+        "expired object lease still protected its key"
+    );
+    let after_request_expiry =
+        session_expires_at.max(upload_expires_at) + chrono::Duration::seconds(1);
+    let terminal_protected = db
+        .referenced_object_keys(candidates, after_request_expiry, DbReadCtx::autonomous())
+        .await
+        .context("query protected keys after request expiry")?;
+    ensure!(
+        terminal_protected == vec![format!("content/{committed_hash}")],
+        "expired staging/upload requests still protected keys: {terminal_protected:?}"
+    );
+    Ok(())
+}
+
 async fn db_v2_reference_contract(db: &dyn DbAdapter) -> Result<()> {
     let workspace = Uuid::new_v4();
     let expiry = chrono::Utc::now() + chrono::Duration::minutes(5);
+    let ttl = Duration::from_mins(5);
     let hash = "c".repeat(64);
     create_managed_reference(db, workspace, &hash).await?;
     let staged_hash = "d".repeat(64);
     let protected_session = db
-        .begin_staging(workspace, expiry, op_ctx())
+        .begin_staging(workspace, ttl, op_ctx())
         .await
         .context("begin GC-protected staging session")?;
     db.append_staged(
@@ -1622,18 +1663,15 @@ async fn db_v2_reference_contract(db: &dyn DbAdapter) -> Result<()> {
         protected == expected_protected,
         "reference query returned {protected:?}"
     );
-    let after_lease_expiry = db
-        .referenced_object_keys(
-            &candidates,
-            lease.expires_at + chrono::Duration::seconds(1),
-            DbReadCtx::autonomous(),
-        )
-        .await
-        .context("query protected keys after lease expiry")?;
-    ensure!(
-        !after_lease_expiry.contains(&lease.content_key),
-        "expired object lease still protected its key"
-    );
+    assert_reference_expiry_contract(
+        db,
+        &candidates,
+        &lease,
+        protected_session.expires_at,
+        pending_upload.expires_at,
+        &hash,
+    )
+    .await?;
     db.release_object_lease(lease.id, op_ctx())
         .await
         .context("release object lease")?;
@@ -1950,13 +1988,31 @@ async fn l1_external_contract(
     label: &str,
 ) -> Result<()> {
     let external_data = Bytes::from(vec![0xA5; 128]);
-    fs.write(
-        &path("/notes/blob.bin")?,
-        external_data.clone(),
-        WriteOpts::new().with_mime_type("application/octet-stream"),
-    )
-    .await
-    .context("L1 external write")?;
+    let opts = || {
+        WriteOpts::new()
+            .with_mime_type("application/octet-stream")
+            .with_idempotency_key(format!("l1-external-{label}"))
+    };
+    let created = fs
+        .write(&path("/notes/blob.bin")?, external_data.clone(), opts())
+        .await
+        .context("L1 external write")?;
+    let replayed = fs
+        .write(&path("/notes/blob.bin")?, external_data.clone(), opts())
+        .await
+        .context("L1 external write replay")?;
+    ensure!(
+        replayed.id == created.id && replayed.current_revision_id == created.current_revision_id,
+        "{label}: L1 write replay changed its result"
+    );
+    ensure!(
+        fs.log(Some(&path("/notes/blob.bin")?), 10)
+            .await
+            .context("L1 external write replay log")?
+            .len()
+            == 1,
+        "{label}: L1 write replay appended another operation"
+    );
     let external = fs
         .read(&path("/notes/blob.bin")?)
         .await
@@ -2037,15 +2093,404 @@ async fn l1_error_contract(fs: &WorkspaceFs, label: &str) -> Result<()> {
     Ok(())
 }
 
+async fn send_presigned_upload(ticket: &holtfs_core::UploadTicket, body: Bytes) -> Result<()> {
+    let mut request = reqwest::Client::new().put(&ticket.url).body(body);
+    for (name, value) in &ticket.headers {
+        request = request.header(name, value);
+    }
+    let response = request.send().await.context("send presigned upload")?;
+    ensure!(
+        response.status().is_success(),
+        "presigned upload returned {}",
+        response.status()
+    );
+    Ok(())
+}
+
+async fn l1_staging_contract(fs: &WorkspaceFs, label: &str) -> Result<()> {
+    let ttl = Duration::from_mins(5);
+    let idempotency_key = format!("l1-stage-{label}");
+    let session = fs
+        .stage(ttl, Some(&idempotency_key))
+        .await
+        .context("L1 begin staging")?;
+    let replay = fs
+        .stage(ttl, Some(&idempotency_key))
+        .await
+        .context("L1 replay staging begin")?;
+    ensure!(
+        replay.id() == session.id(),
+        "{label}: L1 staging begin did not replay"
+    );
+    session
+        .mkdir(&path("/p2-atomic")?, false)
+        .await
+        .context("L1 stage mkdir")?;
+    session
+        .write(
+            &path("/p2-atomic/data.bin")?,
+            Bytes::from_static(b"matrix staged external bytes"),
+            WriteOpts::new().with_mime_type("application/octet-stream"),
+        )
+        .await
+        .context("L1 stage external write")?;
+    ensure!(
+        fs.stat(&path("/p2-atomic")?)
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: staged namespace became visible before commit"
+    );
+    let committed = session.commit().await.context("L1 commit staging")?;
+    ensure!(
+        session.commit().await.context("L1 replay staging commit")? == committed,
+        "{label}: L1 staging commit did not replay"
+    );
+    ensure!(
+        fs.read(&path("/p2-atomic/data.bin")?)
+            .await
+            .context("L1 read staged result")?
+            .data
+            == Bytes::from_static(b"matrix staged external bytes"),
+        "{label}: L1 staged content mismatch"
+    );
+    Ok(())
+}
+
+async fn l1_adopt_contract(
+    fs: &WorkspaceFs,
+    storage: &dyn StorageAdapter,
+    label: &str,
+) -> Result<String> {
+    let borrowed_key = format!("imports/{}/existing.bin", Uuid::new_v4());
+    let body = Bytes::from_static(b"matrix borrowed bytes");
+    storage
+        .put(&borrowed_key, body.clone(), "application/octet-stream")
+        .await
+        .context("put L1 borrowed object")?;
+    let adopt_opts = || {
+        WriteOpts::new()
+            .with_mime_type("application/octet-stream")
+            .with_idempotency_key(format!("l1-adopt-{label}"))
+    };
+    let adopted = fs
+        .adopt(
+            &path("/borrowed.bin")?,
+            &borrowed_key,
+            AdoptMode::Verify,
+            adopt_opts(),
+        )
+        .await
+        .context("L1 verify adopt")?;
+    let replayed_adopt = fs
+        .adopt(
+            &path("/borrowed.bin")?,
+            &borrowed_key,
+            AdoptMode::Verify,
+            adopt_opts(),
+        )
+        .await
+        .context("L1 verify adopt replay")?;
+    ensure!(
+        replayed_adopt.id == adopted.id
+            && replayed_adopt.current_revision_id == adopted.current_revision_id,
+        "{label}: L1 adopt replay changed its result"
+    );
+    ensure!(
+        fs.read(&path("/borrowed.bin")?)
+            .await
+            .context("L1 read borrowed object")?
+            .data
+            == body,
+        "{label}: L1 borrowed content mismatch"
+    );
+    fs.adopt(
+        &path("/borrowed-declared.bin")?,
+        &borrowed_key,
+        AdoptMode::Declare {
+            sha256: migration_checksum("matrix borrowed bytes"),
+            size_bytes: u64::try_from(body.len()).context("borrowed object length")?,
+        },
+        WriteOpts::new().with_mime_type("application/octet-stream"),
+    )
+    .await
+    .context("L1 declared adopt")?;
+    ensure!(
+        fs.read(&path("/borrowed-declared.bin")?)
+            .await
+            .context("L1 read declared borrowed object")?
+            .data
+            == body,
+        "{label}: L1 declared borrowed content mismatch"
+    );
+    let declared_stat = fs
+        .stat(&path("/borrowed-declared.bin")?)
+        .await
+        .context("L1 stat declared borrowed object")?;
+    ensure!(
+        declared_stat.integrity_status == Some(IntegrityStatus::Declared)
+            && declared_stat.content_ownership == Some(ContentOwnership::Borrowed),
+        "{label}: L1 stat lost declared/borrowed provenance"
+    );
+    let mismatch = fs
+        .adopt(
+            &path("/bad-declare.bin")?,
+            &borrowed_key,
+            AdoptMode::Declare {
+                sha256: migration_checksum("matrix borrowed bytes"),
+                size_bytes: 1,
+            },
+            WriteOpts::new(),
+        )
+        .await;
+    ensure!(
+        mismatch.is_err_and(|error| error.code == ErrorCode::Conflict),
+        "{label}: L1 declared size mismatch was not rejected"
+    );
+    ensure!(
+        fs.stat(&path("/bad-declare.bin")?)
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: failed adopt published a node"
+    );
+    Ok(borrowed_key)
+}
+
+async fn l1_successful_upload_contract(
+    fs: &WorkspaceFs,
+    db: Arc<dyn DbAdapter>,
+    storage: Arc<dyn StorageAdapter>,
+    label: &str,
+) -> Result<()> {
+    let body = Bytes::from_static(b"matrix browser upload");
+    let ticket = fs
+        .request_upload(
+            &path("/browser.bin")?,
+            &migration_checksum("matrix browser upload"),
+            u64::try_from(body.len()).context("browser upload length")?,
+            "application/octet-stream",
+            Duration::from_mins(5),
+            WriteOpts::new().with_idempotency_key(format!("browser-{label}")),
+        )
+        .await
+        .context("request L1 browser upload")?;
+    let replayed_ticket = fs
+        .request_upload(
+            &path("/browser.bin")?,
+            &migration_checksum("matrix browser upload"),
+            u64::try_from(body.len()).context("replayed browser upload length")?,
+            "application/octet-stream",
+            Duration::from_mins(5),
+            WriteOpts::new().with_idempotency_key(format!("browser-{label}")),
+        )
+        .await
+        .context("replay L1 browser upload request")?;
+    ensure!(
+        replayed_ticket.upload_id == ticket.upload_id,
+        "{label}: browser upload request did not replay"
+    );
+    let other_workspace = WorkspaceFs::new(
+        db,
+        storage.clone(),
+        Uuid::new_v4(),
+        Actor::agent("matrix-cross-workspace", label),
+        32,
+    );
+    ensure!(
+        other_workspace
+            .finalize_upload(ticket.upload_id)
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: upload id crossed the workspace boundary"
+    );
+    send_presigned_upload(&ticket, body.clone()).await?;
+    let (left, right) = tokio::join!(
+        fs.finalize_upload(ticket.upload_id),
+        fs.finalize_upload(ticket.upload_id)
+    );
+    let left = left.context("first concurrent L1 finalize")?;
+    let right = right.context("second concurrent L1 finalize")?;
+    ensure!(
+        left.id == right.id,
+        "{label}: concurrent L1 finalize returned different nodes"
+    );
+    ensure!(
+        fs.finalize_upload(ticket.upload_id)
+            .await
+            .context("replay L1 finalize")?
+            .id
+            == left.id,
+        "{label}: L1 finalize replay changed result"
+    );
+    ensure!(
+        fs.read(&path("/browser.bin")?)
+            .await
+            .context("read finalized browser upload")?
+            .data
+            == body,
+        "{label}: finalized browser content mismatch"
+    );
+    Ok(())
+}
+
+async fn l1_mismatched_upload_contract(fs: &WorkspaceFs, label: &str) -> Result<String> {
+    let mismatch_body = Bytes::from_static(b"wrong browser bytes");
+    let mismatch_ticket = fs
+        .request_upload(
+            &path("/browser-mismatch.bin")?,
+            &"a".repeat(64),
+            u64::try_from(mismatch_body.len()).context("mismatch upload length")?,
+            "application/octet-stream",
+            Duration::from_mins(5),
+            WriteOpts::new(),
+        )
+        .await
+        .context("request mismatched browser upload")?;
+    send_presigned_upload(&mismatch_ticket, mismatch_body).await?;
+    let mismatch = fs.finalize_upload(mismatch_ticket.upload_id).await;
+    ensure!(
+        mismatch.is_err_and(|error| {
+            error.code == ErrorCode::Conflict
+                && error.constraint.as_deref() == Some("expected_sha256")
+        }),
+        "{label}: browser hash mismatch was not rejected"
+    );
+    ensure!(
+        fs.stat(&path("/browser-mismatch.bin")?)
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: browser hash mismatch published a revision"
+    );
+    Ok(NewUpload::canonical_staging_key(
+        fs.workspace_id(),
+        mismatch_ticket.upload_id,
+    ))
+}
+
+async fn l1_upload_contract(
+    fs: &WorkspaceFs,
+    db: Arc<dyn DbAdapter>,
+    storage: Arc<dyn StorageAdapter>,
+    label: &str,
+) -> Result<Option<String>> {
+    if !storage.capabilities().presign_put {
+        let error = fs
+            .request_upload(
+                &path("/browser.bin")?,
+                &migration_checksum("matrix browser upload"),
+                21,
+                "application/octet-stream",
+                Duration::from_mins(5),
+                WriteOpts::new(),
+            )
+            .await;
+        ensure!(
+            error.is_err_and(|error| error.code == ErrorCode::Unsupported),
+            "{label}: storage without presign PUT did not return unsupported"
+        );
+        return Ok(None);
+    }
+
+    l1_successful_upload_contract(fs, db, storage, label).await?;
+    l1_mismatched_upload_contract(fs, label).await.map(Some)
+}
+
+async fn l1_gc_contract(
+    fs: &WorkspaceFs,
+    storage: &dyn StorageAdapter,
+    borrowed_key: &str,
+    pending_staging_key: Option<&str>,
+    label: &str,
+) -> Result<()> {
+    let orphan_body = format!("orphan-{label}-{}", Uuid::new_v4());
+    let orphan_key = format!("content/{}", migration_checksum(&orphan_body));
+    storage
+        .put(
+            &orphan_key,
+            Bytes::from(orphan_body),
+            "application/octet-stream",
+        )
+        .await
+        .context("put L1 orphan object")?;
+    let dry_run = fs
+        .gc_orphans(GcOptions::new(
+            Duration::from_nanos(1),
+            item_limit(2),
+            true,
+        )?)
+        .await
+        .context("L1 GC dry run")?;
+    ensure!(
+        dry_run.would_delete_keys.contains(&orphan_key),
+        "{label}: L1 GC dry run missed an orphan"
+    );
+    storage
+        .head(&orphan_key)
+        .await
+        .context("L1 dry run deleted its orphan")?;
+    let report = fs
+        .gc_orphans(GcOptions::new(
+            Duration::from_nanos(1),
+            item_limit(2),
+            false,
+        )?)
+        .await
+        .context("L1 GC execute")?;
+    ensure!(
+        report.deleted_keys.contains(&orphan_key),
+        "{label}: L1 GC did not delete its orphan"
+    );
+    ensure!(
+        storage
+            .head(&orphan_key)
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: L1 GC orphan still exists"
+    );
+    storage
+        .head(borrowed_key)
+        .await
+        .context("L1 GC deleted borrowed content")?;
+    if let Some(staging_key) = pending_staging_key {
+        storage
+            .head(staging_key)
+            .await
+            .context("L1 GC deleted a pending upload")?;
+    }
+    fs.read(&path("/p2-atomic/data.bin")?)
+        .await
+        .context("L1 GC deleted committed staged content")?;
+    Ok(())
+}
+
+async fn l1_p2_contract(
+    fs: &WorkspaceFs,
+    db: Arc<dyn DbAdapter>,
+    storage: Arc<dyn StorageAdapter>,
+    label: &str,
+) -> Result<()> {
+    l1_staging_contract(fs, label).await?;
+    let borrowed_key = l1_adopt_contract(fs, &*storage, label).await?;
+    let pending_staging_key = l1_upload_contract(fs, db, storage.clone(), label).await?;
+    l1_gc_contract(
+        fs,
+        &*storage,
+        &borrowed_key,
+        pending_staging_key.as_deref(),
+        label,
+    )
+    .await
+}
+
 async fn l1_contract(
     db: Arc<dyn DbAdapter>,
     storage: Arc<dyn StorageAdapter>,
     label: &str,
 ) -> Result<()> {
+    let workspace_id = Uuid::new_v4();
     let fs = WorkspaceFs::new(
-        db,
+        db.clone(),
         storage.clone(),
-        Uuid::new_v4(),
+        workspace_id,
         Actor::agent("matrix-session", label),
         32,
     );
@@ -2053,7 +2498,8 @@ async fn l1_contract(
     l1_version_contract(&fs, label, first_revision).await?;
     l1_external_contract(&fs, &*storage, label).await?;
     l1_search_move_and_audit_contract(&fs, label).await?;
-    l1_error_contract(&fs, label).await
+    l1_error_contract(&fs, label).await?;
+    l1_p2_contract(&fs, db, storage, label).await
 }
 
 async fn scoped_savepoint_body(
