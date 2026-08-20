@@ -238,15 +238,25 @@ pub trait DbAdapter: Send + Sync {
     // staging 提交
     async fn begin_staging(&self, ws: Uuid, expires_at: DateTime<Utc>,
                            ctx: OpCtx<'_>) -> Result<StagingSessionInfo, FsError>;
+    async fn get_staging(&self, session: Uuid,
+                         read: DbReadCtx<'_>) -> Result<StagingSessionInfo, FsError>;
     async fn append_staged(&self, session: Uuid, op_id: Uuid, op: StagedOp,
                            ctx: OpCtx<'_>) -> Result<StagedOpRecord, FsError>;
     async fn commit_staged(&self, session: Uuid, ctx: OpCtx<'_>) -> Result<StagedCommit, FsError>;
     async fn abort_staged(&self, session: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError>;
+    async fn expire_staging(&self, session: Uuid, now: DateTime<Utc>,
+                            ctx: OpCtx<'_>) -> Result<(), FsError>;
     // 浏览器直传、对象 lease 与 GC 引用检查均为具体领域类型，保持 object-safe
     async fn create_upload(&self, upload: NewUpload, ctx: OpCtx<'_>) -> Result<UploadRequest, FsError>;
+    async fn get_upload(&self, upload: Uuid,
+                        read: DbReadCtx<'_>) -> Result<UploadRequest, FsError>;
     async fn commit_upload(&self, upload: Uuid, rev: NewRevision,
                            ctx: OpCtx<'_>) -> Result<UploadCommit, FsError>;
+    async fn abort_upload(&self, upload: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError>;
+    async fn expire_upload(&self, upload: Uuid, now: DateTime<Utc>,
+                           ctx: OpCtx<'_>) -> Result<(), FsError>;
     async fn acquire_object_lease(&self, lease: ObjectLease, ctx: OpCtx<'_>) -> Result<(), FsError>;
+    async fn release_object_lease(&self, lease: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError>;
     async fn referenced_object_keys(&self, keys: &[String], now: DateTime<Utc>,
                                     read: DbReadCtx<'_>) -> Result<Vec<String>, FsError>;
     // 检索
@@ -259,6 +269,10 @@ pub trait DbAdapter: Send + Sync {
                        read: DbReadCtx<'_>) -> Result<Vec<OpEntry>, FsError>;
 }
 ```
+
+`referenced_object_keys` 每次最多接受 256 个候选 key；空批直接返回空结果，超限返回
+`invalid_input`。实现必须用参数绑定构造候选 CTE，并对结果去重、排序；调用方据此做固定
+小批次 GC，不得把整个 bucket 的 key 一次收集后送入数据库。
 
 后端：**postgres**（主目标，Supabase 兼容，sqlx；要求 PG15+，doctor 检测）、**sqlite**（dev/test/嵌入式）。
 

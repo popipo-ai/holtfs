@@ -155,7 +155,14 @@ impl StagedOp {
         match self {
             Self::Write { path, revision } => {
                 reject_root(path, "write")?;
-                revision.validate_committed()
+                revision.validate_committed()?;
+                if revision.operation != OpKind::Write {
+                    return Err(FsError::new(
+                        ErrorCode::InvalidInput,
+                        "a staged write revision operation must be write",
+                    ));
+                }
+                Ok(())
             }
             Self::Mkdir { path, .. } => reject_root(path, "create"),
             Self::Move {
