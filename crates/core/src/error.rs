@@ -1,0 +1,284 @@
+//! 结构化错误体系（anchor spec §8 差异化要点）。
+//!
+//! `FsError` 是三层 API 的公共契约：L0 ops、L1 语义接口、L2 shell 共享同一套
+//! 错误形状。agent 面向的错误必须可机器解析——单行 JSON 序列化供 shell 的
+//! stderr 通道使用（见 [`FsError::to_json_line`]）。
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// 稳定的机器可读错误码。这是 API 契约的一部分——新增错误码是 additive 变更，
+/// 删除/重命名是 breaking。serde 表示为 snake_case 字符串。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ErrorCode {
+    /// 路径或节点不存在。
+    NotFound,
+    /// 同名同级节点已存在（唯一约束）。
+    AlreadyExists,
+    /// CAS 冲突：`base_revision_id` 与当前版本不一致。
+    Conflict,
+    /// 同一幂等键携带了不同的请求指纹。
+    IdempotencyConflict,
+    /// 宿主事务连接的方言与 adapter 方言不匹配。
+    DialectMismatch,
+    /// 后端不支持该能力（如 memory/local-fs 的 presign）。
+    Unsupported,
+    /// 路径非法（相对路径、空段、`.`、`..`、NUL、超长段等）。
+    InvalidPath,
+    /// 非法参数（超出路径本身，如非法 glob、size 超限）。
+    InvalidInput,
+    /// 对目录做了文件操作，或反之。
+    WrongKind,
+    /// 删除非空目录且未指定 recursive。
+    NotEmpty,
+    /// 读文件时目标为目录。
+    IsDirectory,
+    /// 超过配额（max_file_size / max_nodes_per_workspace 等）。
+    QuotaExceeded,
+    /// 上游 DB / 对象存储错误。
+    Backend,
+    /// schema 契约版本不满足运行时下限。
+    SchemaVersion,
+    /// 未分类内部错误。
+    Internal,
+}
+
+impl ErrorCode {
+    /// 机器可读的稳定字符串形式（snake_case）。
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::AlreadyExists => "already_exists",
+            Self::Conflict => "conflict",
+            Self::IdempotencyConflict => "idempotency_conflict",
+            Self::DialectMismatch => "dialect_mismatch",
+            Self::Unsupported => "unsupported",
+            Self::InvalidPath => "invalid_path",
+            Self::InvalidInput => "invalid_input",
+            Self::WrongKind => "wrong_kind",
+            Self::NotEmpty => "not_empty",
+            Self::IsDirectory => "is_directory",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::Backend => "backend",
+            Self::SchemaVersion => "schema_version",
+            Self::Internal => "internal",
+        }
+    }
+
+    /// 默认的 retryable 语义：后端瞬态错误可重试，其余一律不可。
+    /// 调用方可在构造时覆盖（见 [`FsError::with_retryable`]）。
+    #[must_use]
+    pub fn default_retryable(&self) -> bool {
+        matches!(self, Self::Backend)
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// HoltFS 的结构化错误。
+///
+/// agent 面向的序列化形状（单行 JSON）：
+/// `{"code":"not_found","message":"...","hint":"...","path":"...","retryable":false}`
+///
+/// - `message`：人类可读、面向 agent 的事实陈述。
+/// - `hint`：自纠正提示（"use `ls /` to discover available paths"）——L2 差异化要点。
+/// - `path`：相关工作区路径（若有）。
+/// - `constraint`：被违反的 DB 约束名（若有，供宿主调试）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FsError {
+    /// 稳定机器码。
+    pub code: ErrorCode,
+    /// 事实陈述（agent 可读）。
+    pub message: String,
+    /// 自纠正提示（可选但强烈建议）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// 相关工作区路径（可选）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 被违反的 DB 约束（可选，面向宿主调试）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<String>,
+    /// 是否可重试。
+    pub retryable: bool,
+}
+
+impl FsError {
+    /// 构造一个错误；`retryable` 取错误码默认值。
+    #[must_use]
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint: None,
+            path: None,
+            constraint: None,
+            retryable: code.default_retryable(),
+        }
+    }
+
+    /// 附自纠正提示。
+    #[must_use]
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// 附工作区路径。
+    #[must_use]
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    /// 附 DB 约束名。
+    #[must_use]
+    pub fn with_constraint(mut self, constraint: impl Into<String>) -> Self {
+        self.constraint = Some(constraint.into());
+        self
+    }
+
+    /// 覆盖默认 retryable。
+    #[must_use]
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    /// `not_found` 快捷构造。
+    #[must_use]
+    pub fn not_found(path: impl Into<String>) -> Self {
+        let path = path.into();
+        Self::new(ErrorCode::NotFound, format!("path not found: {path}"))
+            .with_path(path)
+            .with_hint("use `ls` on the parent directory to discover available entries")
+    }
+
+    /// `already_exists` 快捷构造。
+    #[must_use]
+    pub fn already_exists(path: impl Into<String>) -> Self {
+        let path = path.into();
+        Self::new(
+            ErrorCode::AlreadyExists,
+            format!("path already exists: {path}"),
+        )
+        .with_path(path)
+        .with_hint("choose a different name, or `rm` the existing entry first")
+    }
+
+    /// `unsupported` 快捷构造（能力缺失，如 memory/local 后端的 presign）。
+    #[must_use]
+    pub fn unsupported(what: impl Into<String>, backend: impl Into<String>) -> Self {
+        let what = what.into();
+        Self::new(
+            ErrorCode::Unsupported,
+            format!("{what} is not supported by this backend"),
+        )
+        .with_hint(format!(
+            "backend `{}` does not advertise this capability; check `capabilities()` first",
+            backend.into()
+        ))
+    }
+
+    /// 序列化为单行 JSON（L2 shell 的 stderr 通道格式）。
+    ///
+    /// serde_json 序列化该结构保证单行（字段值内的换行会被转义）。
+    #[must_use]
+    pub fn to_json_line(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| {
+            r#"{"code":"internal","message":"error serialization failed","retryable":false}"#
+                .to_string()
+        })
+    }
+
+    /// 从单行 JSON 解析（供 SDK/CLI 反序列化）。
+    pub fn from_json_line(line: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(line)
+    }
+}
+
+impl fmt::Display for FsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)?;
+        if let Some(hint) = &self.hint {
+            write!(f, " (hint: {hint})")?;
+        }
+        if let Some(path) = &self.path {
+            write!(f, " [path: {path}]")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for FsError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_line_is_single_line_and_roundtrips() {
+        let err = FsError::not_found("/notes/missing.md");
+        let line = err.to_json_line();
+        assert!(
+            !line.contains('\n'),
+            "json line must not contain newline: {line}"
+        );
+        let back = FsError::from_json_line(&line).expect("roundtrip");
+        assert_eq!(back.code, ErrorCode::NotFound);
+        assert_eq!(back.path.as_deref(), Some("/notes/missing.md"));
+        assert!(back.hint.is_some());
+        assert!(!back.retryable);
+    }
+
+    #[test]
+    fn json_shape_snapshot() {
+        let err = FsError::new(ErrorCode::Conflict, "base revision mismatch")
+            .with_hint("re-read the file and retry")
+            .with_path("/a/b.md")
+            .with_retryable(true);
+        let line = err.to_json_line();
+        let expected = "{\"code\":\"conflict\",\"message\":\"base revision \
+                        mismatch\",\"hint\":\"re-read the file and \
+                        retry\",\"path\":\"/a/b.md\",\"retryable\":true}";
+        assert_eq!(line, expected);
+    }
+
+    #[test]
+    fn json_skips_absent_optionals() {
+        let err = FsError::new(ErrorCode::Unsupported, "no presign here");
+        let line = err.to_json_line();
+        assert_eq!(
+            line,
+            "{\"code\":\"unsupported\",\"message\":\"no presign here\",\"retryable\":false}"
+        );
+    }
+
+    #[test]
+    fn codes_are_snake_case() {
+        assert_eq!(
+            ErrorCode::IdempotencyConflict.as_str(),
+            "idempotency_conflict"
+        );
+        assert_eq!(ErrorCode::DialectMismatch.as_str(), "dialect_mismatch");
+        assert_eq!(ErrorCode::NotFound.to_string(), "not_found");
+    }
+
+    #[test]
+    fn serialization_never_panics_on_weird_content() {
+        let err = FsError::new(ErrorCode::Internal, "line1\nline2\0nul");
+        let line = err.to_json_line();
+        assert!(!line.contains('\n'));
+        let back = FsError::from_json_line(&line).expect("roundtrip");
+        assert_eq!(back.message, "line1\nline2\0nul");
+    }
+}

@@ -1,0 +1,200 @@
+//! Port traits（hexagonal 架构的端口）。
+//!
+//! `DbAdapter` / `StorageAdapter` 与领域类型一同定义在 `holtfs-core`；实现
+//! 位于 `holtfs-db` / `holtfs-storage`，依赖方向是 `db/storage → core`，
+//! core 不依赖任何 adapter crate（AGENTS.md 规则 2）。
+//!
+//! **全异步红线**：两个 trait 一律 async（`async-trait` 仅因需要 `dyn` 对象安全），
+//! 禁止同步阻塞方法，任何实现不得 `block_on`。
+//!
+//! **object-safety 不变量**（AGENTS.md 规则 8）：`Arc<dyn DbAdapter>` 是架构约束，
+//! **禁止**在 trait 方法上引入任何泛型参数（实测触发 `E0038: not dyn compatible`；
+//! 见 `docs/research/spike-external-transaction-handle.md`）。模块底部的
+//! 编译期断言钉死这条不变量。
+
+use std::{ops::Range, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use uuid::Uuid;
+
+use crate::{
+    error::FsError,
+    path::WorkspacePath,
+    types::{GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpEntry, OpFilter, Revision},
+};
+
+/// 数据库方言（用于 `dialect_mismatch` 错误的双方方言名）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Dialect {
+    /// PostgreSQL（契约要求 ≥ 15）。
+    Postgres,
+    /// SQLite。
+    Sqlite,
+}
+
+impl Dialect {
+    /// 方言的稳定名称。
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Sqlite => "sqlite",
+        }
+    }
+}
+
+impl std::fmt::Display for Dialect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 数据库 adapter：文件树、revision、op log 的语义操作端口。
+///
+/// 实现约束（契约 §5）：
+/// - 假设 schema 契约已满足；**永不执行 DDL**；
+/// - 写方法（`create_node` / `write_revision` / `move_node` / `soft_delete` /
+///   `restore`）必须在**同一个 DB 事务**内完成：幂等指纹检查（同键同指纹→返回
+///   首次结果；同键异指纹→`idempotency_conflict`）→ 数据变更 → op log 写入；
+/// - `OpCtx.tx` 为 `Some` 时加入宿主事务（downcast 到本方言论接；方言不匹配 返回
+///   `dialect_mismatch`），为 `None` 时走自身连接池的自治事务。
+#[async_trait]
+pub trait DbAdapter: Send + Sync {
+    /// 本实现的方言。
+    fn dialect(&self) -> Dialect;
+
+    /// 按 workspace 绝对路径解析到节点。找不到返回 `not_found`。
+    async fn resolve_path(&self, ws: Uuid, path: &WorkspacePath) -> Result<Node, FsError>;
+
+    /// 按 id 取节点。
+    async fn get_node(&self, ws: Uuid, id: Uuid) -> Result<Node, FsError>;
+
+    /// 列出某目录的直接子节点（未软删除）。`parent: None` 表示 workspace 根。
+    async fn list_children(
+        &self,
+        ws: Uuid,
+        parent: Option<Uuid>,
+    ) -> Result<Vec<NodeEntry>, FsError>;
+
+    /// 读节点的当前 committed revision。
+    async fn read_current(&self, node: Uuid) -> Result<Revision, FsError>;
+
+    /// 新建节点（文件带初始 revision；目录 `rev` 为 `None`）。单事务内完成
+    /// 幂等检查 + 写入 + op log。同名同级冲突返回 `already_exists`。
+    async fn create_node(
+        &self,
+        ws: Uuid,
+        parent: Option<Uuid>,
+        name: &str,
+        kind: NodeKind,
+        rev: Option<NewRevision>,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<Node, FsError>;
+
+    /// 为既有节点写新 revision（CAS：`base` 与当前版本不一致返回 `conflict`）。
+    /// 单事务内完成幂等检查 + 写入 + op log。
+    async fn write_revision(
+        &self,
+        node: Uuid,
+        rev: NewRevision,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<Revision, FsError>;
+
+    /// 移动/重命名节点（单行 UPDATE，子树跟随）。单事务内完成幂等检查 + 更新 + op log。
+    async fn move_node(
+        &self,
+        node: Uuid,
+        new_parent: Option<Uuid>,
+        new_name: &str,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<Node, FsError>;
+
+    /// 软删除（`recursive=false` 且目录非空返回 `not_empty`）。返回影响行数。
+    async fn soft_delete(
+        &self,
+        node: Uuid,
+        recursive: bool,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<u64, FsError>;
+
+    /// 恢复软删除的节点。
+    async fn restore(&self, node: Uuid, ctx: crate::types::OpCtx<'_>) -> Result<(), FsError>;
+
+    /// 子树 glob 检索（`under: None` 表示整个 workspace）。
+    async fn find(
+        &self,
+        ws: Uuid,
+        under: Option<Uuid>,
+        glob: &str,
+    ) -> Result<Vec<NodeEntry>, FsError>;
+
+    /// 大小写敏感的子串匹配（双方言一致语义：PG `position()` / SQLite `instr()`）。
+    async fn grep(
+        &self,
+        ws: Uuid,
+        under: Option<Uuid>,
+        pattern: &str,
+    ) -> Result<Vec<GrepHit>, FsError>;
+
+    /// 查询操作日志。
+    async fn query_ops(&self, ws: Uuid, filter: OpFilter) -> Result<Vec<OpEntry>, FsError>;
+}
+
+/// 存储后端能力声明。L1 的 `read_url` 等只在对应能力为真时开放。
+// 能力集本质上是四个正交的 bool 标志，位图/嵌套结构只会增加误读成本，
+// 故允许 struct_excessive_bools（AGENTS.md：allow specific lints with justification）。
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StorageCaps {
+    /// 支持 presign GET。
+    pub presign_get: bool,
+    /// 支持 presign PUT。
+    pub presign_put: bool,
+    /// 支持 range read。
+    pub range_read: bool,
+    /// 支持前缀列举（孤儿 GC 需要）。
+    pub list: bool,
+}
+
+/// 对象存储 adapter：内容字节的存取端口。
+///
+/// 实现约束：全异步；**presign 无能力的后端返回结构化 `unsupported` 错误，
+/// 不得返回 `file://` 等伪装 URL**（暴露宿主路径且绕过访问边界）。
+#[async_trait]
+pub trait StorageAdapter: Send + Sync {
+    /// 后端能力声明。
+    fn capabilities(&self) -> StorageCaps;
+
+    /// 写入对象。
+    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError>;
+
+    /// 读取对象（可选字节范围）。
+    async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, FsError>;
+
+    /// 生成 presign GET URL（时限 `ttl`）。
+    async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
+
+    /// 生成 presign PUT URL（时限 `ttl`）。
+    async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
+
+    /// 删除对象。
+    async fn delete(&self, key: &str) -> Result<(), FsError>;
+
+    /// 按前缀列举对象 key（孤儿 GC 用）。
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, FsError>;
+}
+
+// ---- 编译期 object-safety 断言（AGENTS.md 规则 8）----
+// 若未来有人给 trait 方法加泛型参数，这里会编译失败（E0038），
+// 把「禁止泛型方法」从文档约束变成编译器强制。
+const _: fn() = || {
+    const fn assert_obj_safe<T: ?Sized>() {}
+    assert_obj_safe::<dyn DbAdapter>();
+    assert_obj_safe::<dyn StorageAdapter>();
+};
+
+#[allow(dead_code)]
+fn _arc_dyn_compiles(_: Arc<dyn DbAdapter>, _: Arc<dyn StorageAdapter>) {}
