@@ -137,7 +137,7 @@ P4 全量实现前先做真实 facade 竖切：SQLite + memory 的 `open → mkd
 
 **关键决策：file/revision 两表**（而非单表内联内容）。理由：
 - revision 链天然就是 history/undo 的 before-state，undo = 追加指向旧内容的新 revision——**无需触发器抄表、无需 TimescaleDB**；
-- `status = staging|committed|abandoned` 原生支持「多步写入后一次原子提交」（sandbox writeback / agent review 场景）；
+- `status = staging|committed|abandoned` 保留单 revision 生命周期语义；**完整的多 op staging 不能只靠该列**——新路径与 mkdir/move/delete 在 commit 前没有合法 revision 可挂。P2 由 schema v2 的 `staging_sessions + staged_ops` 持久化透明 op 表示，只有一次 DB commit 才写入正式 node/revision/op_log；
 - 乐观并发用 `base_revision_id`（写时声明基于哪个版本，冲突即 CAS 失败），比 int version 表达能力更强。
 
 ```sql
@@ -197,6 +197,8 @@ CREATE TABLE holtfs.op_log (               -- 审计 + 幂等
 
 **迁移**：规范 DDL 内嵌于 holtfs-schema crate（`migrations/postgres/`、`migrations/sqlite/`），`holtfs.schema_migrations` 单表记账 + runtime 只读检查（见 §5）；`holtfs migrate up/status` 幂等、`--dry-run`；PG 与 SQLite 双方言（SQLite 用部分唯一索引模拟 `NULLS NOT DISTINCT`）。
 
+**schema v2（P2）**：additive 增加 `staging_sessions` / `staged_ops` / `upload_requests` / `object_leases` / `revision_metadata`，不改写 v1 表历史。它分别承担多 op 协调、浏览器直传授权、GC 在途保护，以及 adopt 的 `verified|declared` 完整性与 `managed|borrowed` 所有权标记；规范 DDL 与状态转换见 [`specs/schema/0002-staging-contract.md`](../schema/0002-staging-contract.md)。open session 的内容不进入正式文件树。
+
 **业务集成契约（`node_id` 作为逻辑引用）**：宿主的业务表需要挂靠文件时（「这条审核记录对应哪个文件」），契约如下——
 
 - **`nodes.id` 是稳定身份**：`move` / `rename` 只改 `parent_id` / `name`，永不改 `id`。因此业务表可以安全持有 `node_id`，而持有 path 会在一次 `mv` 后失效。这是 parent_id 邻接表模型的直接红利，应作为集成卖点写入文档。
@@ -234,8 +236,19 @@ pub trait DbAdapter: Send + Sync {
     async fn soft_delete(&self, node: Uuid, recursive: bool, ctx: OpCtx<'_>) -> Result<u64, FsError>;
     async fn restore(&self, node: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError>;
     // staging 提交
-    async fn stage(&self, ops: Vec<StagedOp>, ctx: OpCtx<'_>) -> Result<Uuid, FsError>;
-    async fn commit_staged(&self, txn: Uuid, ctx: OpCtx<'_>) -> Result<Vec<Revision>, FsError>;
+    async fn begin_staging(&self, ws: Uuid, expires_at: DateTime<Utc>,
+                           ctx: OpCtx<'_>) -> Result<StagingSessionInfo, FsError>;
+    async fn append_staged(&self, session: Uuid, op_id: Uuid, op: StagedOp,
+                           ctx: OpCtx<'_>) -> Result<StagedOpRecord, FsError>;
+    async fn commit_staged(&self, session: Uuid, ctx: OpCtx<'_>) -> Result<StagedCommit, FsError>;
+    async fn abort_staged(&self, session: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError>;
+    // 浏览器直传、对象 lease 与 GC 引用检查均为具体领域类型，保持 object-safe
+    async fn create_upload(&self, upload: NewUpload, ctx: OpCtx<'_>) -> Result<UploadRequest, FsError>;
+    async fn commit_upload(&self, upload: Uuid, rev: NewRevision,
+                           ctx: OpCtx<'_>) -> Result<UploadCommit, FsError>;
+    async fn acquire_object_lease(&self, lease: ObjectLease, ctx: OpCtx<'_>) -> Result<(), FsError>;
+    async fn referenced_object_keys(&self, keys: &[String], now: DateTime<Utc>,
+                                    read: DbReadCtx<'_>) -> Result<Vec<String>, FsError>;
     // 检索
     async fn find(&self, ws: Uuid, under: Option<Uuid>, glob: &str,
                   read: DbReadCtx<'_>) -> Result<Vec<NodeEntry>, FsError>;
@@ -297,6 +310,10 @@ pub trait StorageAdapter: Send + Sync {
     fn capabilities(&self) -> StorageCaps;   // { presign_get, presign_put, range_read, list }
     async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError>;
     async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, FsError>;
+    async fn head(&self, key: &str) -> Result<ObjectInfo, FsError>;
+    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError>;
+    fn list_stream(&self, prefix: &str) -> ObjectInfoStream<'_>;
+    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError>;
     async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
     async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
     async fn delete(&self, key: &str) -> Result<(), FsError>;
@@ -339,7 +356,15 @@ impl WorkspaceFs {
     async fn stat(&self, path: &str) -> Result<NodeStat, FsError>;
     async fn log(&self, path: Option<&str>, last: usize) -> Result<Vec<OpEntry>, FsError>;
     async fn undo(&self, path: &str, to_revision: Uuid) -> Result<Revision, FsError>;
-    async fn stage(&self) -> StagingSession;   // 多步写 → commit()/abort()
+    async fn stage(&self, ttl: Duration, idempotency_key: Option<&str>)
+                   -> Result<StagingSession, FsError>;   // 持久多步写 → commit()/abort()
+    async fn request_upload(&self, path: &str, sha256: &str, size: u64,
+                            mime: &str, ttl: Duration, opts: WriteOpts)
+                            -> Result<UploadTicket, FsError>;
+    async fn finalize_upload(&self, upload: Uuid) -> Result<Node, FsError>;
+    async fn adopt(&self, path: &str, key: &str, mode: AdoptMode,
+                   opts: WriteOpts) -> Result<Node, FsError>;
+    async fn gc_orphans(&self, options: GcOptions) -> Result<GcReport, FsError>;
 
     /// 加入宿主事务：ScopedFs 方法签名与 WorkspaceFs 一致，但所有 op 落在宿主事务里。
     /// 宿主传解引用后的方言连接（`&mut *tx`）。
@@ -376,8 +401,8 @@ impl WorkspaceFs {
 **单二进制 `holtfs`**（cargo-dist 预编译发布）：
 - `holtfs migrate up|status --db postgres://... [--dry-run]`（实现来自 holtfs-schema crate，见 §5.4）
 - `holtfs doctor --db ... --storage s3://...`：DB 连通/PG 版本/`NULLS NOT DISTINCT`/trgm/S3 读写/presign/孤儿对象扫描；`--check-schema` 做契约 conformance/drift 验证（见 §5.5）
-- `holtfs sh --db ... --storage ... --workspace <id>`：人用交互 shell（rustyline，tab 补全），agent 视角调试
 - `holtfs demo`：sqlite + memory storage 零依赖演示
+- `holtfs sh --db ... --storage ... --workspace <id>`：人用交互 shell（rustyline，tab 补全），agent 视角调试；与 `CommandRegistry`/执行器一起归 P3，P2 不提供占位子命令
 
 **配置**：统一 `FsConfig { db, storage, inline_threshold, limits }`，env 注入（`HOLTFS_DATABASE_URL`、`HOLTFS_S3_*`）+ 代码构造双通道。配额：max_file_size / max_nodes_per_workspace / grep_timeout，默认值 + 可配。
 
@@ -398,8 +423,8 @@ impl WorkspaceFs {
 |---|---|---|
 | P0 ✅ | spec + ADR 冻结（树模型/revision 链/三层 API/错误体系/写一致性/schema 契约 `specs/schema/0001-contract.md`）；技术验证：object_store presign、sqlx 双方言、PG15 `NULLS NOT DISTINCT`、SQLite 唯一索引模拟、**brush-parser AST 拒绝量级、just-bash IFileSystem conformance（§14，阻塞 ADR-0004）**；仓库卫生：`CLAUDE.md`（构建/测试命令）、`CHANGELOG.md`（keep-a-changelog + semver）骨架 | docs/adr/* + CLAUDE.md + CHANGELOG.md |
 | P1 ✅ | core + db(sqlite+pg) + storage(memory/local/最小 s3) + L0/L1 + op log + 六组合契约测试套件 | 可跑通的 Rust API |
-| P2 | staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + CLI migrate/doctor/sh/demo | 单二进制 |
-| P3 | shell L2（含命令注册表）+ 错误 JSON + demo 场景 | shell 可用 |
+| P2 | schema v2 + staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + facade/config + CLI migrate/doctor/demo | 可运维的 Rust API + 单二进制基础 |
+| P3 | shell L2（含命令注册表）+ 错误 JSON + `holtfs sh` + shell demo 场景 | shell 可用 |
 | P4 | sdk-node + sdk-python + **sdk-golang（§4.1：先竖切 gate，再扩全 API）** + 发布流水线 + 文档站 | OSS 首发 |
 | P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、审批事件接口、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
 
@@ -414,8 +439,8 @@ impl WorkspaceFs {
 
 ## 14. 开放问题
 
-- **浏览器直传上传流程缺失（阻塞 ADR-0002 落地；归 P2，与 storage s3 同期）**：`StorageAdapter` 已有 `presign_put`（§7），但 L1 只暴露 `read_url`（presign GET），写侧只有「字节流经应用进程」的服务端路径（staging → finalize）。而用户上传是 workspace 文件的主要来源、前端直传是标配。需要设计三步流程并暴露到 L1/SDK：申请 presign PUT 并拿到 staging key → 客户端直传 → 回调 HoltFS 将 staging key 转为 committed revision（含 size/hash 校验与超时回收）。
-- **存量对象 adopt（落地生死线，阻塞 ADR-0002；归 P2）**：现有产品的文件已躺在自己的 bucket 里，若接入要求搬运 TB 级字节则无人会用。需要「按 key 注册」能力——把已存在的对象直接登记为 external revision，只写元数据不搬字节；需明确 hash 与 size 的获取方式（信任调用方声明 vs 后台校验）以及 key 归属冲突的处理。
+- **浏览器直传上传流程（设计已定，P2 实现中）**：申请时把声明 sha256/size/mime 与 `staging/<workspace>/<upload-id>` 授权写入 `upload_requests`，返回 presigned PUT；finalize 流式重算 hash/size、server-side copy 到 `content/<sha256>`，再原子提交 revision/result，最后幂等清理 staging key。pending row 与 object lease 把在途对象排除在 GC 外。
+- **存量对象 adopt（设计已定，P2 实现中）**：按 key 登记 borrowed external revision，不搬字节并永不由 HoltFS GC；`Verify` 流式计算 hash/size，`Declare` 用 HEAD 校验 size 且显式标记 `integrity=declared`。`content/` / `staging/` 为 managed 保留前缀，禁止 adopt，避免所有权歧义。
 - SDK 的第三层事务语义在真实宿主上的体感：staging 可补偿两步提交（§7）在 P4 落地后回访，确认 saga 模式对 Node/Python/Go 用户是否够用，或需要在 SDK 侧补一层 helper（不得违反 §2 硬约束 6）
 - ~~shell 层复用策略~~：两个 spike 已通过，结论已由 [ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md) 以 `Accepted` 状态固化（Rust 侧 `brush-parser`，Node 侧 just-bash `IFileSystem`）。
 - **VFS 接口标准化站位**（**归 P4**，sdk-node 排期前定论）：`@cloudflare/dofs` 已发布 VFS 抽象与 `@platformatic/vfs` provider。若 Node 侧 VFS 接口形成事实标准，sdk-node 是否应实现该 provider 接口，把生态站位从"竞争"改为"实现"。→ `spike-platformatic-vfs-provider.md`
