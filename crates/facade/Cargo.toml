@@ -34,5 +34,6 @@ bytes.workspace = true
 anyhow.workspace = true
 reqwest.workspace = true
 rusty-s3.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 testcontainers-modules.workspace = true

@@ -1,4 +1,4 @@
-//! holtfs-schema — schema 契约与迁移（设计文档 §5，契约 `specs/schema/0001-contract.md`）。
+//! holtfs-schema — schema 契约与迁移（设计文档 §5，契约 `specs/schema/`）。
 //!
 //! 本 crate 是**唯一允许执行 DDL 的地方**；`holtfs-db` 与 `holtfs-core` 对
 //! provision 机制零感知——runtime 只读检查契约版本（[`schema_version`]）。
@@ -17,13 +17,19 @@ use sqlx::{AnyConnection, Executor as _, Row};
 
 /// 当前 schema 契约版本（整数递增；runtime 要求 `max(schema_migrations.version) >=
 /// SCHEMA_VERSION`）。
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
 /// PostgreSQL 方言的内嵌迁移（与契约 v1 逐字一致）。
 pub const POSTGRES_0001: &str = include_str!("../migrations/postgres/0001_init.sql");
 
+/// PostgreSQL 方言的 v2 additive migration（与 staging 契约逐字一致）。
+pub const POSTGRES_0002: &str = include_str!("../migrations/postgres/0002_staging.sql");
+
 /// SQLite 方言的内嵌迁移（与契约 v1 逐字一致）。
 pub const SQLITE_0001: &str = include_str!("../migrations/sqlite/0001_init.sql");
+
+/// SQLite 方言的 v2 additive migration（与 staging 契约逐字一致）。
+pub const SQLITE_0002: &str = include_str!("../migrations/sqlite/0002_staging.sql");
 
 /// 迁移记账表名（不含 schema 前缀；PG 侧由 search_path 限定）。
 const MIGRATIONS_TABLE: &str = "schema_migrations";
@@ -61,7 +67,9 @@ impl MigrationStatus {
 fn dialect_sql(dialect: Dialect, version: i32) -> Result<&'static str, FsError> {
     match (dialect, version) {
         (Dialect::Postgres, 1) => Ok(POSTGRES_0001),
+        (Dialect::Postgres, 2) => Ok(POSTGRES_0002),
         (Dialect::Sqlite, 1) => Ok(SQLITE_0001),
+        (Dialect::Sqlite, 2) => Ok(SQLITE_0002),
         (d, v) => Err(FsError::new(
             ErrorCode::Internal,
             format!("no migration for dialect {} version {v}", d.as_str()),
@@ -212,7 +220,7 @@ pub async fn ensure_schema(
     if version == 0 {
         return Err(
             FsError::new(ErrorCode::SchemaMissing, "schema contract is missing")
-                .with_hint("run the schema migration command or provision contract v1 manually"),
+                .with_hint("run the schema migration command or provision contract v2 manually"),
         );
     }
     if version < SCHEMA_VERSION {
@@ -539,6 +547,267 @@ const EXPECTED_COLUMNS: &[ExpectedColumn] = &[
     },
 ];
 
+const V2_EXPECTED_COLUMNS: &[ExpectedColumn] = &[
+    ExpectedColumn {
+        table: "staging_sessions",
+        name: "id",
+        postgres_type: "uuid",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staging_sessions",
+        name: "workspace_id",
+        postgres_type: "uuid",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staging_sessions",
+        name: "status",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staging_sessions",
+        name: "actor",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staging_sessions",
+        name: "idempotency_key",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staging_sessions",
+        name: "request_fingerprint",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staging_sessions",
+        name: "expires_at",
+        postgres_type: "timestamp with time zone",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staging_sessions",
+        name: "result",
+        postgres_type: "jsonb",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staging_sessions",
+        name: "created_at",
+        postgres_type: "timestamp with time zone",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staging_sessions",
+        name: "finalized_at",
+        postgres_type: "timestamp with time zone",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staged_ops",
+        name: "op_id",
+        postgres_type: "uuid",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staged_ops",
+        name: "session_id",
+        postgres_type: "uuid",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staged_ops",
+        name: "ordinal",
+        postgres_type: "bigint",
+        sqlite_type: "INTEGER",
+    },
+    ExpectedColumn {
+        table: "staged_ops",
+        name: "op",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staged_ops",
+        name: "payload",
+        postgres_type: "jsonb",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staged_ops",
+        name: "content_key",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staged_ops",
+        name: "request_fingerprint",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "staged_ops",
+        name: "created_at",
+        postgres_type: "timestamp with time zone",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "id",
+        postgres_type: "uuid",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "workspace_id",
+        postgres_type: "uuid",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "path",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "staging_key",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "expected_hash",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "expected_size",
+        postgres_type: "bigint",
+        sqlite_type: "INTEGER",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "mime_type",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "base_revision_id",
+        postgres_type: "uuid",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "status",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "actor",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "idempotency_key",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "request_fingerprint",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "expires_at",
+        postgres_type: "timestamp with time zone",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "result",
+        postgres_type: "jsonb",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "created_at",
+        postgres_type: "timestamp with time zone",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "upload_requests",
+        name: "finalized_at",
+        postgres_type: "timestamp with time zone",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "object_leases",
+        name: "id",
+        postgres_type: "uuid",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "object_leases",
+        name: "workspace_id",
+        postgres_type: "uuid",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "object_leases",
+        name: "content_key",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "object_leases",
+        name: "expires_at",
+        postgres_type: "timestamp with time zone",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "object_leases",
+        name: "created_at",
+        postgres_type: "timestamp with time zone",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "revision_metadata",
+        name: "revision_id",
+        postgres_type: "uuid",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "revision_metadata",
+        name: "integrity_status",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "revision_metadata",
+        name: "content_ownership",
+        postgres_type: "text",
+        sqlite_type: "TEXT",
+    },
+    ExpectedColumn {
+        table: "revision_metadata",
+        name: "created_at",
+        postgres_type: "timestamp with time zone",
+        sqlite_type: "TEXT",
+    },
+];
+
 const SQLITE_REQUIRED_INDEXES: &[&str] = &[
     "nodes_uniq_parent",
     "nodes_uniq_root",
@@ -547,6 +816,15 @@ const SQLITE_REQUIRED_INDEXES: &[&str] = &[
     "op_log_idem_idx",
     "op_log_ws_time_idx",
     "op_log_node_idx",
+    "staging_sessions_idem_idx",
+    "staging_sessions_expiry_idx",
+    "staged_ops_session_idx",
+    "staged_ops_content_idx",
+    "upload_requests_idem_idx",
+    "upload_requests_expiry_idx",
+    "object_leases_key_expiry_idx",
+    "revision_metadata_integrity_idx",
+    "revision_metadata_ownership_idx",
 ];
 
 const POSTGRES_REQUIRED_INDEXES: &[&str] = &[
@@ -558,6 +836,15 @@ const POSTGRES_REQUIRED_INDEXES: &[&str] = &[
     "op_log_idem_idx",
     "op_log_ws_time_idx",
     "op_log_node_idx",
+    "staging_sessions_idem_idx",
+    "staging_sessions_expiry_idx",
+    "staged_ops_session_idx",
+    "staged_ops_content_idx",
+    "upload_requests_idem_idx",
+    "upload_requests_expiry_idx",
+    "object_leases_key_expiry_idx",
+    "revision_metadata_integrity_idx",
+    "revision_metadata_ownership_idx",
 ];
 
 async fn verify_schema_shape(
@@ -578,6 +865,11 @@ async fn verify_sqlite_shape(conn: &mut AnyConnection) -> Result<Vec<String>, Fs
         "nodes",
         "revisions",
         "op_log",
+        "staging_sessions",
+        "staged_ops",
+        "upload_requests",
+        "object_leases",
+        "revision_metadata",
         "schema_migrations",
     ] {
         let physical = format!("holtfs_{table}");
@@ -607,12 +899,32 @@ async fn verify_sqlite_shape(conn: &mut AnyConnection) -> Result<Vec<String>, Fs
                 .map_err(|error| backend_err("verify sqlite index name", error))?,
         );
     }
-    Ok(shape_drifts(
+    let mut drifts = shape_drifts(
         Dialect::Sqlite,
         &actual_columns,
         &indexes,
         SQLITE_REQUIRED_INDEXES,
-    ))
+    );
+    if actual_columns
+        .iter()
+        .any(|(table, _, _)| table == "revision_metadata")
+    {
+        let missing_metadata: i64 = conn
+            .fetch_one(
+                "SELECT count(*) AS missing FROM holtfs_revisions r LEFT JOIN \
+                 holtfs_revision_metadata m ON m.revision_id=r.id WHERE m.revision_id IS NULL",
+            )
+            .await
+            .map_err(|error| backend_err("verify sqlite revision metadata", error))?
+            .try_get("missing")
+            .map_err(|error| backend_err("verify sqlite revision metadata count", error))?;
+        if missing_metadata != 0 {
+            drifts.push(format!(
+                "revision_metadata is missing {missing_metadata} revision row(s)"
+            ));
+        }
+    }
+    Ok(drifts)
 }
 
 async fn verify_postgres_shape(
@@ -668,6 +980,25 @@ async fn verify_postgres_shape(
     if !constraint_exists {
         drifts.push("constraint nodes_current_revision_fk is missing".to_string());
     }
+    if actual_columns
+        .iter()
+        .any(|(table, _, _)| table == "revision_metadata")
+    {
+        let revision_metadata = format!("{schema}.revision_metadata");
+        let revisions = format!("{schema}.revisions");
+        let missing_metadata: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {revisions} r LEFT JOIN {revision_metadata} m ON \
+             m.revision_id=r.id WHERE m.revision_id IS NULL"
+        ))
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|error| backend_err("verify postgres revision metadata", error))?;
+        if missing_metadata != 0 {
+            drifts.push(format!(
+                "revision_metadata is missing {missing_metadata} revision row(s)"
+            ));
+        }
+    }
     Ok(drifts)
 }
 
@@ -678,7 +1009,7 @@ fn shape_drifts(
     required_indexes: &[&str],
 ) -> Vec<String> {
     let mut drifts = Vec::new();
-    for column in EXPECTED_COLUMNS {
+    for column in EXPECTED_COLUMNS.iter().chain(V2_EXPECTED_COLUMNS) {
         let expected_type = match dialect {
             Dialect::Postgres => column.postgres_type,
             Dialect::Sqlite => column.sqlite_type,
@@ -733,6 +1064,46 @@ mod tests {
             .expect("connect sqlite memory")
     }
 
+    async fn apply_sqlite_migration(conn: &mut AnyConnection, version: i32) {
+        let sql = dialect_sql(Dialect::Sqlite, version)
+            .expect("known SQLite migration")
+            .replace(
+                "$CHECKSUM$",
+                &checksum(dialect_sql(Dialect::Sqlite, version).expect("known")),
+            );
+        for statement in split_statements(&sql) {
+            conn.execute(statement.as_str())
+                .await
+                .expect("apply SQLite migration statement");
+        }
+    }
+
+    async fn insert_v1_revision_fixture(conn: &mut AnyConnection) {
+        conn.execute(
+            "INSERT INTO holtfs_nodes \
+             (id,workspace_id,parent_id,name,kind,created_at,modified_at) VALUES \
+             ('node-v1','ws-v1',NULL,'legacy.txt','file','2026-08-20T00:00:00Z','2026-08-20T00:00:\
+             00Z')",
+        )
+        .await
+        .expect("insert v1 node");
+        conn.execute(
+            "INSERT INTO holtfs_revisions \
+             (id,node_id,storage,content_text,content_hash,size_bytes,mime_type,status,\
+             created_at) VALUES \
+             ('revision-v1','node-v1','inline','legacy','\
+             c49fea7425fa7f8699897a97c159c6690267d9003bb78c53cd781c530af100e1',6,'text/plain','\
+             committed','2026-08-20T00:00:00Z')",
+        )
+        .await
+        .expect("insert v1 revision");
+        conn.execute(
+            "UPDATE holtfs_nodes SET current_revision_id='revision-v1' WHERE id='node-v1'",
+        )
+        .await
+        .expect("link v1 revision");
+    }
+
     #[tokio::test]
     async fn sqlite_migrate_is_idempotent_and_verifies() {
         let mut conn = sqlite_conn().await;
@@ -741,7 +1112,7 @@ mod tests {
         let first = migrate(&mut conn, Dialect::Sqlite, "holtfs")
             .await
             .expect("migrate 1");
-        assert_eq!(first, vec![1]);
+        assert_eq!(first, vec![1, 2]);
         let second = migrate(&mut conn, Dialect::Sqlite, "holtfs")
             .await
             .expect("migrate 2");
@@ -756,7 +1127,7 @@ mod tests {
         assert!(drifts.is_empty(), "no drift expected: {drifts:?}");
 
         let st = status(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
-        assert_eq!(st.current_version(), 1);
+        assert_eq!(st.current_version(), 2);
         assert!(st.pending.is_empty());
         ensure_schema(&mut conn, Dialect::Sqlite, "holtfs")
             .await
@@ -770,6 +1141,111 @@ mod tests {
             .await
             .expect_err("empty database must fail the runtime check");
         assert_eq!(error.code, ErrorCode::SchemaMissing);
+    }
+
+    #[tokio::test]
+    async fn sqlite_verify_reports_v1_as_drift() {
+        let mut conn = sqlite_conn().await;
+        apply_sqlite_migration(&mut conn, 1).await;
+
+        let drifts = verify(&mut conn, Dialect::Sqlite, "holtfs")
+            .await
+            .expect("v1 shape verification should return drift, not a backend error");
+        assert!(
+            drifts
+                .iter()
+                .any(|drift| drift.contains("column staging_sessions.id"))
+        );
+        assert!(
+            drifts
+                .iter()
+                .any(|drift| drift.contains("index staging_sessions_idem_idx"))
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_schema_rejects_v1_contract() {
+        let mut conn = sqlite_conn().await;
+        apply_sqlite_migration(&mut conn, 1).await;
+
+        let error = ensure_schema(&mut conn, Dialect::Sqlite, "holtfs")
+            .await
+            .expect_err("v1 must be rejected once the runtime requires v2");
+        assert_eq!(error.code, ErrorCode::SchemaVersionTooOld);
+        assert!(error.message.contains("required version 2"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_upgrades_v1_and_backfills_revision_metadata() {
+        let mut conn = sqlite_conn().await;
+        conn.execute("PRAGMA foreign_keys = ON").await.unwrap();
+        apply_sqlite_migration(&mut conn, 1).await;
+        insert_v1_revision_fixture(&mut conn).await;
+        assert_eq!(
+            schema_version(&mut conn, Dialect::Sqlite, "holtfs")
+                .await
+                .unwrap(),
+            1
+        );
+
+        let applied = migrate(&mut conn, Dialect::Sqlite, "holtfs")
+            .await
+            .expect("upgrade v1 to v2");
+        assert_eq!(applied, vec![2]);
+        let row = conn
+            .fetch_one(
+                "SELECT integrity_status, content_ownership FROM holtfs_revision_metadata WHERE \
+                 revision_id='revision-v1'",
+            )
+            .await
+            .expect("read backfilled metadata");
+        assert_eq!(
+            row.try_get::<String, _>("integrity_status").unwrap(),
+            "verified"
+        );
+        assert_eq!(
+            row.try_get::<String, _>("content_ownership").unwrap(),
+            "managed"
+        );
+        let drifts = verify(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
+        assert!(drifts.is_empty(), "upgraded schema drift: {drifts:?}");
+    }
+
+    #[tokio::test]
+    async fn sqlite_v2_migration_resumes_after_version_row_is_lost() {
+        let mut conn = sqlite_conn().await;
+        conn.execute("PRAGMA foreign_keys = ON").await.unwrap();
+        apply_sqlite_migration(&mut conn, 1).await;
+        insert_v1_revision_fixture(&mut conn).await;
+        apply_sqlite_migration(&mut conn, 2).await;
+        conn.execute("DELETE FROM holtfs_schema_migrations WHERE version=2")
+            .await
+            .expect("simulate interrupted v2 migration");
+
+        let applied = migrate(&mut conn, Dialect::Sqlite, "holtfs")
+            .await
+            .expect("resume v2 migration");
+        assert_eq!(applied, vec![2]);
+        let drifts = verify(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
+        assert!(drifts.is_empty(), "resumed schema drift: {drifts:?}");
+    }
+
+    #[tokio::test]
+    async fn sqlite_verify_detects_missing_revision_metadata() {
+        let mut conn = sqlite_conn().await;
+        conn.execute("PRAGMA foreign_keys = ON").await.unwrap();
+        apply_sqlite_migration(&mut conn, 1).await;
+        insert_v1_revision_fixture(&mut conn).await;
+        migrate(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
+        conn.execute("DELETE FROM holtfs_revision_metadata WHERE revision_id='revision-v1'")
+            .await
+            .expect("remove revision metadata");
+        let drifts = verify(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
+        assert!(
+            drifts
+                .iter()
+                .any(|drift| drift.contains("revision_metadata is missing 1 revision row"))
+        );
     }
 
     #[tokio::test]
@@ -790,11 +1266,15 @@ mod tests {
     async fn sqlite_verify_detects_checksum_drift() {
         let mut conn = sqlite_conn().await;
         migrate(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
-        conn.execute("UPDATE holtfs_schema_migrations SET checksum='deadbeef' WHERE version=1")
+        conn.execute("UPDATE holtfs_schema_migrations SET checksum='deadbeef' WHERE version=2")
             .await
             .unwrap();
         let drifts = verify(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
-        assert!(drifts.iter().any(|drift| drift.contains("checksum drift")));
+        assert!(
+            drifts
+                .iter()
+                .any(|drift| drift.contains("migration v2: checksum drift"))
+        );
     }
 
     #[tokio::test]
@@ -855,7 +1335,9 @@ mod tests {
     #[test]
     fn checksum_is_stable() {
         assert_eq!(checksum(POSTGRES_0001).len(), 64);
+        assert_eq!(checksum(POSTGRES_0002).len(), 64);
         assert_ne!(checksum(POSTGRES_0001), checksum(SQLITE_0001));
+        assert_ne!(checksum(POSTGRES_0002), checksum(SQLITE_0002));
     }
 
     #[test]
