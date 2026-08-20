@@ -8,6 +8,7 @@ use std::{
 };
 
 use clap::Parser as _;
+use tokio::io::AsyncWriteExt as _;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -17,7 +18,7 @@ async fn main() -> ExitCode {
         Err(error) => return render_parse_error(&error, json_requested),
     };
     match holtfs_cli::execute(&cli).await {
-        Ok(result) => match write_stdout(&result.render(cli.json)) {
+        Ok(result) => match write_result(&result, cli.json).await {
             Ok(()) => ExitCode::from(result.exit_code()),
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
@@ -53,8 +54,25 @@ fn render_parse_error(error: &clap::Error, json_requested: bool) -> ExitCode {
     ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
 }
 
-fn write_stdout(line: &str) -> io::Result<()> {
-    writeln!(io::stdout().lock(), "{line}")
+async fn write_result(result: &holtfs_cli::CommandResult, json: bool) -> io::Result<()> {
+    let rendered = result.render(json);
+    if !rendered.is_empty() || result.append_stdout_newline() {
+        let mut stdout = tokio::io::stdout();
+        stdout.write_all(&rendered).await?;
+        if result.append_stdout_newline() {
+            stdout.write_all(b"\n").await?;
+        }
+        stdout.flush().await?;
+    }
+    if !result.stderr().is_empty() {
+        let mut stderr = tokio::io::stderr();
+        stderr.write_all(result.stderr().as_bytes()).await?;
+        if !result.stderr().ends_with('\n') {
+            stderr.write_all(b"\n").await?;
+        }
+        stderr.flush().await?;
+    }
+    Ok(())
 }
 
 fn write_stderr(line: &str) {

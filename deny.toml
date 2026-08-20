@@ -21,6 +21,8 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # Windows terminal integration pulled by rustyline (clipboard-win/error-code).
+    "BSL-1.0",
     "ISC",
     "Zlib",
     "Unicode-3.0",

@@ -2,7 +2,7 @@
 
 **Embedded workspace filesystem for agents** — the workspace file tree as a first-class citizen in *your own* database.
 
-> ⚠️ **Early stage — P2 implemented.** The operable Rust API now includes schema v2, atomic multi-operation staging, browser upload finalization, existing-object adoption, orphan GC, configuration, migrations, diagnostics, and a demo CLI. P3–P4 (restricted shell, language SDKs, release pipeline, and production hardening) are still pending, so this is not production-ready.
+> ⚠️ **Early stage — P3 implemented.** The Rust API now includes schema v2, staging, browser upload finalization, adoption/GC, configuration, migrations, diagnostics, the restricted shell, and an interactive CLI. P4 language SDKs, release automation, and production hardening are still pending, so this is not production-ready.
 
 ## What is this
 
@@ -10,7 +10,7 @@ HoltFS is a library (not a service, not a mount) that gives your agent a workspa
 
 - **File tree in your database** — a fixed, versioned schema (PostgreSQL or SQLite) holding directories, files, and an immutable revision chain
 - **Bytes in your object storage** — large/binary content lives in S3-compatible storage, indexed in the DB, delivered via presigned URLs
-- **Layered API** — implemented op primitives and semantic Rust interface (`read`/`write`/`move`/`grep`…), with the restricted shell layer scheduled for P3
+- **Layered API** — op primitives, semantic Rust methods (`read`/`write`/`move`/`grep`…), and a registry-dispatched restricted shell
 - **Auditable by default** — every write lands in an op log with actor (session/turn), idempotency key, and CAS conflict detection
 
 ## Why not just a `files` table
@@ -55,7 +55,27 @@ cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db migrate status
 cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db doctor
 ```
 
-Add `--json` for machine-readable output. Command-line flags override `HOLTFS_*` environment variables, which override YAML configuration. PostgreSQL deployments should provision the target schema for the runtime role before migration; `doctor` reports schema drift, endpoint failures, optional index warnings, storage behavior, and excessive privileges without exposing credentials.
+Execute one restricted shell source or enter the interactive shell against that provisioned database:
+
+```sh
+WORKSPACE_ID=00000000-0000-0000-0000-000000000001
+cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db sh --workspace "$WORKSPACE_ID" -c \
+  'mkdir -p -- /notes; echo hello > /notes/hello.txt; cat -- /notes/hello.txt | grep hello'
+cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db sh --workspace "$WORKSPACE_ID"
+```
+
+`migrate`, `doctor`, and `demo` support `--json`. Shell stdout remains raw bytes so `cat` is binary-safe; shell failures always use one `FsError` JSON line on stderr and a non-zero exit code. Command-line flags override `HOLTFS_*` environment variables, which override YAML configuration. PostgreSQL deployments should provision the target schema for the runtime role before migration; `doctor` reports schema drift, endpoint failures, optional index warnings, storage behavior, and excessive privileges without exposing credentials.
+
+## Restricted shell surface
+
+All commands are resolved through `CommandRegistry`; HoltFS never looks at the host `PATH` or executes a process.
+
+- Browse/search: `ls`, `tree`, `stat`, `find`, `grep`
+- Read/filter: `cat`, `head`, `tail`, `wc`, `url`
+- Mutate: `echo`, `mkdir`, `mv`, `cp`, `rm`, `restore`
+- History: `log`, `undo`
+
+The grammar supports quoting, escaping, `;`, `&&`, `||`, `|`, and `echo`-only `>`/`>>`. It deliberately rejects command/parameter expansion, assignments, background jobs, compound syntax, arbitrary redirects, and every external command. Writes remain whole-file operations, `>>` is a checked read-concatenate-write, and `rm` is always a soft delete.
 
 ## When *not* to use HoltFS
 
@@ -65,14 +85,15 @@ We'd rather lose you here than in production:
 - You're already all-in on AWS with data in S3 and no need for transactional co-location with a business DB
 - Single-tenant, local-first agent with modest file needs
 
-Current limits are intentional: memory and local storage do not issue browser-facing presigned URLs; direct browser upload requires S3-compatible storage. HoltFS does not mount a filesystem or execute user code. The P3 shell and P4 language SDKs are not available yet.
+Current limits are intentional: memory and local storage do not issue browser-facing presigned URLs; direct browser upload requires S3-compatible storage. HoltFS does not mount a filesystem, execute user code, provide full POSIX semantics, or silently fall back to a host shell. P4 language SDKs are not available yet.
 
 ## Status & docs
 
-- **Current milestone**: P0–P2 complete; the Rust API and CLI pass zero-dependency tests plus the PostgreSQL 17 + MinIO six-combination and real-endpoint diagnostic contracts
+- **Current milestone**: P0–P3 complete; the Rust API, restricted shell, and CLI pass zero-dependency tests plus the PostgreSQL 17 + MinIO six-combination and real-endpoint contracts
 - **Design spec**: [specs/feat/0001-holtfs-design.md](specs/feat/0001-holtfs-design.md) — positioning, architecture, data model, phased plan
 - **P1 implementation plan**: [specs/feat/0002-p1-core-impl-plan.md](specs/feat/0002-p1-core-impl-plan.md) — implemented deliverables and exit gates
 - **P2 implementation and verification**: [specs/feat/0003-p2-staging-cli-impl-plan.md](specs/feat/0003-p2-staging-cli-impl-plan.md), [specs/feat/0004-p2-verification-plan.md](specs/feat/0004-p2-verification-plan.md)
+- **P3 shell implementation and verification**: [specs/feat/0005-p3-shell-impl-plan.md](specs/feat/0005-p3-shell-impl-plan.md), [specs/feat/0006-p3-shell-verification-plan.md](specs/feat/0006-p3-shell-verification-plan.md)
 - **ADRs**: [docs/adr/](docs/adr/README.md) — why a library not a mount, why direct use not sync, table ownership boundary
 - **Research**: [docs/research/](docs/index.md#research) — competitive landscape survey and design spikes
 - **Specs index**: [specs/README.md](specs/README.md)

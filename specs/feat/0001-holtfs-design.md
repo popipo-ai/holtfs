@@ -459,7 +459,7 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 | P0 ✅ | spec + ADR 冻结（树模型/revision 链/三层 API/错误体系/写一致性/schema 契约 `specs/schema/0001-contract.md`）；技术验证：object_store presign、sqlx 双方言、PG15 `NULLS NOT DISTINCT`、SQLite 唯一索引模拟、**brush-parser AST 拒绝量级、just-bash IFileSystem conformance（§14，阻塞 ADR-0004）**；仓库卫生：`CLAUDE.md`（构建/测试命令）、`CHANGELOG.md`（keep-a-changelog + semver）骨架 | docs/adr/* + CLAUDE.md + CHANGELOG.md |
 | P1 ✅ | core + db(sqlite+pg) + storage(memory/local/最小 s3) + L0/L1 + op log + 六组合契约测试套件 | 可跑通的 Rust API |
 | P2 ✅ | schema v2 + staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + facade/config + CLI migrate/doctor/demo | 可运维的 Rust API + 单二进制基础 |
-| P3 | shell L2（含命令注册表）+ 错误 JSON + `holtfs sh` + shell demo 场景 | shell 可用 |
+| P3 ✅ | shell L2（含命令注册表）+ 错误 JSON + `holtfs sh` + shell demo 场景 | shell 可用 |
 | P4 | sdk-node + sdk-python + **sdk-golang（§4.1：先竖切 gate，再扩全 API）** + 发布流水线 + 文档站 | OSS 首发 |
 | P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、审批事件接口、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
 
@@ -502,7 +502,7 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 - Node/列表项永不携带正文（lazy 内容）：list/stat 只返回元数据，内容 read 时才取——external 大文件的生死线
 
 **Shell-specific limits extension**（just-bash limits.ts 模式）
-- P2 已由单一 `Limits` 收编文件、节点、检索、输出、超时与 lifecycle 限额；P3 shell 再在同一结构补充 max_source_bytes / max_pipe_stages / max_command_count，不另建平行配置体系
+- P2 由单一 `Limits` 收编文件、节点、检索、输出、超时与 lifecycle 限额；P3 shell 已在同一结构补充 max_source_bytes / max_pipe_stages / max_command_count，没有平行配置体系
 
 **shell 写模式**（just-bash OverlayFs/CLI 模式）
 - readonly | staging | direct 三模式；`holtfs sh` 默认只读，`--staging` 时写入进 staging session、退出时 commit/abort——「安全试脚本」成为 staging 概念的免费副产品
