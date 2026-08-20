@@ -1,13 +1,23 @@
-//! 核心领域类型（anchor spec §6 数据模型、`specs/schema/0001-contract.md` 的 Rust 映射）。
+//! 核心领域类型（anchor spec §6 数据模型、`specs/schema/` 的 Rust 映射）。
 //!
 //! 这些类型同时是三个层次的共享词汇：L0 ops、L1 语义接口、port trait
-//! （`crate::ports`）的方法签名。字段与契约 v1 的列一一对应；任何 schema 变更
+//! （`crate::ports`）的方法签名。字段与 schema 契约的列一一对应；任何 schema 变更
 //! 必须先走契约版本升级（AGENTS.md 规则 4）。
+
+mod objects;
+mod staging;
 
 use std::{any::Any, fmt};
 
 use chrono::{DateTime, Utc};
+pub use objects::{
+    AdoptMode, ContentOwnership, GcFailure, GcOptions, GcReport, IntegrityStatus, NewUpload,
+    ObjectInfo, ObjectLease, UploadCommit, UploadRequest, UploadStatus, UploadTicket,
+};
 use serde::{Deserialize, Serialize};
+pub use staging::{
+    StagedCommit, StagedOp, StagedOpRecord, StagedOpResult, StagingSessionInfo, StagingStatus,
+};
 use uuid::Uuid;
 
 use crate::path::WorkspacePath;
@@ -246,6 +256,10 @@ pub struct Revision {
     pub size_bytes: i64,
     /// MIME 类型。
     pub mime_type: String,
+    /// 内容完整性证明级别。
+    pub integrity_status: IntegrityStatus,
+    /// 对象所有权；borrowed 内容永不由 HoltFS GC 删除。
+    pub content_ownership: ContentOwnership,
     /// 状态。
     pub status: RevisionStatus,
     /// 写入者标识（如 `agent:<session>/<turn>`）。
@@ -278,15 +292,29 @@ impl Revision {
             content_hash,
             size_bytes,
             mime_type,
+            integrity_status: IntegrityStatus::Verified,
+            content_ownership: ContentOwnership::Managed,
             status,
             actor,
             created_at,
         }
     }
+
+    /// 设置 revision 的完整性证明与对象所有权。
+    #[must_use]
+    pub fn with_provenance(
+        mut self,
+        integrity_status: IntegrityStatus,
+        content_ownership: ContentOwnership,
+    ) -> Self {
+        self.integrity_status = integrity_status;
+        self.content_ownership = content_ownership;
+        self
+    }
 }
 
 /// 新建 revision 的输入（`create_node` / `write_revision` 的内容部分）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct NewRevision {
     /// CAS 边界：声明基于的当前版本；`None` 表示不检查（仅 create）。
@@ -299,6 +327,10 @@ pub struct NewRevision {
     pub size_bytes: i64,
     /// MIME 类型。
     pub mime_type: String,
+    /// 内容完整性证明级别。
+    pub integrity_status: IntegrityStatus,
+    /// 对象所有权。
+    pub content_ownership: ContentOwnership,
     /// 初始状态（通常为 committed；staging 流程 P2 落地）。
     pub status: RevisionStatus,
     /// 对应的审计操作种类（普通写为 `write`，撤销为 `undo`）。
@@ -322,6 +354,8 @@ impl NewRevision {
             content_hash,
             size_bytes,
             mime_type,
+            integrity_status: IntegrityStatus::Verified,
+            content_ownership: ContentOwnership::Managed,
             status,
             operation: OpKind::Write,
         }
@@ -341,6 +375,8 @@ impl NewRevision {
             content_hash: hash,
             size_bytes: size,
             mime_type: mime_type.into(),
+            integrity_status: IntegrityStatus::Verified,
+            content_ownership: ContentOwnership::Managed,
             status: RevisionStatus::Committed,
             operation: OpKind::Write,
         }
@@ -358,6 +394,18 @@ impl NewRevision {
     #[must_use]
     pub fn with_operation(mut self, operation: OpKind) -> Self {
         self.operation = operation;
+        self
+    }
+
+    /// 设置内容完整性证明与对象所有权（adopt 使用 borrowed）。
+    #[must_use]
+    pub fn with_provenance(
+        mut self,
+        integrity_status: IntegrityStatus,
+        content_ownership: ContentOwnership,
+    ) -> Self {
+        self.integrity_status = integrity_status;
+        self.content_ownership = content_ownership;
         self
     }
 
@@ -393,12 +441,7 @@ impl NewRevision {
                 "revision mime_type must be non-empty and contain no control characters",
             ));
         }
-        if self.content_hash.len() != 64
-            || !self
-                .content_hash
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
+        if !is_sha256_hex(&self.content_hash) {
             return Err(FsError::new(
                 ErrorCode::InvalidInput,
                 "revision content_hash must be a lowercase sha256 hex digest",
@@ -406,6 +449,14 @@ impl NewRevision {
         }
         match &self.content {
             RevisionContent::Inline { text } => {
+                if self.integrity_status != IntegrityStatus::Verified
+                    || self.content_ownership != ContentOwnership::Managed
+                {
+                    return Err(FsError::new(
+                        ErrorCode::InvalidInput,
+                        "inline content must be verified and managed",
+                    ));
+                }
                 let actual_size = i64::try_from(text.len()).map_err(|_| {
                     FsError::new(ErrorCode::InvalidInput, "inline content size exceeds i64")
                 })?;
@@ -424,12 +475,41 @@ impl NewRevision {
                 }
             }
             RevisionContent::External { content_key } => {
-                let expected = format!("content/{}", self.content_hash);
-                if content_key != &expected {
+                if !is_valid_object_key(content_key) {
                     return Err(FsError::new(
-                        ErrorCode::InvalidInput,
-                        format!("external content key must be {expected}"),
+                        ErrorCode::InvalidPath,
+                        format!("invalid external content key: {content_key:?}"),
                     ));
+                }
+                match self.content_ownership {
+                    ContentOwnership::Managed => {
+                        if self.integrity_status != IntegrityStatus::Verified {
+                            return Err(FsError::new(
+                                ErrorCode::InvalidInput,
+                                "managed external content must be verified",
+                            ));
+                        }
+                        let expected = format!("content/{}", self.content_hash);
+                        if content_key != &expected {
+                            return Err(FsError::new(
+                                ErrorCode::InvalidInput,
+                                format!("managed external content key must be {expected}"),
+                            ));
+                        }
+                    }
+                    ContentOwnership::Borrowed => {
+                        if content_key == "content"
+                            || content_key.starts_with("content/")
+                            || content_key == "staging"
+                            || content_key.starts_with("staging/")
+                        {
+                            return Err(FsError::new(
+                                ErrorCode::InvalidInput,
+                                "borrowed content cannot use the reserved content/ or staging/ \
+                                 prefix",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -446,13 +526,31 @@ impl NewRevision {
             "base": self.base_revision_id,
             "hash": self.content_hash,
             "mime": self.mime_type,
+            "integrity": self.integrity_status.as_str(),
             "operation": self.operation.as_str(),
+            "ownership": self.content_ownership.as_str(),
             "size": self.size_bytes,
             "status": self.status.as_str(),
             "storage": self.content.storage().as_str(),
         })
         .to_string()
     }
+}
+
+pub(super) fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_valid_object_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.starts_with('/')
+        && !key.contains('\0')
+        && key
+            .split('/')
+            .all(|segment| !segment.is_empty() && !matches!(segment, "." | ".."))
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -977,6 +1075,9 @@ mod tests {
         changed_mime.mime_type = "text/markdown".to_string();
         let changed_base = base.clone().with_base_revision(Uuid::new_v4());
         let changed_operation = base.clone().with_operation(OpKind::Undo);
+        let changed_provenance = base
+            .clone()
+            .with_provenance(IntegrityStatus::Declared, ContentOwnership::Borrowed);
 
         assert_ne!(
             base.request_fingerprint(),
@@ -989,6 +1090,42 @@ mod tests {
         assert_ne!(
             base.request_fingerprint(),
             changed_operation.request_fingerprint()
+        );
+        assert_ne!(
+            base.request_fingerprint(),
+            changed_provenance.request_fingerprint()
+        );
+    }
+
+    #[test]
+    fn revision_provenance_rejects_illegal_combinations() {
+        let inline_borrowed = NewRevision::inline_text("same", "text/plain")
+            .with_provenance(IntegrityStatus::Verified, ContentOwnership::Borrowed);
+        assert_eq!(
+            inline_borrowed
+                .validate_committed()
+                .expect_err("inline borrowed content is invalid")
+                .code,
+            crate::ErrorCode::InvalidInput
+        );
+
+        let borrowed_reserved = NewRevision::new(
+            None,
+            RevisionContent::External {
+                content_key: format!("content/{}", "a".repeat(64)),
+            },
+            "a".repeat(64),
+            1,
+            "application/octet-stream".to_string(),
+            RevisionStatus::Committed,
+        )
+        .with_provenance(IntegrityStatus::Declared, ContentOwnership::Borrowed);
+        assert_eq!(
+            borrowed_reserved
+                .validate_committed()
+                .expect_err("borrowed content cannot use managed prefixes")
+                .code,
+            crate::ErrorCode::InvalidInput
         );
     }
 }

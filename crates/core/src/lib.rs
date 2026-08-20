@@ -29,6 +29,9 @@ pub use fs::{FileContent, NodeStat, ScopedFs, WorkspaceFs, WriteOpts};
 pub use path::{MAX_SEGMENT_LEN, WorkspacePath, validate_name_glob};
 pub use ports::{DbAdapter, StorageAdapter, StorageCaps};
 pub use types::{
-    Actor, DbReadCtx, Dialect, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpCtx, OpEntry,
-    OpFilter, OpKind, Revision, RevisionContent, RevisionStatus, Storage,
+    Actor, AdoptMode, ContentOwnership, DbReadCtx, Dialect, GcFailure, GcOptions, GcReport,
+    GrepHit, IntegrityStatus, NewRevision, NewUpload, Node, NodeEntry, NodeKind, ObjectInfo,
+    ObjectLease, OpCtx, OpEntry, OpFilter, OpKind, Revision, RevisionContent, RevisionStatus,
+    StagedCommit, StagedOp, StagedOpRecord, StagedOpResult, StagingSessionInfo, StagingStatus,
+    Storage, UploadCommit, UploadRequest, UploadStatus, UploadTicket,
 };
