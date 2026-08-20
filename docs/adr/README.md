@@ -45,6 +45,6 @@
 | [0001](./0001-library-not-mount.md) | Accepted | 交付为进程内库，而非可挂载文件系统 |
 | [0002](./0002-direct-use-not-sync.md) | Accepted | 业务侧直接使用 HoltFS，不与外部文件系统做同步 |
 | [0003](./0003-table-ownership-boundary.md) | Accepted | 表所有权边界——HoltFS 只碰 `holtfs` schema |
-| [0004](./0004-shell-layer-reuse-strategy.md) | Proposed | L2 shell 层的复用策略——Rust 取 `brush-parser`，Node 实现 just-bash `IFileSystem`（两个前置 spike 均已通过，转 Accepted 待维护者确认，见 Amendment 2026-08-15） |
+| [0004](./0004-shell-layer-reuse-strategy.md) | Accepted | L2 shell 层的复用策略——Rust 取 `brush-parser`，Node 实现 just-bash `IFileSystem` |
 
 P0 仍需补齐的 ADR 主题：parent_id 树模型、file/revision 两表、三层 API、受限写 op、对象存储 DB 索引、schema 契约分层。

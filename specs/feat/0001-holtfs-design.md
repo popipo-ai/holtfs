@@ -312,7 +312,7 @@ impl WorkspaceFs {
 - **语义与 Unix 对齐但受限**：写只经 `>`（整体覆写）/`>>`（append，inline 限定）；无部分写；`rm` 即软删除。
 - 管道：内存流式连接；**下推规则**：`grep pattern path` 单命令整条下推为 SQL；含管道的序列第一段下推、后续内存处理。
 - 输出：与 coreutils 对齐（`ls -l` 列格式、`grep -n` 前缀）；**stderr 通道输出单行 JSON 结构化错误**（`{"code":"not_found","hint":"...","path":"..."}`），agent 可机器解析自纠正——TigerFS 的错误只到 errno，这是差异化要点。
-- 解析器自研（词法/引号/管道/重定向，~1k 行），不追求完整 bash 语法。**复用替代方案见 [ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md)（`Proposed`）**：Rust 侧取 `brush-parser`（MIT）只做解析、自研受限执行器，Node 侧实现 just-bash 的 `IFileSystem` 把 shell 外包。该 ADR 转 `Accepted` 前，本节的自研描述仍然有效，§12 分期不据其变更。
+- 解析器**复用 `brush-parser`**（MIT）只做解析、自研受限执行器（对不支持的 AST 节点显式拒绝并产出结构化错误），不再自研词法——[ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md)（`Accepted`，证据：spike-brush-parser-ast-rejection）。Node 侧不跨 FFI 暴露 L2，而是实现 just-bash 的 `IFileSystem` 把 shell 外包。
 - **SKILL.md** 延后至 v1.1（见附录 A）；v1 期 agent 集成方自行编写 prompt 约定。
 
 三层 API 在 Rust/Node/Python 三个 SDK 中全部暴露（shell 以 `fs.shell.exec("ls -la /notes")` 形式）。

@@ -1,9 +1,9 @@
 # ADR-0004: L2 shell 层的复用策略——Rust 取 `brush-parser`，Node 实现 just-bash `IFileSystem`
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-08-15
 
-> 本 ADR 处于 `Proposed`。转 `Accepted` 的条件是下方「待验证」两个 spike 均给出 GO。在此之前，anchor spec §8 的自研描述仍然有效，不得据本 ADR 变更 §12 分期。
+> 本 ADR 于 2026-08-15 由 `Proposed` 转 `Accepted`：两个前置 spike 均给出肯定结论（brush-parser 拒绝面为 37 个 AST 变体的浅模式匹配、walker ~150 行；just-bash IFileSystem 移植契约测试 10/10 + 端到端 9/9），证据见下方 Amendments 链接的两篇 memo。
 
 ## Context
 
@@ -15,7 +15,7 @@ anchor spec §8 原计划自研 shell 解析器（词法/引号/管道/重定向
 
 不决策的后果：按原计划自研，把最容易出 bug 的词法层（引号嵌套、转义、here-doc）从零写一遍，且在一个明确不是差异化的地方消耗 P3 的全部预算。
 
-## Decision（Proposed）
+## Decision
 
 **Rust 侧取 `brush-parser` 只做解析、自研受限执行器；Node 侧实现 just-bash 的 `IFileSystem`，把 shell 整体外包。**
 
@@ -30,10 +30,10 @@ anchor spec §8 原计划自研 shell 解析器（词法/引号/管道/重定向
 - `sdk-node` 实现 just-bash 的 `IFileSystem`（`readFile` / `readFileBytes` / `writeFile` / `exists` / `stat` / `mkdir` / `readdir` / `rm`），把 shell 交给 just-bash，不跨 FFI 暴露 Rust 的 L2。
 - 站位由此从「与 just-bash 所在生态竞争」转为「成为它缺失的持久化后端」：just-bash 的四个内置实现（`InMemoryFs` / `OverlayFs` / `ReadWriteFs` / `MountableFs`）全部是本地或内存，没有数据库后端。
 
-### 待验证（转 Accepted 的前置条件）
+### 待验证（已验证，2026-08-15）
 
-- `spike-brush-parser-ast-rejection.md`：统计 `brush_parser::ast` 中需要显式拒绝的节点类型数量与拒绝代码的量级，确认「复用解析 + 自写拒绝」确实比全自研省事，而非把复杂度从词法搬到了 AST 遍历。
-- `spike-just-bash-ifilesystem-conformance.md`：以 HoltFS 为后端实现 `IFileSystem` 并跑通官方 `runIFileSystemConformanceTests`，重点确认路径穿越与 null byte 用例可通过（AGENTS.md 路径穿越零容忍）。
+- [`spike-brush-parser-ast-rejection`](../research/spike-brush-parser-ast-rejection.md)：**GO** —— 拒绝面为 37 个 AST 变体的浅模式匹配（walker ~150 行），31 条语料 0 解析失败、支持子集零误伤。
+- [`spike-just-bash-ifilesystem-conformance`](../research/spike-just-bash-ifilesystem-conformance.md)：**PASS** —— HoltFS SQLite 后端通过移植的上游契约测试 10/10（含 null byte 拒绝、根上越界 clamp）+ 端到端 9/9。一处事实修订：上游不存在可复用的 `runIFileSystemConformanceTests` 导出，落地改为「移植上游全部契约用例进 sdk-node CI」。
 
 ## Consequences
 
