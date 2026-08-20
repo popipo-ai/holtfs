@@ -143,7 +143,7 @@ pub fn public_error(error: &FsError) -> FsError {
 #[must_use]
 pub fn error_exit_code(error: &FsError) -> u8 {
     match error.code {
-        ErrorCode::InvalidInput | ErrorCode::InvalidPath => 2,
+        ErrorCode::InvalidInput | ErrorCode::InvalidPath | ErrorCode::UnsupportedSyntax => 2,
         ErrorCode::SchemaMissing | ErrorCode::SchemaVersionTooOld => 3,
         ErrorCode::Backend | ErrorCode::Timeout => 4,
         _ => 1,
@@ -172,6 +172,13 @@ mod tests {
     fn stable_error_exit_code_groups_are_distinct() {
         assert_eq!(
             error_exit_code(&FsError::new(ErrorCode::InvalidInput, "invalid")),
+            2
+        );
+        assert_eq!(
+            error_exit_code(&FsError::new(
+                ErrorCode::UnsupportedSyntax,
+                "unsupported syntax"
+            )),
             2
         );
         assert_eq!(

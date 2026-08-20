@@ -154,6 +154,12 @@ impl WorkspaceFs {
         &self.options
     }
 
+    /// Validated resource limits shared by the core and shell layers.
+    #[must_use]
+    pub const fn limits(&self) -> &Limits {
+        self.options.limits()
+    }
+
     pub(crate) fn write_context(&self) -> OpCtx<'static> {
         OpCtx::autonomous(self.actor.clone())
             .with_max_nodes_per_workspace(self.options.max_nodes_per_workspace())

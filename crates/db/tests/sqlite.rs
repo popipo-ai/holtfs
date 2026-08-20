@@ -393,6 +393,7 @@ async fn move_and_find_and_grep() {
         .await
         .expect("grep");
     assert_eq!(g.len(), 1);
+    assert_eq!(g[0].path.as_str(), "/dst/moved.md");
     assert_eq!(g[0].line_number, 2);
     assert_eq!(g[0].line, "second line");
 
@@ -409,6 +410,7 @@ async fn move_and_find_and_grep() {
         .await
         .expect("grep -i");
     assert_eq!(gi.len(), 1);
+    assert_eq!(gi[0].path.as_str(), "/dst/moved.md");
 }
 
 #[tokio::test]

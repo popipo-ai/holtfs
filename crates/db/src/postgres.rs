@@ -2343,6 +2343,7 @@ impl DbAdapter for PostgresAdapter {
                 .map_err(|e| map_db_err("grep text", &e))?;
             let Some(text) = text else { continue };
             let node = row_to_node(r)?;
+            let path = self.build_path(&mut conn, &node).await?;
             for (i, line) in text.lines().enumerate() {
                 let hit = if ignore_case {
                     line.to_lowercase().contains(&pattern.to_lowercase())
@@ -2352,7 +2353,12 @@ impl DbAdapter for PostgresAdapter {
                 if hit {
                     #[allow(clippy::cast_possible_truncation)]
                     // 行号从 1 起；行数上限由配额（max_output_bytes）先行截断
-                    out.push(GrepHit::new(node.clone(), (i + 1) as u64, line.to_string()));
+                    out.push(GrepHit::new(
+                        node.clone(),
+                        path.clone(),
+                        (i + 1) as u64,
+                        line.to_string(),
+                    ));
                     if u64::try_from(out.len()).unwrap_or(u64::MAX) >= limit.get() {
                         return Ok(out);
                     }

@@ -223,6 +223,15 @@ pub struct Limits {
     /// 单命令输出最大字节数（防 cat 巨文件爆 context）。
     #[builder(default = 16 * 1024 * 1024)]
     pub max_output_bytes: u64,
+    /// 单次 shell 执行接受的最大 source 字节数。
+    #[builder(default = 64 * 1024)]
+    pub max_source_bytes: u64,
+    /// 单条 shell pipeline 的最大 stage 数。
+    #[builder(default = 16)]
+    pub max_pipe_stages: u64,
+    /// 单次 shell source 的最大 command 数。
+    #[builder(default = 64)]
+    pub max_command_count: u64,
     /// Database-backed operation deadline used by bounded find/grep execution.
     #[builder(default = Duration::from_secs(30))]
     #[serde(with = "duration_serde")]
@@ -259,6 +268,9 @@ impl Limits {
             ("max_find_results", self.max_find_results),
             ("max_grep_results", self.max_grep_results),
             ("max_output_bytes", self.max_output_bytes),
+            ("max_source_bytes", self.max_source_bytes),
+            ("max_pipe_stages", self.max_pipe_stages),
+            ("max_command_count", self.max_command_count),
         ] {
             if value == 0 {
                 return Err(config_error(name, format!("{name} must be non-zero")));
@@ -493,6 +505,9 @@ mod tests {
     fn limits_defaults_are_sane() {
         let l = Limits::default();
         assert!(l.max_file_size > 0);
+        assert!(l.max_source_bytes > 0);
+        assert!(l.max_pipe_stages > 0);
+        assert!(l.max_command_count > 0);
         assert!(l.grep_timeout > Duration::ZERO);
         l.validate().expect("default limits should validate");
         assert!(l.orphan_grace > l.operation_timeout);
@@ -504,6 +519,25 @@ mod tests {
         let error = zero.validate().expect_err("zero limit must fail");
         assert_eq!(error.code, ErrorCode::InvalidInput);
         assert_eq!(error.constraint.as_deref(), Some("max_file_size"));
+
+        for (limits, constraint) in [
+            (
+                Limits::builder().max_source_bytes(0).build(),
+                "max_source_bytes",
+            ),
+            (
+                Limits::builder().max_pipe_stages(0).build(),
+                "max_pipe_stages",
+            ),
+            (
+                Limits::builder().max_command_count(0).build(),
+                "max_command_count",
+            ),
+        ] {
+            let error = limits.validate().expect_err("zero shell limit must fail");
+            assert_eq!(error.code, ErrorCode::InvalidInput);
+            assert_eq!(error.constraint.as_deref(), Some(constraint));
+        }
 
         let grace = Limits::builder()
             .operation_timeout(Duration::from_secs(30))
@@ -522,6 +556,9 @@ mod tests {
             "max_find_results": 1,
             "max_grep_results": 1,
             "max_output_bytes": 1,
+            "max_source_bytes": 1,
+            "max_pipe_stages": 1,
+            "max_command_count": 1,
             "operation_timeout": { "secs": 0, "nanos": 500_000_000 },
             "staging_ttl": 10,
             "upload_ttl": 10,
