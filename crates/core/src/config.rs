@@ -8,7 +8,22 @@ use std::{num::NonZeroU64, time::Duration};
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
-use crate::{ErrorCode, FsError};
+use crate::{Dialect, ErrorCode, FsError};
+
+/// Resolve the supported database dialect from a connection URL without opening it.
+pub fn database_dialect(url: &str) -> Result<Dialect, FsError> {
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        Ok(Dialect::Postgres)
+    } else if url.starts_with("sqlite:") {
+        Ok(Dialect::Sqlite)
+    } else {
+        Err(FsError::new(
+            ErrorCode::InvalidInput,
+            "database URL must use the postgres, postgresql, or sqlite scheme",
+        )
+        .with_constraint("database_url"))
+    }
+}
 
 /// 校验 PostgreSQL schema 标识符。
 ///
@@ -60,7 +75,9 @@ impl FsConfig {
                 "database URL must not be empty",
             ));
         }
-        validate_schema_name(&self.db.schema)?;
+        if database_dialect(&self.db.url)? == Dialect::Postgres {
+            validate_schema_name(&self.db.schema)?;
+        }
         if self.db.pool_size == 0 {
             return Err(config_error(
                 "database_pool_size",

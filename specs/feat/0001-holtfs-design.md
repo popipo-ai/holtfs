@@ -128,10 +128,11 @@ P4 全量实现前先做真实 facade 竖切：SQLite + memory 的 `open → mkd
 - `holtfs-db`（postgres/sqlite adapter）**不含迁移逻辑**，假设契约已满足；其契约测试以 dev-dependency 方式用 holtfs-schema provisioning 测试库——测试消费的 DDL 与用户得到的完全一致
 - facade crate 提供 feature `migrate`（默认开）：`open_with_migration(config, workspace, actor)` = `migrate()` + `ensure_schema()` + adapter 装配；`open(config, workspace, actor)` 只做 `ensure_schema()` + adapter 装配。组合放在 facade，不纠缠进 core——从零用户 DX 不退化，存量用户零侵入
 - schema 命名空间可配（`DbConfig.schema`，默认 `"holtfs"`），成本极低（adapter 拼标识符时用配置值），让「跑在别人的 DB 上」真实可行。**明确不做**列名/表名全映射（ORM 式 BYO-schema）——SQL 生成全面动态化的复杂度爆炸换不来现实收益
+- 最小权限部署可由管理员预建并转交 schema ownership；迁移角色不需要数据库级 `CREATE`。迁移仍尝试幂等建 schema，但权限不足时只在后续限定表 DDL 确认目标 schema 确实存在且可写
 
 ### 5.5 doctor 让契约分层闭环
 
-`holtfs doctor --check-schema`：对迁移用户是 drift 检测（表是否被外人动过、checksum 是否对得上）；对 BYO-schema 用户是 conformance 验证（逐列/约束/索引核对，不要求存在 migrations 表）。没有它，BYO 用户的手写 schema 出偏差时只能在运行期踩坑。
+`holtfs doctor` 固定执行 schema version、checksum 与结构 conformance 检查：对迁移用户是 drift 检测（表是否被外人动过、checksum 是否对得上）；BYO-schema 用户按 §5.4 写入对应版本行后，同样接受逐列/约束/索引核对。检查不可关闭，避免部署把未知结构误报为健康。
 
 ## 6. 数据模型（Schema 契约 v1，`holtfs` 独立 schema）
 
@@ -432,7 +433,7 @@ impl StagingSession {
 
 **单二进制 `holtfs`**（cargo-dist 预编译发布）：
 - `holtfs migrate up|status --db postgres://... [--dry-run]`（实现来自 holtfs-schema crate，见 §5.4）
-- `holtfs doctor --db ... --storage s3://...`：DB 连通/PG 版本/`NULLS NOT DISTINCT`/trgm/S3 读写/presign/孤儿对象扫描；`--check-schema` 做契约 conformance/drift 验证（见 §5.5）
+- `holtfs doctor --db ... --storage s3 --s3-endpoint ... --s3-bucket ...`：DB 连通/PG 版本/schema conformance 与 drift/trgm/越界表权限/storage 读写复制列举删除/presign 真 HTTP/孤儿对象 dry scan（见 §5.5）
 - `holtfs demo`：sqlite + memory storage 零依赖演示
 - `holtfs sh --db ... --storage ... --workspace <id>`：人用交互 shell（rustyline，tab 补全），agent 视角调试；与 `CommandRegistry`/执行器一起归 P3，P2 不提供占位子命令
 
@@ -480,7 +481,7 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 - **VFS 接口标准化站位**（**归 P4**，sdk-node 排期前定论）：`@cloudflare/dofs` 已发布 VFS 抽象与 `@platformatic/vfs` provider。若 Node 侧 VFS 接口形成事实标准，sdk-node 是否应实现该 provider 接口，把生态站位从"竞争"改为"实现"。→ `spike-platformatic-vfs-provider.md`
 - `holtfs.workspaces` 便利表是否默认启用（或纯外部管理 workspace_id）
 - GitHub org 命名空间：npm scope 用 `@holtfs`（npm 上 `holtfs` 未验证，holt 已验证可用；发布前确认）
-- BYO-schema 用户的契约验证体验：`doctor --check-schema` 在 P2 落地后回访，确认 conformance 报告是否足以替代迁移工具
+- BYO-schema 用户的契约验证体验：`doctor` 在 P2 落地后回访，确认 conformance 报告是否足以支撑自行 provision
 
 ## 附录 A. 后续设计考虑（已记录，暂不做）
 

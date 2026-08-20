@@ -12,12 +12,37 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use holtfs_core::{Dialect, ErrorCode, FsError, validate_schema_name};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{AnyConnection, Executor as _, Row};
 
 /// 当前 schema 契约版本（整数递增；runtime 要求 `max(schema_migrations.version) >=
 /// SCHEMA_VERSION`）。
 pub const SCHEMA_VERSION: i32 = 2;
+
+/// One deterministic migration produced without contacting a database.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct PlannedMigration {
+    /// Contract version to be recorded after applying the SQL.
+    pub version: i32,
+    /// SHA-256 of the canonical embedded migration source.
+    pub checksum: String,
+    /// Executable SQL after checksum and PostgreSQL namespace substitution.
+    pub sql: String,
+}
+
+/// Complete deterministic migration plan for one dialect and namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct MigrationPlan {
+    /// Stable dialect name.
+    pub dialect: &'static str,
+    /// Requested PostgreSQL namespace; retained for SQLite output for transparency.
+    pub schema: String,
+    /// All known migrations in ascending version order.
+    pub migrations: Vec<PlannedMigration>,
+}
 
 /// PostgreSQL 方言的内嵌迁移（与契约 v1 逐字一致）。
 pub const POSTGRES_0001: &str = include_str!("../migrations/postgres/0001_init.sql");
@@ -83,6 +108,31 @@ fn checksum(sql: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// Build the complete migration plan without opening a database connection.
+///
+/// This is the only API used by CLI dry runs, making the no-connect guarantee structural rather
+/// than dependent on runtime branching around a connection object.
+pub fn plan(dialect: Dialect, schema: &str) -> Result<MigrationPlan, FsError> {
+    validate_namespace(dialect, schema)?;
+    let migrations = (1..=SCHEMA_VERSION)
+        .map(|version| {
+            let source = dialect_sql(dialect, version)?;
+            let checksum = checksum(source);
+            let sql = substitute_schema(&source.replace("$CHECKSUM$", &checksum), dialect, schema);
+            Ok(PlannedMigration {
+                version,
+                checksum,
+                sql,
+            })
+        })
+        .collect::<Result<Vec<_>, FsError>>()?;
+    Ok(MigrationPlan {
+        dialect: dialect.as_str(),
+        schema: schema.to_string(),
+        migrations,
+    })
+}
+
 // sha2 的 Digest::finalize 输出是 GenericArray，hex 编码手写以避免多一个依赖。
 mod hex {
     use std::fmt::Write as _;
@@ -145,16 +195,27 @@ pub async fn migrate(
         for stmt in split_statements(&sql) {
             let res = conn.execute(stmt.as_str()).await;
             if let Err(e) = res {
-                // CREATE EXTENSION 是可选加速（契约 §3.6）。并发迁移在同一实例上同时
-                // 建扩展会撞 PG catalog 竞态（pg_extension_name_index duplicate key），
-                // 该错误对 `IF NOT EXISTS` 语句安全忽略。
-                let is_create_extension = stmt
-                    .trim_start()
-                    .to_uppercase()
-                    .starts_with("CREATE EXTENSION");
-                let is_concurrent_ext_dup = e.to_string().contains("pg_extension_name_index");
-                if is_create_extension && is_concurrent_ext_dup {
-                    tracing::warn!("concurrent CREATE EXTENSION race tolerated");
+                // pg_trgm 与对应 GIN index 都是可选加速（契约 §3.6）。权限不足、扩展
+                // 不可用或并发建扩展失败都只降级 grep 性能，不得阻断规范表的迁移。
+                let normalized = stmt.trim_start().to_uppercase();
+                let is_optional_trgm = (normalized.starts_with("CREATE EXTENSION")
+                    && normalized.contains("PG_TRGM"))
+                    || normalized.contains("REVISIONS_CONTENT_TRGM_IDX");
+                let is_preprovisioned_schema =
+                    dialect == Dialect::Postgres && normalized.starts_with("CREATE SCHEMA");
+                if is_preprovisioned_schema {
+                    // A least-privilege role may own a schema provisioned by an administrator but
+                    // lack database-level CREATE. Continuing is safe: if the schema is not really
+                    // present and writable, the immediately following table DDL still fails.
+                    tracing::warn!(
+                        "schema creation was not permitted; continuing with the expected \
+                         preprovisioned namespace"
+                    );
+                } else if is_optional_trgm {
+                    tracing::warn!(
+                        "optional pg_trgm acceleration could not be provisioned; grep remains \
+                         correct without it"
+                    );
                 } else {
                     return Err(backend_err("migrate statement", e));
                 }
@@ -832,7 +893,6 @@ const POSTGRES_REQUIRED_INDEXES: &[&str] = &[
     "nodes_children_idx",
     "nodes_ws_idx",
     "revisions_node_idx",
-    "revisions_content_trgm_idx",
     "op_log_idem_idx",
     "op_log_ws_time_idx",
     "op_log_node_idx",
@@ -1338,6 +1398,38 @@ mod tests {
         assert_eq!(checksum(POSTGRES_0002).len(), 64);
         assert_ne!(checksum(POSTGRES_0001), checksum(SQLITE_0001));
         assert_ne!(checksum(POSTGRES_0002), checksum(SQLITE_0002));
+    }
+
+    #[test]
+    fn plan_is_pure_deterministic_and_substitutes_postgres_schema() {
+        let first = plan(Dialect::Postgres, "alternate").expect("first plan");
+        let second = plan(Dialect::Postgres, "alternate").expect("second plan");
+        assert_eq!(first, second);
+        assert_eq!(first.migrations.len(), SCHEMA_VERSION as usize);
+        assert!(
+            first
+                .migrations
+                .iter()
+                .all(|migration| migration.checksum.len() == 64)
+        );
+        assert!(
+            first
+                .migrations
+                .iter()
+                .all(|migration| !migration.sql.contains("$CHECKSUM$"))
+        );
+        assert!(
+            first
+                .migrations
+                .iter()
+                .all(|migration| !migration.sql.contains("holtfs."))
+        );
+        assert!(
+            first
+                .migrations
+                .first()
+                .is_some_and(|migration| { migration.sql.contains("alternate.schema_migrations") })
+        );
     }
 
     #[test]

@@ -30,6 +30,7 @@ holtfs-db = { version = "0.1.0", path = "crates/db" }
 holtfs-schema = { version = "0.1.0", path = "crates/schema" }
 holtfs-storage = { version = "0.1.0", path = "crates/storage" }
 holtfs-shell = { version = "0.1.0", path = "crates/shell" }
+holtfs = { version = "0.1.0", path = "crates/facade" }
 
 # Async runtime & utilities
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time"] }
@@ -58,7 +59,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-r
 # Testing
 proptest = "1"
 tempfile = "3"
-reqwest = { version = "0.12", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rusty-s3 = "0.10"
 testcontainers-modules = { version = "0.15", features = ["minio", "postgres"] }
 

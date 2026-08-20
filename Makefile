@@ -9,6 +9,7 @@ test:
 
 test-contract:
 	@cargo test -p holtfs --test contract_matrix --all-features --locked -- --ignored --nocapture
+	@cargo test -p holtfs-cli --test doctor_contract --all-features --locked -- --ignored --nocapture
 
 fmt:
 	@cargo +nightly fmt
