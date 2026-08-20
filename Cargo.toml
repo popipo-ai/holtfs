@@ -63,7 +63,7 @@ rusty-s3 = "0.10"
 testcontainers-modules = { version = "0.15", features = ["minio", "postgres"] }
 
 # Object storage (P2)
-object_store = { version = "0.12", features = ["aws", "fs"] }
+object_store = { version = "0.14.1", features = ["aws", "fs"] }
 
 # CLI (P2)
 clap = { version = "4", features = ["derive", "env"] }

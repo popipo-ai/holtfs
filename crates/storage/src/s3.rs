@@ -1,4 +1,4 @@
-//! S3 兼容后端（基于 `object_store` 0.12 包装）。
+//! S3 兼容后端（基于 `object_store` 0.14 包装）。
 //!
 //! 覆盖 AWS S3 / R2 / MinIO / OSS / Supabase Storage——S3 兼容端点一律
 //! path-style（spike-object-store-presign 实测）。
@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use holtfs_core::{ErrorCode, FsError, S3Config, StorageAdapter, StorageCaps};
 use object_store::{
-    Attribute, Attributes, ObjectStore as _, PutPayload,
+    Attribute, Attributes, ObjectStore as _, ObjectStoreExt as _, PutPayload,
     aws::{AmazonS3, AmazonS3Builder},
     path::Path as StorePath,
     signer::Signer as _,
