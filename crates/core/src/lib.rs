@@ -2,9 +2,10 @@
 //!
 //! 职责（见 `specs/feat/0001-holtfs-design.md` §8）：
 //! - 树模型与路径解析（parent_id 邻接表）
-//! - L0 op 原语（`ops`）：resolve/create_node/write_revision/move_node/soft_delete 等
-//! - L1 语义接口（`fs`）：read/write/mkdir/move/remove/list/find/grep/stat/url/log/undo
-//! - op log 审计、结构化错误 `FsError`、配置 `FsConfig`
+//! - L0 op 原语（[`ops`]）：组合 port 的编排（inline/external 分流、hash 先行）
+//! - L1 语义接口（[`fs`]）：`WorkspaceFs` —— read/write/mkdir/move/remove/list/
+//!   find/grep/stat/url/log/undo + `with_tx` 同事务域门面
+//! - op log 审计、结构化错误 [`FsError`]、配置 [`FsConfig`]
 //!
 //! 依赖方向（不可反转）：port trait（[`ports::DbAdapter`] / [`ports::StorageAdapter`]）
 //! 与领域类型定义在本 crate；adapter 实现 crate（`holtfs-db` / `holtfs-storage`）
@@ -14,12 +15,15 @@
 
 pub mod config;
 pub mod error;
+pub mod fs;
+pub mod ops;
 pub mod path;
 pub mod ports;
 pub mod types;
 
 pub use config::{DbConfig, FsConfig, Limits, S3Config, StorageBackend, StorageConfig};
 pub use error::{ErrorCode, FsError};
+pub use fs::{FileContent, NodeStat, ScopedFs, WorkspaceFs, WriteOpts};
 pub use path::{MAX_SEGMENT_LEN, WorkspacePath};
 pub use ports::{DbAdapter, StorageAdapter, StorageCaps};
 pub use types::{

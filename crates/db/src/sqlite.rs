@@ -294,44 +294,11 @@ impl DbAdapter for SqliteAdapter {
     }
 
     async fn resolve_path(&self, ws: Uuid, path: &WorkspacePath) -> Result<Node, FsError> {
-        if path.is_root() {
-            return Err(FsError::new(
-                ErrorCode::InvalidPath,
-                "root has no node; use list_children(None)",
-            ));
-        }
-        let mut parent: Option<String> = None;
-        let mut node: Option<Node> = None;
-        for seg in path.segments() {
-            let row = match &parent {
-                None => sqlx::query(
-                    "SELECT * FROM holtfs_nodes WHERE workspace_id=? AND parent_id IS NULL AND \
-                     name=? AND deleted_at IS NULL",
-                )
-                .bind(ws.to_string())
-                .bind(seg)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| map_db_err("resolve_path", &e))?,
-                Some(p) => sqlx::query(
-                    "SELECT * FROM holtfs_nodes WHERE workspace_id=? AND parent_id=? AND name=? \
-                     AND deleted_at IS NULL",
-                )
-                .bind(ws.to_string())
-                .bind(p)
-                .bind(seg)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| map_db_err("resolve_path", &e))?,
-            };
-            let Some(row) = row else {
-                return Err(FsError::not_found(path.as_str()));
-            };
-            let n = row_to_node(&row)?;
-            parent = Some(n.id.to_string());
-            node = Some(n);
-        }
-        node.ok_or_else(|| FsError::not_found(path.as_str()))
+        self.resolve_path_impl(ws, path, false).await
+    }
+
+    async fn resolve_path_any(&self, ws: Uuid, path: &WorkspacePath) -> Result<Node, FsError> {
+        self.resolve_path_impl(ws, path, true).await
     }
 
     async fn get_node(&self, ws: Uuid, id: Uuid) -> Result<Node, FsError> {
@@ -394,6 +361,18 @@ impl DbAdapter for SqliteAdapter {
         .map_err(|e| map_db_err("read_current", &e))?;
         let Some(row) = row else {
             return Err(FsError::not_found(format!("current revision of {node}")));
+        };
+        row_to_revision(&row)
+    }
+
+    async fn read_revision(&self, id: Uuid) -> Result<Revision, FsError> {
+        let row = sqlx::query("SELECT * FROM holtfs_revisions WHERE id=?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_db_err("read_revision", &e))?;
+        let Some(row) = row else {
+            return Err(FsError::not_found(format!("revision {id}")));
         };
         row_to_revision(&row)
     }
@@ -571,13 +550,15 @@ impl DbAdapter for SqliteAdapter {
             return Ok(out);
         }
 
-        // CAS 检查
+        // CAS 检查：base=None 表示不检查（强制覆盖）；Some(expected) 才比较。
         let expected = rev.base_revision_id.map(|u| u.to_string());
-        if cur != expected {
-            return Err(FsError::conflict(
-                format!("node {node_s}"),
-                format!("current={cur:?} != base={expected:?}"),
-            ));
+        if let Some(expected) = &expected {
+            if cur.as_deref() != Some(expected.as_str()) {
+                return Err(FsError::conflict(
+                    format!("node {node_s}"),
+                    format!("current={cur:?} != base=Some({expected})"),
+                ));
+            }
         }
 
         let rid = Uuid::new_v4().to_string();
@@ -957,6 +938,58 @@ impl DbAdapter for SqliteAdapter {
 // ---------- 辅助 ----------
 
 impl SqliteAdapter {
+    /// 路径解析的实现（`include_deleted=true` 时不滤软删除——restore 用）。
+    async fn resolve_path_impl(
+        &self,
+        ws: Uuid,
+        path: &WorkspacePath,
+        include_deleted: bool,
+    ) -> Result<Node, FsError> {
+        if path.is_root() {
+            return Err(FsError::new(
+                ErrorCode::InvalidPath,
+                "root has no node; use list_children(None)",
+            ));
+        }
+        let deleted_filter = if include_deleted {
+            ""
+        } else {
+            "AND deleted_at IS NULL"
+        };
+        let mut parent: Option<String> = None;
+        let mut node: Option<Node> = None;
+        for seg in path.segments() {
+            let row = match &parent {
+                None => sqlx::query(&format!(
+                    "SELECT * FROM holtfs_nodes WHERE workspace_id=? AND parent_id IS NULL AND \
+                     name=? {deleted_filter}"
+                ))
+                .bind(ws.to_string())
+                .bind(seg)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| map_db_err("resolve_path", &e))?,
+                Some(p) => sqlx::query(&format!(
+                    "SELECT * FROM holtfs_nodes WHERE workspace_id=? AND parent_id=? AND name=? \
+                     {deleted_filter}"
+                ))
+                .bind(ws.to_string())
+                .bind(p)
+                .bind(seg)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| map_db_err("resolve_path", &e))?,
+            };
+            let Some(row) = row else {
+                return Err(FsError::not_found(path.as_str()));
+            };
+            let n = row_to_node(&row)?;
+            parent = Some(n.id.to_string());
+            node = Some(n);
+        }
+        node.ok_or_else(|| FsError::not_found(path.as_str()))
+    }
+
     /// 由节点沿父链向上构造其 workspace 绝对路径。
     async fn build_path(&self, node: &Node) -> Result<WorkspacePath, FsError> {
         let mut segs = vec![node.name.clone()];

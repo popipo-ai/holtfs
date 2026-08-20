@@ -247,43 +247,11 @@ impl DbAdapter for PostgresAdapter {
     }
 
     async fn resolve_path(&self, ws: Uuid, path: &WorkspacePath) -> Result<Node, FsError> {
-        if path.is_root() {
-            return Err(FsError::new(
-                ErrorCode::InvalidPath,
-                "root has no node; use list_children(None)",
-            ));
-        }
-        let nodes = self.t("nodes");
-        let mut parent: Option<Uuid> = None;
-        let mut node: Option<Node> = None;
-        for seg in path.segments() {
-            let sql = match &parent {
-                None => format!(
-                    "SELECT * FROM {nodes} WHERE workspace_id=$1 AND parent_id IS NULL AND \
-                     name=$2 AND deleted_at IS NULL"
-                ),
-                Some(_) => format!(
-                    "SELECT * FROM {nodes} WHERE workspace_id=$1 AND parent_id=$2 AND name=$3 AND \
-                     deleted_at IS NULL"
-                ),
-            };
-            let mut q = sqlx::query(&sql).bind(ws);
-            if let Some(p) = parent {
-                q = q.bind(p);
-            }
-            let row = q
-                .bind(seg)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| map_db_err("resolve_path", &e))?;
-            let Some(row) = row else {
-                return Err(FsError::not_found(path.as_str()));
-            };
-            let n = row_to_node(&row)?;
-            parent = Some(n.id);
-            node = Some(n);
-        }
-        node.ok_or_else(|| FsError::not_found(path.as_str()))
+        self.resolve_path_impl(ws, path, false).await
+    }
+
+    async fn resolve_path_any(&self, ws: Uuid, path: &WorkspacePath) -> Result<Node, FsError> {
+        self.resolve_path_impl(ws, path, true).await
     }
 
     async fn get_node(&self, ws: Uuid, id: Uuid) -> Result<Node, FsError> {
@@ -348,6 +316,19 @@ impl DbAdapter for PostgresAdapter {
         .map_err(|e| map_db_err("read_current", &e))?;
         let Some(row) = row else {
             return Err(FsError::not_found(format!("current revision of {node}")));
+        };
+        row_to_revision(&row)
+    }
+
+    async fn read_revision(&self, id: Uuid) -> Result<Revision, FsError> {
+        let revisions = self.t("revisions");
+        let row = sqlx::query(&format!("SELECT * FROM {revisions} WHERE id=$1"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_db_err("read_revision", &e))?;
+        let Some(row) = row else {
+            return Err(FsError::not_found(format!("revision {id}")));
         };
         row_to_revision(&row)
     }
@@ -531,12 +512,14 @@ impl DbAdapter for PostgresAdapter {
             return Ok(out);
         }
 
-        let expected = rev.base_revision_id;
-        if cur != expected {
-            return Err(FsError::conflict(
-                format!("node {node}"),
-                format!("current={cur:?} != base={expected:?}"),
-            ));
+        // CAS 检查：base=None 表示不检查（强制覆盖）；Some(expected) 才比较。
+        if let Some(expected) = rev.base_revision_id {
+            if cur != Some(expected) {
+                return Err(FsError::conflict(
+                    format!("node {node}"),
+                    format!("current={cur:?} != base=Some({expected})"),
+                ));
+            }
         }
 
         let rid = Uuid::new_v4();
@@ -943,6 +926,57 @@ impl DbAdapter for PostgresAdapter {
 // ---------- 辅助 ----------
 
 impl PostgresAdapter {
+    /// 路径解析的实现（`include_deleted=true` 时不滤软删除——restore 用）。
+    async fn resolve_path_impl(
+        &self,
+        ws: Uuid,
+        path: &WorkspacePath,
+        include_deleted: bool,
+    ) -> Result<Node, FsError> {
+        if path.is_root() {
+            return Err(FsError::new(
+                ErrorCode::InvalidPath,
+                "root has no node; use list_children(None)",
+            ));
+        }
+        let nodes = self.t("nodes");
+        let deleted_filter = if include_deleted {
+            ""
+        } else {
+            "AND deleted_at IS NULL"
+        };
+        let mut parent: Option<Uuid> = None;
+        let mut node: Option<Node> = None;
+        for seg in path.segments() {
+            let sql = match &parent {
+                None => format!(
+                    "SELECT * FROM {nodes} WHERE workspace_id=$1 AND parent_id IS NULL AND \
+                     name=$2 {deleted_filter}"
+                ),
+                Some(_) => format!(
+                    "SELECT * FROM {nodes} WHERE workspace_id=$1 AND parent_id=$2 AND name=$3 \
+                     {deleted_filter}"
+                ),
+            };
+            let mut q = sqlx::query(&sql).bind(ws);
+            if let Some(p) = parent {
+                q = q.bind(p);
+            }
+            let row = q
+                .bind(seg)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| map_db_err("resolve_path", &e))?;
+            let Some(row) = row else {
+                return Err(FsError::not_found(path.as_str()));
+            };
+            let n = row_to_node(&row)?;
+            parent = Some(n.id);
+            node = Some(n);
+        }
+        node.ok_or_else(|| FsError::not_found(path.as_str()))
+    }
+
     async fn build_path(&self, node: &Node) -> Result<WorkspacePath, FsError> {
         let nodes = self.t("nodes");
         let mut segs = vec![node.name.clone()];

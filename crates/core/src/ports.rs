@@ -43,6 +43,10 @@ pub trait DbAdapter: Send + Sync {
     /// 按 workspace 绝对路径解析到节点。找不到返回 `not_found`。
     async fn resolve_path(&self, ws: Uuid, path: &WorkspacePath) -> Result<Node, FsError>;
 
+    /// 按路径解析，包含已软删除的节点（restore 用——软删除的节点
+    /// resolve_path 查不到，restore 需要先定位到它）。
+    async fn resolve_path_any(&self, ws: Uuid, path: &WorkspacePath) -> Result<Node, FsError>;
+
     /// 按 id 取节点。
     async fn get_node(&self, ws: Uuid, id: Uuid) -> Result<Node, FsError>;
 
@@ -55,6 +59,9 @@ pub trait DbAdapter: Send + Sync {
 
     /// 读节点的当前 committed revision。
     async fn read_current(&self, node: Uuid) -> Result<Revision, FsError>;
+
+    /// 按 id 读任意 revision（undo 用；不论 status）。
+    async fn read_revision(&self, id: Uuid) -> Result<Revision, FsError>;
 
     /// 新建节点（文件带初始 revision；目录 `rev` 为 `None`）。单事务内完成
     /// 幂等检查 + 写入 + op log。同名同级冲突返回 `already_exists`。
