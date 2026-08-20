@@ -28,3 +28,4 @@ P1 core/db/storage 已实现；PostgreSQL 17 + MinIO testcontainers 六组合契
 | [spike-just-bash-ifilesystem-conformance](./research/spike-just-bash-ifilesystem-conformance.md) | 2026-08-15 | PASS：HoltFS SQLite 后端通过移植的 just-bash 契约测试 10/10 + 端到端 9/9；官方无可复用 conformance 导出（ADR-0004 措辞需修订） |
 | [spike-object-store-presign](./research/spike-object-store-presign.md) | 2026-08-15 | PASS：object_store 0.12 presign GET/PUT 在 MinIO（7/7）与 Supabase Storage（put + presign GET/PUT）全通；R2/OSS 待凭证回归 |
 | [spike-sqlite-unique-nulls](./research/spike-sqlite-unique-nulls.md) | 2026-08-15 | PASS：SQLite 两个部分唯一索引正确模拟 `NULLS NOT DISTINCT`（含软删除排除与并发竞态），契约 D1 成立 |
+| [spike-go-sdk-ffi](./research/spike-go-sdk-ffi.md) | 2026-08-20 | PASS WITH GATES：UniFFI 私有桥 + cgo + Rust staticlib 可交付静态 Go consumer；P4 需补 Tokio runtime、context 取消、glibc/musl 矩阵与生成稳定性 gate |
