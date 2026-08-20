@@ -3,7 +3,7 @@
 //! 固化 spike-sqlite-unique-nulls 的 10 断言 + 写路径幂等/CAS 用例。
 //! 用真实内存 SQLite 库（`sqlite::memory:`），经 holtfs-schema 的 migrate 建表。
 
-use std::str::FromStr as _;
+use std::{num::NonZeroU64, str::FromStr as _};
 
 use holtfs_core::{
     Actor, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, IntegrityStatus, NewRevision,
@@ -346,25 +346,50 @@ async fn move_and_find_and_grep() {
 
     // find（glob）
     let hits = a
-        .find(ws, None, "*.md", DbReadCtx::autonomous())
+        .find(
+            ws,
+            None,
+            "*.md",
+            NonZeroU64::new(100).unwrap_or(NonZeroU64::MIN),
+            DbReadCtx::autonomous(),
+        )
         .await
         .expect("find *.md");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].path.as_str(), "/dst/moved.md");
     let wrong_case = a
-        .find(ws, None, "*.MD", DbReadCtx::autonomous())
+        .find(
+            ws,
+            None,
+            "*.MD",
+            NonZeroU64::new(100).unwrap_or(NonZeroU64::MIN),
+            DbReadCtx::autonomous(),
+        )
         .await
         .expect("case-sensitive find");
     assert!(wrong_case.is_empty(), "basename glob is case-sensitive");
     let invalid_glob = a
-        .find(ws, None, "dst/*.md", DbReadCtx::autonomous())
+        .find(
+            ws,
+            None,
+            "dst/*.md",
+            NonZeroU64::new(100).unwrap_or(NonZeroU64::MIN),
+            DbReadCtx::autonomous(),
+        )
         .await
         .expect_err("find -name glob must reject path separators");
     assert_eq!(invalid_glob.code, ErrorCode::InvalidInput);
 
     // grep（内容子串 + 行号）
     let g = a
-        .grep(ws, None, "second", false, DbReadCtx::autonomous())
+        .grep(
+            ws,
+            None,
+            "second",
+            false,
+            NonZeroU64::new(100).unwrap_or(NonZeroU64::MIN),
+            DbReadCtx::autonomous(),
+        )
         .await
         .expect("grep");
     assert_eq!(g.len(), 1);
@@ -373,7 +398,14 @@ async fn move_and_find_and_grep() {
 
     // grep -i
     let gi = a
-        .grep(ws, None, "HELLO", true, DbReadCtx::autonomous())
+        .grep(
+            ws,
+            None,
+            "HELLO",
+            true,
+            NonZeroU64::new(100).unwrap_or(NonZeroU64::MIN),
+            DbReadCtx::autonomous(),
+        )
         .await
         .expect("grep -i");
     assert_eq!(gi.len(), 1);

@@ -85,8 +85,13 @@ impl StagingSession {
         opts: WriteOpts,
     ) -> Result<StagedOpRecord, FsError> {
         self.ensure_open().await?;
-        let revision =
-            ops::prepare_write_revision(path, &content, &opts, self.fs.inline_threshold)?;
+        let revision = ops::prepare_write_revision(
+            path,
+            &content,
+            &opts,
+            self.fs.options.inline_threshold(),
+            self.fs.options.max_file_size(),
+        )?;
         self.append_write(path, content, revision).await
     }
 
@@ -103,8 +108,13 @@ impl StagingSession {
             .fs
             .prepare_edit(path, old, new, opts, DbReadCtx::autonomous())
             .await?;
-        let revision =
-            ops::prepare_write_revision(path, &content, &opts, self.fs.inline_threshold)?;
+        let revision = ops::prepare_write_revision(
+            path,
+            &content,
+            &opts,
+            self.fs.options.inline_threshold(),
+            self.fs.options.max_file_size(),
+        )?;
         self.append_write(path, content, revision).await
     }
 
@@ -157,7 +167,7 @@ impl StagingSession {
         self.ensure_open_or_committed().await?;
         self.fs
             .db
-            .commit_staged(self.session_id, OpCtx::autonomous(self.fs.actor.clone()))
+            .commit_staged(self.session_id, self.fs.write_context())
             .await
     }
 
@@ -312,6 +322,13 @@ impl WorkspaceFs {
                     .with_constraint("staging_ttl"),
             );
         }
+        if ttl > self.options.limits().staging_ttl {
+            return Err(FsError::new(
+                ErrorCode::QuotaExceeded,
+                "requested staging TTL exceeds the configured staging_ttl limit",
+            )
+            .with_constraint("staging_ttl"));
+        }
         let mut context = OpCtx::autonomous(self.actor.clone());
         if let Some(key) = idempotency_key {
             context = context.with_idempotency_key(key);
@@ -335,12 +352,6 @@ impl WorkspaceFs {
         ttl: Duration,
         opts: WriteOpts,
     ) -> Result<UploadTicket, FsError> {
-        if !self.storage.capabilities().presign_put {
-            return Err(FsError::unsupported(
-                "request_upload (presign PUT)",
-                "current storage backend",
-            ));
-        }
         if opts
             .mime_type
             .as_deref()
@@ -349,6 +360,30 @@ impl WorkspaceFs {
             return Err(FsError::new(
                 ErrorCode::InvalidInput,
                 "request_upload mime_type conflicts with WriteOpts.mime_type",
+            ));
+        }
+        if expected_size > self.options.max_file_size().get() {
+            return Err(FsError::new(
+                ErrorCode::QuotaExceeded,
+                format!(
+                    "expected upload size {expected_size} exceeds the {}-byte max_file_size limit",
+                    self.options.max_file_size().get()
+                ),
+            )
+            .with_path(path.as_str())
+            .with_constraint("max_file_size"));
+        }
+        if ttl > self.options.limits().upload_ttl {
+            return Err(FsError::new(
+                ErrorCode::QuotaExceeded,
+                "requested upload TTL exceeds the configured upload_ttl limit",
+            )
+            .with_constraint("upload_ttl"));
+        }
+        if !self.storage.capabilities().presign_put {
+            return Err(FsError::unsupported(
+                "request_upload (presign PUT)",
+                "current storage backend",
             ));
         }
 
@@ -388,6 +423,14 @@ impl WorkspaceFs {
     /// Verify and atomically publish a browser-upload request.
     pub async fn finalize_upload(&self, upload_id: Uuid) -> Result<Node, FsError> {
         let request = self.load_upload_for_workspace(upload_id).await?;
+        if request.expected_size > self.options.max_file_size().get() {
+            return Err(FsError::new(
+                ErrorCode::QuotaExceeded,
+                "persisted upload exceeds the configured max_file_size limit",
+            )
+            .with_path(request.path.as_str())
+            .with_constraint("max_file_size"));
+        }
         match request.status {
             UploadStatus::Committed => return self.upload_result_node(&request).await,
             UploadStatus::Aborted => {
@@ -492,7 +535,7 @@ impl WorkspaceFs {
         );
         let committed = self
             .db
-            .commit_upload(request.id, revision, OpCtx::autonomous(self.actor.clone()))
+            .commit_upload(request.id, revision, self.write_context())
             .await?;
         self.release_upload_lease(lease_id).await;
         if let Err(error) = self.storage.delete(&request.staging_key).await {
@@ -519,12 +562,24 @@ impl WorkspaceFs {
         mode.validate()?;
         reject_reserved_borrowed_key(key)?;
 
-        let mut context = OpCtx::autonomous(self.actor.clone());
+        let mut context = self.write_context();
         if let Some(idempotency_key) = opts.idempotency_key.clone() {
             context = context.with_idempotency_key(idempotency_key);
         }
         let target = ops::resolve_write_target(&*self.db, self.ws, path, &mut context).await?;
         let object = self.storage.head(key).await?;
+        if object.size_bytes > self.options.max_file_size().get() {
+            return Err(FsError::new(
+                ErrorCode::QuotaExceeded,
+                format!(
+                    "adopted object size {} exceeds the {}-byte max_file_size limit",
+                    object.size_bytes,
+                    self.options.max_file_size().get()
+                ),
+            )
+            .with_path(path.as_str())
+            .with_constraint("max_file_size"));
+        }
         let object_size = i64::try_from(object.size_bytes).map_err(|_| {
             FsError::new(
                 ErrorCode::InvalidInput,
@@ -534,7 +589,7 @@ impl WorkspaceFs {
         let (hash, size_bytes, integrity) = match mode {
             AdoptMode::Verify => {
                 let stream = self.storage.get_stream(key).await?;
-                let digest = ops::digest_stream(stream, stream_limit(object.size_bytes)).await?;
+                let digest = ops::digest_stream(stream, self.options.max_file_size()).await?;
                 if digest.size_bytes != object.size_bytes {
                     return Err(FsError::new(
                         ErrorCode::Conflict,
@@ -629,6 +684,19 @@ impl WorkspaceFs {
         self.process_gc_batch(&options, now, &mut batch, &mut state)
             .await?;
         Ok(state.into_report())
+    }
+
+    /// Build GC options from the validated runtime defaults.
+    pub fn default_gc_options(&self, dry_run: bool) -> Result<GcOptions, FsError> {
+        let batch_size = std::num::NonZeroUsize::new(self.options.limits().gc_batch_size)
+            .ok_or_else(|| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    "validated gc_batch_size unexpectedly became zero",
+                )
+                .with_constraint("gc_batch_size")
+            })?;
+        GcOptions::new(self.options.limits().orphan_grace, batch_size, dry_run)
     }
 
     async fn process_gc_batch(

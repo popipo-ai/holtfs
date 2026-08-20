@@ -41,13 +41,21 @@ pub struct SqliteAdapter {
 impl SqliteAdapter {
     /// 建立连接池（强制 `PRAGMA foreign_keys = ON`，见 spike-sqlite-unique-nulls）。
     pub async fn connect(url: &str) -> Result<Self, FsError> {
+        Self::connect_with_pool_size(url, std::num::NonZeroU32::MIN).await
+    }
+
+    /// Establish a connection pool with an explicit non-zero size.
+    pub async fn connect_with_pool_size(
+        url: &str,
+        pool_size: std::num::NonZeroU32,
+    ) -> Result<Self, FsError> {
         let opts = SqliteConnectOptions::from_str(url)
             .map_err(|e| FsError::new(ErrorCode::InvalidInput, format!("invalid sqlite url: {e}")))?
             .foreign_keys(true)
             .busy_timeout(std::time::Duration::from_secs(5))
             .create_if_missing(true);
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1) // 内存库按连接隔离；池 1 保证事务与校验查询看到同一个库
+            .max_connections(pool_size.get())
             .connect_with(opts)
             .await
             .map_err(|e| FsError::new(ErrorCode::Backend, format!("connect sqlite: {e}")))?;
@@ -827,6 +835,7 @@ impl DbAdapter for SqliteAdapter {
             },
             str::to_string,
         );
+        let max_nodes_per_workspace = ctx.max_nodes_per_workspace();
         let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
 
         // 幂等：同键同指纹 → 读回首次创建的节点（目录也没有 revision）。
@@ -850,6 +859,7 @@ impl DbAdapter for SqliteAdapter {
             return Ok(node);
         }
         validate_sqlite_parent(&mut tx, &ws_s, parent_s.as_deref()).await?;
+        enforce_sqlite_node_limit(&mut tx, &ws_s, max_nodes_per_workspace).await?;
 
         let node_id = Uuid::new_v4().to_string();
         let now = now_rfc3339();
@@ -1515,6 +1525,7 @@ impl DbAdapter for SqliteAdapter {
     }
 
     async fn commit_staged(&self, session: Uuid, ctx: OpCtx<'_>) -> Result<StagedCommit, FsError> {
+        let max_nodes_per_workspace = ctx.max_nodes_per_workspace();
         let actor = ctx.actor;
         let session_id = session.to_string();
         let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
@@ -1566,6 +1577,7 @@ impl DbAdapter for SqliteAdapter {
                     session_info.workspace_id,
                     &actor,
                     &record,
+                    max_nodes_per_workspace,
                     connection,
                 )
                 .await?,
@@ -1788,6 +1800,7 @@ impl DbAdapter for SqliteAdapter {
         revision: NewRevision,
         ctx: OpCtx<'_>,
     ) -> Result<UploadCommit, FsError> {
+        let max_nodes_per_workspace = ctx.max_nodes_per_workspace();
         let actor = ctx.actor;
         let upload_id = upload.to_string();
         let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
@@ -1822,10 +1835,11 @@ impl DbAdapter for SqliteAdapter {
         }
         crate::staging::validate_upload_revision(&request, &revision)?;
         let connection: &mut SqliteConnection = &mut tx;
+        let policy = crate::staging::ApplyPolicy::new(&actor, max_nodes_per_workspace);
         let (node_id, revision_id) = crate::staging::apply_write(
             self,
             request.workspace_id,
-            &actor,
+            &policy,
             &request.path,
             revision,
             format!("upload:{upload}"),
@@ -2071,18 +2085,27 @@ impl DbAdapter for SqliteAdapter {
         ws: Uuid,
         under: Option<Uuid>,
         glob: &str,
+        limit: std::num::NonZeroU64,
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<NodeEntry>, FsError> {
         let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
         validate_name_glob(glob)?;
         let sqlite_glob = glob_to_sqlite_glob(glob);
+        let sql_limit = i64::try_from(limit.get()).map_err(|_| {
+            FsError::new(
+                ErrorCode::InvalidInput,
+                "find limit exceeds the database LIMIT range",
+            )
+            .with_constraint("max_find_results")
+        })?;
         let rows = match under {
             None => sqlx::query(
                 "SELECT * FROM holtfs_nodes WHERE workspace_id=? AND deleted_at IS NULL AND name \
-                 GLOB ?",
+                 GLOB ? ORDER BY name,id LIMIT ?",
             )
             .bind(ws.to_string())
             .bind(&sqlite_glob)
+            .bind(sql_limit)
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| map_db_err("find root", &e))?,
@@ -2093,12 +2116,13 @@ impl DbAdapter for SqliteAdapter {
                    SELECT n.id FROM holtfs_nodes n JOIN sub s ON n.parent_id=s.id
                  )
                  SELECT * FROM holtfs_nodes WHERE workspace_id=? AND deleted_at IS NULL
-                   AND name GLOB ? AND id IN (SELECT id FROM sub)",
+                   AND name GLOB ? AND id IN (SELECT id FROM sub) ORDER BY name,id LIMIT ?",
             )
             .bind(u.to_string())
             .bind(ws.to_string())
             .bind(ws.to_string())
             .bind(&sqlite_glob)
+            .bind(sql_limit)
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| map_db_err("find under", &e))?,
@@ -2118,6 +2142,7 @@ impl DbAdapter for SqliteAdapter {
         under: Option<Uuid>,
         pattern: &str,
         ignore_case: bool,
+        limit: std::num::NonZeroU64,
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<GrepHit>, FsError> {
         let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
@@ -2141,10 +2166,19 @@ impl DbAdapter for SqliteAdapter {
             );
             bind_under = Some(u.to_string());
         }
+        sql.push_str(" ORDER BY n.id LIMIT ?");
+        let sql_limit = i64::try_from(limit.get()).map_err(|_| {
+            FsError::new(
+                ErrorCode::InvalidInput,
+                "grep limit exceeds the database LIMIT range",
+            )
+            .with_constraint("max_grep_results")
+        })?;
         let mut q = sqlx::query(&sql).bind(ws.to_string()).bind(pattern);
         if let Some(u) = bind_under {
             q = q.bind(u);
         }
+        q = q.bind(sql_limit);
         let rows = q
             .fetch_all(&mut *conn)
             .await
@@ -2167,6 +2201,9 @@ impl DbAdapter for SqliteAdapter {
                     // 行号从 1 起；单文件行数远超 u32 的场景不在配额内（max_output_bytes
                     // 先行截断）
                     out.push(GrepHit::new(node.clone(), (i + 1) as u64, line.to_string()));
+                    if u64::try_from(out.len()).unwrap_or(u64::MAX) >= limit.get() {
+                        return Ok(out);
+                    }
                 }
             }
         }
@@ -2370,6 +2407,38 @@ async fn validate_sqlite_parent(
             ErrorCode::WrongKind,
             format!("parent node {parent_id} is not a directory"),
         ));
+    }
+    Ok(())
+}
+
+async fn enforce_sqlite_node_limit(
+    tx: &mut SqliteConnection,
+    workspace_id: &str,
+    limit: Option<std::num::NonZeroU64>,
+) -> Result<(), FsError> {
+    let Some(limit) = limit else {
+        return Ok(());
+    };
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM holtfs_nodes WHERE workspace_id=?")
+        .bind(workspace_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| map_db_err("count workspace nodes", &error))?;
+    let count = u64::try_from(count).map_err(|_| {
+        FsError::new(
+            ErrorCode::Internal,
+            "database returned a negative node count",
+        )
+    })?;
+    if count >= limit.get() {
+        return Err(FsError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "workspace node count {count} reached the configured limit {}",
+                limit.get()
+            ),
+        )
+        .with_constraint("max_nodes_per_workspace"));
     }
     Ok(())
 }

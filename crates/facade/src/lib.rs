@@ -1,25 +1,184 @@
-//! holtfs — 统一入口 facade crate。
+//! HoltFS unified entry-point facade.
 //!
-//! Re-export L0/L1 API 与 DB/storage adapters；L2 shell 在后续阶段接入。
-//! feature `migrate`（默认开）提供 [`open_with_migration`]，在调用方构造 adapter
-//! 前显式完成迁移与只读契约检查；provision 逻辑不进入 core 或 DB adapter。
+//! [`open`] performs a read-only schema contract check before constructing adapters. The optional
+//! `migrate` feature adds [`open_with_migration`] as an explicit provisioning convenience; core and
+//! adapter crates remain unaware of DDL.
 
 #![forbid(unsafe_code)]
 
-pub use holtfs_core::*; // 三层 API + 领域类型 + port trait
+use std::{num::NonZeroU32, sync::Arc};
+
+pub use holtfs_core::*;
 pub use holtfs_db::{PostgresAdapter, SqliteAdapter};
 pub use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
+use sqlx::Connection as _;
 
-/// 应用迁移并检查 runtime 所需契约版本（feature `migrate` 的组合入口）。
+/// Open a workspace after a read-only schema v2 contract check.
 ///
-/// 本函数只准备调用方提供的连接，不构造 adapter 或 [`WorkspaceFs`]。core 不知道
-/// provision 机制，DB adapter 也不执行 DDL（设计文档 §5.4）。
+/// This function never executes DDL. Missing or old contracts return `schema_missing` or
+/// `schema_version_too_old` and must be provisioned separately.
+pub async fn open(
+    config: FsConfig,
+    workspace: uuid::Uuid,
+    actor: Actor,
+) -> Result<WorkspaceFs, FsError> {
+    open_inner(config, workspace, actor, Provisioning::ReadOnly).await
+}
+
+/// Apply all pending migrations, verify the contract, and return an opened workspace.
 #[cfg(feature = "migrate")]
 pub async fn open_with_migration(
-    conn: &mut sqlx::AnyConnection,
+    config: FsConfig,
+    workspace: uuid::Uuid,
+    actor: Actor,
+) -> Result<WorkspaceFs, FsError> {
+    open_inner(config, workspace, actor, Provisioning::Migrate).await
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Provisioning {
+    ReadOnly,
+    #[cfg(feature = "migrate")]
+    Migrate,
+}
+
+#[cfg(feature = "migrate")]
+impl Provisioning {
+    async fn apply(
+        self,
+        connection: &mut sqlx::AnyConnection,
+        dialect: Dialect,
+        schema: &str,
+    ) -> Result<(), FsError> {
+        match self {
+            Self::ReadOnly => Ok(()),
+            Self::Migrate => {
+                holtfs_schema::migrate(connection, dialect, schema).await?;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "migrate"))]
+impl Provisioning {
+    async fn apply(
+        self,
+        _connection: &mut sqlx::AnyConnection,
+        _dialect: Dialect,
+        _schema: &str,
+    ) -> Result<(), FsError> {
+        match self {
+            Self::ReadOnly => Ok(()),
+        }
+    }
+}
+
+async fn open_inner(
+    config: FsConfig,
+    workspace: uuid::Uuid,
+    actor: Actor,
+    provisioning: Provisioning,
+) -> Result<WorkspaceFs, FsError> {
+    config.validate()?;
+    let dialect = dialect_from_url(&config.db.url)?;
+    reject_isolated_memory_database(&config.db.url, dialect)?;
+    sqlx::any::install_default_drivers();
+    let mut connection = sqlx::AnyConnection::connect(&config.db.url)
+        .await
+        .map_err(|_| {
+            FsError::new(
+                ErrorCode::Backend,
+                "failed to connect for schema validation",
+            )
+            .with_retryable(true)
+        })?;
+
+    provisioning
+        .apply(&mut connection, dialect, &config.db.schema)
+        .await?;
+    holtfs_schema::ensure_schema(&mut connection, dialect, &config.db.schema).await?;
+
+    // Keep the validation connection alive while the adapter pool connects. Named SQLite shared
+    // memory databases only survive while at least one connection remains open.
+    let filesystem = assemble(&config, dialect, workspace, actor).await;
+    drop(connection);
+    filesystem
+}
+
+async fn assemble(
+    config: &FsConfig,
     dialect: Dialect,
-    schema: &str,
-) -> Result<(), FsError> {
-    holtfs_schema::migrate(conn, dialect, schema).await?;
-    holtfs_schema::ensure_schema(conn, dialect, schema).await
+    workspace: uuid::Uuid,
+    actor: Actor,
+) -> Result<WorkspaceFs, FsError> {
+    let pool_size = NonZeroU32::new(config.db.pool_size).ok_or_else(|| {
+        FsError::new(
+            ErrorCode::Internal,
+            "validated database pool size unexpectedly became zero",
+        )
+        .with_constraint("database_pool_size")
+    })?;
+    let db: Arc<dyn DbAdapter> = match dialect {
+        Dialect::Postgres => Arc::new(
+            PostgresAdapter::connect_with_pool_size(&config.db.url, &config.db.schema, pool_size)
+                .await
+                .map_err(|error| adapter_open_error("PostgreSQL", &error))?,
+        ),
+        Dialect::Sqlite => Arc::new(
+            SqliteAdapter::connect_with_pool_size(&config.db.url, pool_size)
+                .await
+                .map_err(|error| adapter_open_error("SQLite", &error))?,
+        ),
+    };
+    let storage: Arc<dyn StorageAdapter> = match &config.storage.backend {
+        StorageBackend::Memory => Arc::new(MemoryAdapter::new()),
+        StorageBackend::LocalFs { root } => Arc::new(LocalFsAdapter::new(root)),
+        StorageBackend::S3(s3) => Arc::new(S3Adapter::new(s3).map_err(|error| {
+            FsError::new(error.code, "invalid S3 storage configuration")
+                .with_retryable(error.retryable)
+        })?),
+        _ => {
+            return Err(FsError::new(
+                ErrorCode::Unsupported,
+                "this facade version does not support the configured storage backend",
+            ));
+        }
+    };
+    WorkspaceFs::new(db, storage, workspace, actor, config.runtime_options()?)
+}
+
+fn adapter_open_error(adapter: &'static str, error: &FsError) -> FsError {
+    FsError::new(
+        error.code,
+        format!("failed to initialize {adapter} adapter"),
+    )
+    .with_retryable(error.retryable)
+}
+
+fn dialect_from_url(url: &str) -> Result<Dialect, FsError> {
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        Ok(Dialect::Postgres)
+    } else if url.starts_with("sqlite:") {
+        Ok(Dialect::Sqlite)
+    } else {
+        Err(FsError::new(
+            ErrorCode::InvalidInput,
+            "database URL must use the postgres, postgresql, or sqlite scheme",
+        )
+        .with_constraint("database_url"))
+    }
+}
+
+fn reject_isolated_memory_database(url: &str, dialect: Dialect) -> Result<(), FsError> {
+    if dialect == Dialect::Sqlite && matches!(url, "sqlite::memory:" | "sqlite://:memory:") {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            "facade open cannot share an isolated SQLite :memory: database across its schema and \
+             adapter connections",
+        )
+        .with_constraint("database_url")
+        .with_hint("use a named SQLite URI with mode=memory&cache=shared, or a file-backed URL"));
+    }
+    Ok(())
 }

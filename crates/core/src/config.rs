@@ -1,9 +1,9 @@
 //! 配置体系（anchor spec §10）。
 //!
-//! 统一 `FsConfig { db, storage, inline_threshold, limits }`。本阶段只提供代码构造
-//! （builder）；env 注入（`HOLTFS_DATABASE_URL`、`HOLTFS_S3_*`）随 facade/CLI 落地（P2）。
+//! 统一 `FsConfig { db, storage, inline_threshold, limits }`。代码侧直接使用 builder，
+//! YAML / environment / CLI layering 由 CLI crate 在进程边界完成。
 
-use std::time::Duration;
+use std::{num::NonZeroU64, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
@@ -49,6 +49,32 @@ pub struct FsConfig {
     /// 配额。
     #[builder(default)]
     pub limits: Limits,
+}
+
+impl FsConfig {
+    /// Validate configuration before opening any external resource.
+    pub fn validate(&self) -> Result<(), FsError> {
+        if self.db.url.trim().is_empty() {
+            return Err(config_error(
+                "database_url",
+                "database URL must not be empty",
+            ));
+        }
+        validate_schema_name(&self.db.schema)?;
+        if self.db.pool_size == 0 {
+            return Err(config_error(
+                "database_pool_size",
+                "database pool size must be non-zero",
+            ));
+        }
+        self.limits.validate()
+    }
+
+    /// Extract the validated, secret-free runtime policy used by [`crate::WorkspaceFs`].
+    pub fn runtime_options(&self) -> Result<RuntimeOptions, FsError> {
+        self.validate()?;
+        RuntimeOptions::new(self.inline_threshold, self.limits.clone())
+    }
 }
 
 /// DB 配置。
@@ -157,7 +183,7 @@ impl std::fmt::Debug for S3Config {
     }
 }
 
-/// 配额（默认值 + 可配；集中式 FsLimits 的完整版见附录 A，此处为先行的最小集）。
+/// Centralized runtime limits.
 #[derive(Clone, Debug, Serialize, Deserialize, TypedBuilder)]
 #[non_exhaustive]
 pub struct Limits {
@@ -169,6 +195,7 @@ pub struct Limits {
     pub max_nodes_per_workspace: u64,
     /// grep 超时。
     #[builder(default = Duration::from_secs(30))]
+    #[serde(with = "duration_serde")]
     pub grep_timeout: Duration,
     /// find 单调用最大返回行数。
     #[builder(default = 10_000)]
@@ -179,11 +206,228 @@ pub struct Limits {
     /// 单命令输出最大字节数（防 cat 巨文件爆 context）。
     #[builder(default = 16 * 1024 * 1024)]
     pub max_output_bytes: u64,
+    /// Database-backed operation deadline used by bounded find/grep execution.
+    #[builder(default = Duration::from_secs(30))]
+    #[serde(with = "duration_serde")]
+    pub operation_timeout: Duration,
+    /// Maximum caller-selected staging session TTL.
+    #[builder(default = Duration::from_hours(1))]
+    #[serde(with = "duration_serde")]
+    pub staging_ttl: Duration,
+    /// Maximum caller-selected browser upload TTL.
+    #[builder(default = Duration::from_mins(15))]
+    #[serde(with = "duration_serde")]
+    pub upload_ttl: Duration,
+    /// Minimum object age before orphan GC may delete it.
+    #[builder(default = Duration::from_hours(1))]
+    #[serde(with = "duration_serde")]
+    pub orphan_grace: Duration,
+    /// Maximum number of object keys in one GC reference query.
+    #[builder(default = 256)]
+    pub gc_batch_size: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self::builder().build()
+    }
+}
+
+impl Limits {
+    /// Validate every load-bearing limit at the runtime construction boundary.
+    pub fn validate(&self) -> Result<(), FsError> {
+        for (name, value) in [
+            ("max_file_size", self.max_file_size),
+            ("max_nodes_per_workspace", self.max_nodes_per_workspace),
+            ("max_find_results", self.max_find_results),
+            ("max_grep_results", self.max_grep_results),
+            ("max_output_bytes", self.max_output_bytes),
+        ] {
+            if value == 0 {
+                return Err(config_error(name, format!("{name} must be non-zero")));
+            }
+        }
+        for (name, value) in [
+            ("grep_timeout", self.grep_timeout),
+            ("operation_timeout", self.operation_timeout),
+            ("staging_ttl", self.staging_ttl),
+            ("upload_ttl", self.upload_ttl),
+            ("orphan_grace", self.orphan_grace),
+        ] {
+            if value.is_zero() {
+                return Err(config_error(name, format!("{name} must be non-zero")));
+            }
+        }
+        if self.orphan_grace <= self.operation_timeout {
+            return Err(config_error(
+                "orphan_grace",
+                "orphan_grace must be greater than operation_timeout",
+            ));
+        }
+        if self.gc_batch_size == 0 || self.gc_batch_size > crate::MAX_REFERENCE_KEY_BATCH {
+            return Err(config_error(
+                "gc_batch_size",
+                format!(
+                    "gc_batch_size must be between 1 and {}",
+                    crate::MAX_REFERENCE_KEY_BATCH
+                ),
+            ));
+        }
+        for (name, value) in [
+            ("max_find_results", self.max_find_results),
+            ("max_grep_results", self.max_grep_results),
+        ] {
+            if i64::try_from(value).is_err() {
+                return Err(config_error(
+                    name,
+                    format!("{name} exceeds the database LIMIT range"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validated, secret-free policy retained by an opened workspace facade.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct RuntimeOptions {
+    /// Inline text threshold in bytes.
+    inline_threshold: u64,
+    /// Runtime resource limits.
+    limits: Limits,
+    max_file_size: NonZeroU64,
+    max_nodes_per_workspace: NonZeroU64,
+    search: SearchLimits,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SearchLimits {
+    find: NonZeroU64,
+    grep: NonZeroU64,
+}
+
+impl RuntimeOptions {
+    /// Construct runtime options after validating all limits.
+    pub fn new(inline_threshold: u64, limits: Limits) -> Result<Self, FsError> {
+        limits.validate()?;
+        let max_file_size = validated_nonzero(limits.max_file_size, "max_file_size")?;
+        let max_nodes_per_workspace =
+            validated_nonzero(limits.max_nodes_per_workspace, "max_nodes_per_workspace")?;
+        let search = SearchLimits {
+            find: validated_nonzero(limits.max_find_results, "max_find_results")?,
+            grep: validated_nonzero(limits.max_grep_results, "max_grep_results")?,
+        };
+        Ok(Self {
+            inline_threshold,
+            limits,
+            max_file_size,
+            max_nodes_per_workspace,
+            search,
+        })
+    }
+
+    /// Inline text threshold in bytes.
+    #[must_use]
+    pub const fn inline_threshold(&self) -> u64 {
+        self.inline_threshold
+    }
+
+    /// Validated runtime limits.
+    #[must_use]
+    pub const fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    pub(crate) const fn max_file_size(&self) -> NonZeroU64 {
+        self.max_file_size
+    }
+
+    pub(crate) const fn max_nodes_per_workspace(&self) -> NonZeroU64 {
+        self.max_nodes_per_workspace
+    }
+
+    pub(crate) const fn max_find_results(&self) -> NonZeroU64 {
+        self.search.find
+    }
+
+    pub(crate) const fn max_grep_results(&self) -> NonZeroU64 {
+        self.search.grep
+    }
+}
+
+impl Default for RuntimeOptions {
+    fn default() -> Self {
+        let limits = Limits::default();
+        Self {
+            inline_threshold: 64 * 1024,
+            max_file_size: NonZeroU64::new(limits.max_file_size).unwrap_or(NonZeroU64::MIN),
+            max_nodes_per_workspace: NonZeroU64::new(limits.max_nodes_per_workspace)
+                .unwrap_or(NonZeroU64::MIN),
+            search: SearchLimits {
+                find: NonZeroU64::new(limits.max_find_results).unwrap_or(NonZeroU64::MIN),
+                grep: NonZeroU64::new(limits.max_grep_results).unwrap_or(NonZeroU64::MIN),
+            },
+            limits,
+        }
+    }
+}
+
+fn validated_nonzero(value: u64, constraint: &'static str) -> Result<NonZeroU64, FsError> {
+    NonZeroU64::new(value).ok_or_else(|| {
+        FsError::new(
+            ErrorCode::Internal,
+            format!("validated {constraint} unexpectedly became zero"),
+        )
+        .with_constraint(constraint)
+    })
+}
+
+fn config_error(constraint: &'static str, message: impl Into<String>) -> FsError {
+    FsError::new(ErrorCode::InvalidInput, message).with_constraint(constraint)
+}
+
+mod duration_serde {
+    use std::time::Duration;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Seconds(u64),
+        Exact { secs: u64, nanos: u32 },
+    }
+
+    #[derive(Serialize)]
+    struct Exact {
+        secs: u64,
+        nanos: u32,
+    }
+
+    pub fn serialize<S>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if value.subsec_nanos() == 0 {
+            value.as_secs().serialize(serializer)
+        } else {
+            Exact {
+                secs: value.as_secs(),
+                nanos: value.subsec_nanos(),
+            }
+            .serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match Repr::deserialize(deserializer)? {
+            Repr::Seconds(seconds) => Ok(Duration::from_secs(seconds)),
+            Repr::Exact { secs, nanos } => Ok(Duration::new(secs, nanos)),
+        }
     }
 }
 
@@ -233,6 +477,43 @@ mod tests {
         let l = Limits::default();
         assert!(l.max_file_size > 0);
         assert!(l.grep_timeout > Duration::ZERO);
+        l.validate().expect("default limits should validate");
+        assert!(l.orphan_grace > l.operation_timeout);
+    }
+
+    #[test]
+    fn limits_reject_zero_and_unsafe_gc_grace() {
+        let zero = Limits::builder().max_file_size(0).build();
+        let error = zero.validate().expect_err("zero limit must fail");
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        assert_eq!(error.constraint.as_deref(), Some("max_file_size"));
+
+        let grace = Limits::builder()
+            .operation_timeout(Duration::from_secs(30))
+            .orphan_grace(Duration::from_secs(30))
+            .build();
+        let error = grace.validate().expect_err("unsafe GC grace must fail");
+        assert_eq!(error.constraint.as_deref(), Some("orphan_grace"));
+    }
+
+    #[test]
+    fn duration_config_accepts_seconds_and_preserves_fractional_values() {
+        let document = serde_json::json!({
+            "max_file_size": 1,
+            "max_nodes_per_workspace": 1,
+            "grep_timeout": 2,
+            "max_find_results": 1,
+            "max_grep_results": 1,
+            "max_output_bytes": 1,
+            "operation_timeout": { "secs": 0, "nanos": 500_000_000 },
+            "staging_ttl": 10,
+            "upload_ttl": 10,
+            "orphan_grace": 2,
+            "gc_batch_size": 1,
+        });
+        let parsed: Limits = serde_json::from_value(document).expect("valid limits config");
+        assert_eq!(parsed.grep_timeout, Duration::from_secs(2));
+        assert_eq!(parsed.operation_timeout, Duration::from_millis(500));
     }
 
     #[test]

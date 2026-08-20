@@ -1,0 +1,491 @@
+//! YAML, environment, and command-line configuration layering.
+
+use std::path::PathBuf;
+
+use clap::{Args, ValueEnum};
+use config::{Config, ConfigBuilder, File, FileFormat, builder::DefaultState};
+use holtfs_core::{ErrorCode, FsConfig, FsError, Limits};
+
+/// Global configuration arguments shared by CLI subcommands.
+#[derive(Clone, Debug, Default, Args)]
+pub struct ConfigArgs {
+    /// YAML configuration file. `HOLTFS_CONFIG` is used when this flag is absent.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// Database overrides.
+    #[command(flatten)]
+    pub database: DatabaseArgs,
+    /// Storage overrides.
+    #[command(flatten)]
+    pub storage: StorageArgs,
+    /// Runtime limit overrides.
+    #[command(flatten)]
+    pub limits: LimitArgs,
+}
+
+/// Database configuration flags.
+#[derive(Clone, Debug, Default, Args)]
+pub struct DatabaseArgs {
+    /// PostgreSQL or SQLite connection URL.
+    #[arg(long = "database-url")]
+    pub url: Option<String>,
+    /// PostgreSQL schema namespace.
+    #[arg(long = "database-schema")]
+    pub schema: Option<String>,
+    /// Adapter connection-pool size.
+    #[arg(long = "database-pool-size")]
+    pub pool_size: Option<u32>,
+}
+
+/// Storage configuration flags.
+#[derive(Clone, Debug, Default, Args)]
+pub struct StorageArgs {
+    /// Storage backend kind.
+    #[arg(long = "storage", value_enum)]
+    pub kind: Option<StorageKindArg>,
+    /// Root directory for local-fs storage.
+    #[arg(long = "local-root")]
+    pub local_root: Option<String>,
+    /// S3-compatible backend overrides.
+    #[command(flatten)]
+    pub s3: S3Args,
+}
+
+/// S3-compatible storage flags.
+#[derive(Clone, Debug, Default, Args)]
+pub struct S3Args {
+    /// S3-compatible endpoint.
+    #[arg(long = "s3-endpoint")]
+    pub endpoint: Option<String>,
+    /// S3 region.
+    #[arg(long = "s3-region")]
+    pub region: Option<String>,
+    /// S3 bucket.
+    #[arg(long = "s3-bucket")]
+    pub bucket: Option<String>,
+    /// S3 credentials.
+    #[command(flatten)]
+    pub credentials: S3CredentialArgs,
+    /// S3 request-shape options.
+    #[command(flatten)]
+    pub options: S3OptionArgs,
+}
+
+/// S3 credential flags.
+#[derive(Clone, Debug, Default, Args)]
+pub struct S3CredentialArgs {
+    /// S3 access-key ID.
+    #[arg(long = "s3-access-key-id")]
+    pub access_key_id: Option<String>,
+    /// S3 secret access key.
+    #[arg(long = "s3-secret-access-key")]
+    pub secret_access_key: Option<String>,
+}
+
+/// S3 request-shape flags.
+#[derive(Clone, Debug, Default, Args)]
+pub struct S3OptionArgs {
+    /// Enable or disable path-style requests.
+    #[arg(long = "s3-path-style", action = clap::ArgAction::Set)]
+    pub path_style: Option<bool>,
+    /// Logical object-key prefix.
+    #[arg(long = "s3-prefix")]
+    pub prefix: Option<String>,
+}
+
+/// Runtime-limit flag groups.
+#[derive(Clone, Debug, Default, Args)]
+pub struct LimitArgs {
+    /// File and workspace limits.
+    #[command(flatten)]
+    pub files: FileLimitArgs,
+    /// Search limits.
+    #[command(flatten)]
+    pub search: SearchLimitArgs,
+    /// Lifecycle limits.
+    #[command(flatten)]
+    pub lifecycle: LifecycleLimitArgs,
+}
+
+/// File and workspace limit flags.
+#[derive(Clone, Debug, Default, Args)]
+pub struct FileLimitArgs {
+    /// Inline text threshold in bytes.
+    #[arg(long)]
+    pub inline_threshold: Option<u64>,
+    /// Maximum bytes in one file.
+    #[arg(long)]
+    pub max_file_size: Option<u64>,
+    /// Maximum persisted nodes in one workspace.
+    #[arg(long)]
+    pub max_nodes_per_workspace: Option<u64>,
+    /// Maximum bytes emitted by one command.
+    #[arg(long)]
+    pub max_output_bytes: Option<u64>,
+}
+
+/// Search limit flags.
+#[derive(Clone, Debug, Default, Args)]
+pub struct SearchLimitArgs {
+    /// Maximum find results.
+    #[arg(long)]
+    pub max_find_results: Option<u64>,
+    /// Maximum grep hits.
+    #[arg(long)]
+    pub max_grep_results: Option<u64>,
+    /// Grep-specific timeout in seconds.
+    #[arg(long)]
+    pub grep_timeout: Option<u64>,
+    /// Database operation timeout in seconds.
+    #[arg(long)]
+    pub operation_timeout: Option<u64>,
+}
+
+/// Lifecycle limit flags.
+#[derive(Clone, Debug, Default, Args)]
+pub struct LifecycleLimitArgs {
+    /// Maximum staging TTL in seconds.
+    #[arg(long)]
+    pub staging_ttl: Option<u64>,
+    /// Maximum browser-upload TTL in seconds.
+    #[arg(long)]
+    pub upload_ttl: Option<u64>,
+    /// Default orphan grace in seconds.
+    #[arg(long)]
+    pub orphan_grace: Option<u64>,
+    /// Default GC reference-query batch size.
+    #[arg(long)]
+    pub gc_batch_size: Option<u64>,
+}
+
+/// CLI spelling for a storage backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum StorageKindArg {
+    /// In-process memory backend.
+    Memory,
+    /// Tokio local-filesystem backend.
+    LocalFs,
+    /// S3-compatible object storage.
+    S3,
+}
+
+impl StorageKindArg {
+    const fn config_name(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::LocalFs => "local_fs",
+            Self::S3 => "s3",
+        }
+    }
+}
+
+/// Resolve YAML, process environment, and explicit flags into one validated core configuration.
+pub fn load(args: &ConfigArgs) -> Result<FsConfig, FsError> {
+    load_with_environment(args, |name| std::env::var(name).ok())
+}
+
+fn load_with_environment(
+    flags: &ConfigArgs,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<FsConfig, FsError> {
+    let environment = environment_args(&get)?;
+    let path = flags.config.as_ref().or(environment.config.as_ref());
+    let defaults = Limits::default();
+    let gc_batch_size = u64::try_from(defaults.gc_batch_size).map_err(|_| {
+        invalid_configuration("default GC batch size exceeds the configuration integer range")
+    })?;
+    let mut builder = Config::builder()
+        .set_default("db.schema", "holtfs")
+        .and_then(|value| value.set_default("db.pool_size", 10_u32))
+        .and_then(|value| value.set_default("inline_threshold", 64_u64 * 1024))
+        .and_then(|value| value.set_default("limits.max_file_size", defaults.max_file_size))
+        .and_then(|value| {
+            value.set_default(
+                "limits.max_nodes_per_workspace",
+                defaults.max_nodes_per_workspace,
+            )
+        })
+        .and_then(|value| value.set_default("limits.grep_timeout", defaults.grep_timeout.as_secs()))
+        .and_then(|value| value.set_default("limits.max_find_results", defaults.max_find_results))
+        .and_then(|value| value.set_default("limits.max_grep_results", defaults.max_grep_results))
+        .and_then(|value| value.set_default("limits.max_output_bytes", defaults.max_output_bytes))
+        .and_then(|value| {
+            value.set_default(
+                "limits.operation_timeout",
+                defaults.operation_timeout.as_secs(),
+            )
+        })
+        .and_then(|value| value.set_default("limits.staging_ttl", defaults.staging_ttl.as_secs()))
+        .and_then(|value| value.set_default("limits.upload_ttl", defaults.upload_ttl.as_secs()))
+        .and_then(|value| value.set_default("limits.orphan_grace", defaults.orphan_grace.as_secs()))
+        .and_then(|value| value.set_default("limits.gc_batch_size", gc_batch_size))
+        .map_err(|_| invalid_configuration("failed to initialize configuration defaults"))?;
+    if let Some(path) = path {
+        builder = builder.add_source(
+            File::from(path.clone())
+                .format(FileFormat::Yaml)
+                .required(true),
+        );
+    }
+    builder = apply_overrides(builder, &environment)?;
+    builder = apply_overrides(builder, flags)?;
+    let resolved = builder
+        .build()
+        .and_then(config::Config::try_deserialize::<FsConfig>)
+        .map_err(|_| {
+            invalid_configuration(
+                "configuration is incomplete or invalid; check the YAML, environment, and flags",
+            )
+        })?;
+    resolved.validate()?;
+    Ok(resolved)
+}
+
+fn apply_overrides(
+    mut builder: ConfigBuilder<DefaultState>,
+    values: &ConfigArgs,
+) -> Result<ConfigBuilder<DefaultState>, FsError> {
+    macro_rules! apply {
+        ($key:literal, $value:expr) => {
+            if let Some(value) = $value {
+                builder = builder.set_override($key, value).map_err(|_| {
+                    invalid_configuration("failed to apply a configuration override")
+                })?;
+            }
+        };
+    }
+
+    apply!("db.url", values.database.url.clone());
+    apply!("db.schema", values.database.schema.clone());
+    apply!("db.pool_size", values.database.pool_size);
+    apply!(
+        "storage.backend.kind",
+        values.storage.kind.map(StorageKindArg::config_name)
+    );
+    apply!("storage.backend.root", values.storage.local_root.clone());
+    apply!(
+        "storage.backend.endpoint",
+        values.storage.s3.endpoint.clone()
+    );
+    apply!("storage.backend.region", values.storage.s3.region.clone());
+    apply!("storage.backend.bucket", values.storage.s3.bucket.clone());
+    apply!(
+        "storage.backend.access_key_id",
+        values.storage.s3.credentials.access_key_id.clone()
+    );
+    apply!(
+        "storage.backend.secret_access_key",
+        values.storage.s3.credentials.secret_access_key.clone()
+    );
+    apply!(
+        "storage.backend.path_style",
+        values.storage.s3.options.path_style
+    );
+    apply!(
+        "storage.backend.prefix",
+        values.storage.s3.options.prefix.clone()
+    );
+    apply!("inline_threshold", values.limits.files.inline_threshold);
+    apply!("limits.max_file_size", values.limits.files.max_file_size);
+    apply!(
+        "limits.max_nodes_per_workspace",
+        values.limits.files.max_nodes_per_workspace
+    );
+    apply!(
+        "limits.max_output_bytes",
+        values.limits.files.max_output_bytes
+    );
+    apply!(
+        "limits.max_find_results",
+        values.limits.search.max_find_results
+    );
+    apply!(
+        "limits.max_grep_results",
+        values.limits.search.max_grep_results
+    );
+    apply!("limits.grep_timeout", values.limits.search.grep_timeout);
+    apply!(
+        "limits.operation_timeout",
+        values.limits.search.operation_timeout
+    );
+    apply!("limits.staging_ttl", values.limits.lifecycle.staging_ttl);
+    apply!("limits.upload_ttl", values.limits.lifecycle.upload_ttl);
+    apply!("limits.orphan_grace", values.limits.lifecycle.orphan_grace);
+    apply!(
+        "limits.gc_batch_size",
+        values.limits.lifecycle.gc_batch_size
+    );
+    Ok(builder)
+}
+
+fn environment_args(get: &impl Fn(&str) -> Option<String>) -> Result<ConfigArgs, FsError> {
+    Ok(ConfigArgs {
+        config: get("HOLTFS_CONFIG").map(PathBuf::from),
+        database: DatabaseArgs {
+            url: get("HOLTFS_DATABASE_URL"),
+            schema: get("HOLTFS_DATABASE_SCHEMA"),
+            pool_size: parse_environment(get, "HOLTFS_DATABASE_POOL_SIZE")?,
+        },
+        storage: StorageArgs {
+            kind: parse_storage_kind(get("HOLTFS_STORAGE_KIND"))?,
+            local_root: get("HOLTFS_LOCAL_ROOT"),
+            s3: S3Args {
+                endpoint: get("HOLTFS_S3_ENDPOINT"),
+                region: get("HOLTFS_S3_REGION"),
+                bucket: get("HOLTFS_S3_BUCKET"),
+                credentials: S3CredentialArgs {
+                    access_key_id: get("HOLTFS_S3_ACCESS_KEY_ID"),
+                    secret_access_key: get("HOLTFS_S3_SECRET_ACCESS_KEY"),
+                },
+                options: S3OptionArgs {
+                    path_style: parse_environment(get, "HOLTFS_S3_PATH_STYLE")?,
+                    prefix: get("HOLTFS_S3_PREFIX"),
+                },
+            },
+        },
+        limits: LimitArgs {
+            files: FileLimitArgs {
+                inline_threshold: parse_environment(get, "HOLTFS_INLINE_THRESHOLD")?,
+                max_file_size: parse_environment(get, "HOLTFS_MAX_FILE_SIZE")?,
+                max_nodes_per_workspace: parse_environment(get, "HOLTFS_MAX_NODES_PER_WORKSPACE")?,
+                max_output_bytes: parse_environment(get, "HOLTFS_MAX_OUTPUT_BYTES")?,
+            },
+            search: SearchLimitArgs {
+                max_find_results: parse_environment(get, "HOLTFS_MAX_FIND_RESULTS")?,
+                max_grep_results: parse_environment(get, "HOLTFS_MAX_GREP_RESULTS")?,
+                grep_timeout: parse_environment(get, "HOLTFS_GREP_TIMEOUT")?,
+                operation_timeout: parse_environment(get, "HOLTFS_OPERATION_TIMEOUT")?,
+            },
+            lifecycle: LifecycleLimitArgs {
+                staging_ttl: parse_environment(get, "HOLTFS_STAGING_TTL")?,
+                upload_ttl: parse_environment(get, "HOLTFS_UPLOAD_TTL")?,
+                orphan_grace: parse_environment(get, "HOLTFS_ORPHAN_GRACE")?,
+                gc_batch_size: parse_environment(get, "HOLTFS_GC_BATCH_SIZE")?,
+            },
+        },
+    })
+}
+
+fn parse_environment<T>(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+) -> Result<Option<T>, FsError>
+where
+    T: std::str::FromStr,
+{
+    get(name)
+        .map(|value| {
+            value.parse().map_err(|_| {
+                FsError::new(
+                    ErrorCode::InvalidInput,
+                    format!("environment variable {name} has an invalid value"),
+                )
+                .with_constraint(name)
+            })
+        })
+        .transpose()
+}
+
+fn parse_storage_kind(value: Option<String>) -> Result<Option<StorageKindArg>, FsError> {
+    value
+        .map(|value| {
+            StorageKindArg::from_str(&value, true).map_err(|_| {
+                FsError::new(
+                    ErrorCode::InvalidInput,
+                    "HOLTFS_STORAGE_KIND must be memory, local-fs, or s3",
+                )
+                .with_constraint("HOLTFS_STORAGE_KIND")
+            })
+        })
+        .transpose()
+}
+
+fn invalid_configuration(message: &'static str) -> FsError {
+    FsError::new(ErrorCode::InvalidInput, message).with_constraint("configuration")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, io::Write as _};
+
+    use holtfs_core::StorageBackend;
+
+    use super::*;
+
+    fn yaml_file() -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().expect("temporary YAML config");
+        write!(
+            file,
+            r"db:
+  url: sqlite://yaml.db
+  schema: yaml_schema
+  pool_size: 3
+storage:
+  backend:
+    kind: s3
+    endpoint: https://objects.example
+    region: test-region
+    bucket: yaml-bucket
+    access_key_id: yaml-key
+    secret_access_key: yaml-secret
+    path_style: true
+    prefix: yaml/
+inline_threshold: 4096
+limits:
+  max_file_size: 1000
+"
+        )
+        .expect("write YAML config");
+        file.flush().expect("flush YAML config");
+        file
+    }
+
+    #[test]
+    fn flags_override_environment_which_overrides_yaml() {
+        let file = yaml_file();
+        let environment = HashMap::from([
+            ("HOLTFS_DATABASE_URL", "sqlite://environment.db"),
+            ("HOLTFS_DATABASE_SCHEMA", "environment_schema"),
+            ("HOLTFS_S3_SECRET_ACCESS_KEY", "environment-secret"),
+            ("HOLTFS_MAX_FILE_SIZE", "2000"),
+        ]);
+        let mut flags = ConfigArgs {
+            config: Some(file.path().to_path_buf()),
+            ..ConfigArgs::default()
+        };
+        flags.database.url = Some("sqlite://flag.db".to_string());
+        flags.storage.s3.credentials.secret_access_key = Some("flag-secret".to_string());
+        flags.limits.files.max_file_size = Some(3000);
+
+        let config = load_with_environment(&flags, |name| {
+            environment.get(name).map(|value| (*value).to_string())
+        })
+        .expect("layered config");
+        assert_eq!(config.db.url, "sqlite://flag.db");
+        assert_eq!(config.db.schema, "environment_schema");
+        assert_eq!(config.db.pool_size, 3);
+        assert_eq!(config.limits.max_file_size, 3000);
+        let StorageBackend::S3(s3) = &config.storage.backend else {
+            panic!("expected S3 backend");
+        };
+        assert_eq!(s3.secret_access_key, "flag-secret");
+        let debug = format!("{config:?}");
+        for secret in ["yaml-secret", "environment-secret", "flag-secret"] {
+            assert!(
+                !debug.contains(secret),
+                "secret leaked through Debug: {debug}"
+            );
+        }
+    }
+
+    #[test]
+    fn environment_parse_errors_do_not_echo_values() {
+        let secret = "value-that-must-not-leak";
+        let error = load_with_environment(&ConfigArgs::default(), |name| {
+            (name == "HOLTFS_DATABASE_POOL_SIZE").then(|| secret.to_string())
+        })
+        .expect_err("invalid environment value must fail");
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        assert!(!format!("{error:?}").contains(secret));
+    }
+}

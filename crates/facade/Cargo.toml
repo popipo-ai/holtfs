@@ -13,14 +13,15 @@ workspace = true
 
 [features]
 default = ["migrate"]
-migrate = ["dep:holtfs-schema"]
+migrate = []
 
 [dependencies]
 holtfs-core.workspace = true
 holtfs-db.workspace = true
-holtfs-schema = { workspace = true, optional = true }
+holtfs-schema.workspace = true
 holtfs-storage.workspace = true
 sqlx.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 holtfs-core.workspace = true

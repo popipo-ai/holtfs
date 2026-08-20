@@ -242,6 +242,7 @@ pub trait DbAdapter: Send + Sync {
         ws: Uuid,
         under: Option<Uuid>,
         glob: &str,
+        limit: NonZeroU64,
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<NodeEntry>, FsError>;
 
@@ -253,6 +254,7 @@ pub trait DbAdapter: Send + Sync {
         under: Option<Uuid>,
         pattern: &str,
         ignore_case: bool,
+        limit: NonZeroU64,
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<GrepHit>, FsError>;
 

@@ -38,6 +38,8 @@ pub enum ErrorCode {
     IsDirectory,
     /// 超过配额（max_file_size / max_nodes_per_workspace 等）。
     QuotaExceeded,
+    /// A bounded operation exceeded its configured deadline.
+    Timeout,
     /// 上游 DB / 对象存储错误。
     Backend,
     /// schema 契约缺失（未迁移且未关闭检查）。
@@ -65,6 +67,7 @@ impl ErrorCode {
             Self::NotEmpty => "not_empty",
             Self::IsDirectory => "is_directory",
             Self::QuotaExceeded => "quota_exceeded",
+            Self::Timeout => "timeout",
             Self::Backend => "backend",
             Self::SchemaMissing => "schema_missing",
             Self::SchemaVersionTooOld => "schema_version_too_old",
@@ -76,7 +79,7 @@ impl ErrorCode {
     /// 调用方可在构造时覆盖（见 [`FsError::with_retryable`]）。
     #[must_use]
     pub fn default_retryable(&self) -> bool {
-        matches!(self, Self::Backend)
+        matches!(self, Self::Backend | Self::Timeout)
     }
 }
 

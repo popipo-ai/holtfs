@@ -88,16 +88,16 @@ Exit gate：staged 新节点在 commit 前不可见；多 op 中任一 CAS/路�
 
 Exit gate ✅：L1 happy/error path 齐全；hash/size mismatch 不提交 revision；adopt 不复制且读回正常；GC 不删除任何引用/lease/borrowed/in-flight 对象，只删除超过 grace 的真实孤儿。
 
-## 6. Phase 2.4 — limits、facade open 与配置
+## 6. Phase 2.4 — limits、facade open 与配置 ✅
 
 | # | Deliverable | Lands in |
 |---|---|---|
-| 2.4.1 | `Limits` 增加 operation timeout、staging/upload TTL、orphan grace、GC batch；构造时验证非零及 grace > timeout | `holtfs-core::config` |
-| 2.4.2 | `max_file_size` 覆盖 write/stage/upload/adopt；`max_nodes_per_workspace` 在 adapter tree lock 内严格检查；find/grep 在 SQL limit + Tokio timeout 双层限制 | core + db |
-| 2.4.3 | facade `open(config, workspace, actor)` 只读 ensure schema v2 后装配 adapter；显式 `open_with_migration` 只在 migrate feature 下可用；移除旧的半组合签名 | `crates/facade` |
-| 2.4.4 | YAML 文件 + `HOLTFS_*` env + CLI flag 三层配置，优先级 flag > env > YAML；代码构造仍直接使用 `FsConfig` builder；Debug/错误不泄露 secret | `holtfs-cli` |
+| 2.4.1 ✅ | `Limits` 增加 operation timeout、staging/upload TTL、orphan grace、GC batch；构造时验证非零及 grace > timeout | `holtfs-core::config` |
+| 2.4.2 ✅ | `max_file_size` 覆盖 write/stage/upload/adopt；`max_nodes_per_workspace` 在 adapter tree lock 内严格检查；find/grep 在 SQL limit + Tokio timeout 双层限制 | core + db |
+| 2.4.3 ✅ | facade `open(config, workspace, actor)` 只读 ensure schema v2 后装配 adapter；显式 `open_with_migration` 只在 migrate feature 下可用；移除旧的半组合签名 | `crates/facade` |
+| 2.4.4 ✅ | YAML 文件 + `HOLTFS_*` env + CLI flag 三层配置，优先级 flag > env > YAML；代码构造仍直接使用 `FsConfig` builder；Debug/错误不泄露 secret | `holtfs-cli` |
 
-Exit gate：open 对 v1 返回 `schema_version_too_old` 且不执行 DDL；migration convenience 升到 v2；配置优先级与 secret redaction 有测试；全部超限返回 `quota_exceeded`/结构化错误。
+Exit gate ✅：open 对 v1 返回 `schema_version_too_old` 且不执行 DDL；migration convenience 升到 v2；配置优先级与 secret redaction 有测试；全部超限返回 `quota_exceeded`/结构化错误。
 
 ## 7. Phase 2.5 — CLI migrate、doctor、demo
 

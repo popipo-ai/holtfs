@@ -120,13 +120,13 @@ P4 全量实现前先做真实 facade 竖切：SQLite + memory 的 `open → mkd
 
 ### 5.3 runtime 的契约检查
 
-`open()` 默认要求契约版本 ≥ N，不满足则返回结构化错误并提示两条路：「跑 `holtfs migrate up`」或「按契约 vN 自行建表」。BYO-schema 用户可配置关闭检查（或手动插入版本行）。检查是**只读**的——runtime 永远不执行 DDL。
+`open(config, workspace, actor)` 要求契约版本 ≥ N，不满足则返回结构化错误并提示两条路：「跑 `holtfs migrate up`」或「按契约 vN 自行建表」。检查不可关闭且是**只读**的——runtime 永远不执行 DDL；BYO-schema 也必须写入对应版本行，避免把未知形状误当成兼容契约。
 
 ### 5.4 迁移是上层独立功能
 
 - `holtfs-schema` crate（见 §4）：内嵌双方言规范 DDL（`migrations/postgres/`、`migrations/sqlite/`）+ `SCHEMA_VERSION` 常量 + `migrate()/status()/verify()` API
 - `holtfs-db`（postgres/sqlite adapter）**不含迁移逻辑**，假设契约已满足；其契约测试以 dev-dependency 方式用 holtfs-schema provisioning 测试库——测试消费的 DDL 与用户得到的完全一致
-- facade crate 提供 feature `migrate`（默认开）：`open_with_migration(config)` = `ensure_schema()` + `open()` 的显式组合。组合放在 facade，不纠缠进 core——从零用户 DX 不退化，存量用户零侵入
+- facade crate 提供 feature `migrate`（默认开）：`open_with_migration(config, workspace, actor)` = `migrate()` + `ensure_schema()` + adapter 装配；`open(config, workspace, actor)` 只做 `ensure_schema()` + adapter 装配。组合放在 facade，不纠缠进 core——从零用户 DX 不退化，存量用户零侵入
 - schema 命名空间可配（`DbConfig.schema`，默认 `"holtfs"`），成本极低（adapter 拼标识符时用配置值），让「跑在别人的 DB 上」真实可行。**明确不做**列名/表名全映射（ORM 式 BYO-schema）——SQL 生成全面动态化的复杂度爆炸换不来现实收益
 
 ### 5.5 doctor 让契约分层闭环
@@ -261,9 +261,9 @@ pub trait DbAdapter: Send + Sync {
                                     read: DbReadCtx<'_>) -> Result<Vec<String>, FsError>;
     // 检索
     async fn find(&self, ws: Uuid, under: Option<Uuid>, glob: &str,
-                  read: DbReadCtx<'_>) -> Result<Vec<NodeEntry>, FsError>;
+                  limit: NonZeroU64, read: DbReadCtx<'_>) -> Result<Vec<NodeEntry>, FsError>;
     async fn grep(&self, ws: Uuid, under: Option<Uuid>, pattern: &str, ignore_case: bool,
-                  read: DbReadCtx<'_>) -> Result<Vec<GrepHit>, FsError>;
+                  limit: NonZeroU64, read: DbReadCtx<'_>) -> Result<Vec<GrepHit>, FsError>;
     // 审计
     async fn query_ops(&self, ws: Uuid, filter: OpFilter,
                        read: DbReadCtx<'_>) -> Result<Vec<OpEntry>, FsError>;
@@ -348,6 +348,8 @@ pub trait StorageAdapter: Send + Sync {
 L1 的 path-based file write/adopt 使用 core 生成且调用方不可伪造的语义指纹（workspace + path + revision request），因此首次调用走 `create_node`、重试因节点已存在改走 `write_revision` 时仍视为同一请求；adapter 自身的低层指纹继续覆盖直接 port 调用。
 
 同一 workspace 的树结构变更必须串行化：SQLite 自治写使用 `BEGIN IMMEDIATE`，PG 使用 transaction advisory lock。该锁覆盖 parent/kind/workspace 校验与 create/move/delete/restore 的实际更新，避免递归删除的 CTE 快照与并发创建交错后留下存活孤儿；revision CAS 仍可按节点并发。
+
+`max_nodes_per_workspace` 统计该 workspace 在 `nodes` 表中的全部持久节点（包括软删除 tombstone），因此删除不会成为绕过元数据增长上限的手段。每次 create 在上述 tree lock 内、幂等重放检查之后执行 `COUNT(*)`；达到上限返回 `quota_exceeded`，staging/upload 内部创建也携带同一个上限。
 
 **inline 阈值**默认 64KB 可配；文本优先 inline（grep 可下推），二进制一律 external。
 
@@ -434,7 +436,9 @@ impl StagingSession {
 - `holtfs demo`：sqlite + memory storage 零依赖演示
 - `holtfs sh --db ... --storage ... --workspace <id>`：人用交互 shell（rustyline，tab 补全），agent 视角调试；与 `CommandRegistry`/执行器一起归 P3，P2 不提供占位子命令
 
-**配置**：统一 `FsConfig { db, storage, inline_threshold, limits }`，env 注入（`HOLTFS_DATABASE_URL`、`HOLTFS_S3_*`）+ 代码构造双通道。配额：max_file_size / max_nodes_per_workspace / grep_timeout，默认值 + 可配。
+**配置**：统一 `FsConfig { db, storage, inline_threshold, limits }`。代码侧直接用 builder；CLI 侧按 YAML → `HOLTFS_*` env（含 `HOLTFS_DATABASE_URL`、`HOLTFS_S3_*`）→ flag 合并，后层覆盖前层。`Limits` 集中承载 max file/nodes/search/output、operation/grep timeout、staging/upload TTL、orphan grace 与 GC batch；所有值在打开 facade 前验证非零，且 `orphan_grace > operation_timeout`。Debug 与配置错误不回显 DB password / S3 secret。
+
+facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`；它只读检查 schema v2 后按 URL 方言与 storage kind 构造 adapter。需要便捷 provision 的调用方显式使用 migrate feature 下的 `open_with_migration(config, workspace, actor)`。
 
 **DB 权限最小化**（§2 硬约束 6 的直接红利）：HoltFS 承诺只读写 `holtfs` schema，因此宿主可以给它一个**仅授予该 schema 权限**的 DB 角色，对业务表零授权。这把「让 agent 碰生产库」从信任问题降级为权限问题——即便 L2 shell 被 prompt injection 攻破，可触及的边界也止于 workspace 文件树。安全模型文档必须给出该角色的 SQL 模板，`doctor` 应能检出被授予了超额权限的连接并告警。
 
@@ -496,8 +500,8 @@ impl StagingSession {
 - `read_text(path) -> String`（校验 UTF-8）/ `read_bytes(path) -> Bytes` 类型层分离，消灭「二进制当文本」bug 类
 - Node/列表项永不携带正文（lazy 内容）：list/stat 只返回元数据，内容 read 时才取——external 大文件的生死线
 
-**FsLimits 集中式限额**（just-bash limits.ts 模式）
-- 单一 `FsLimits` 结构收编全部限额：max_source_bytes / max_pipe_stages / max_output_bytes / max_find_results / max_grep_results / grep_timeout / max_file_size / max_nodes_per_workspace，均有默认值、可在 FsConfig 覆盖
+**Shell-specific limits extension**（just-bash limits.ts 模式）
+- P2 已由单一 `Limits` 收编文件、节点、检索、输出、超时与 lifecycle 限额；P3 shell 再在同一结构补充 max_source_bytes / max_pipe_stages / max_command_count，不另建平行配置体系
 
 **shell 写模式**（just-bash OverlayFs/CLI 模式）
 - readonly | staging | direct 三模式；`holtfs sh` 默认只读，`--staging` 时写入进 staging session、退出时 commit/abort——「安全试脚本」成为 staging 概念的免费副产品
