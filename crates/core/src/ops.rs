@@ -18,8 +18,8 @@ use crate::{
     path::WorkspacePath,
     ports::{DbAdapter, StorageAdapter},
     types::{
-        Actor, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpCtx, OpEntry, OpFilter, Revision,
-        RevisionContent, RevisionStatus,
+        Actor, DbReadCtx, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpCtx, OpEntry,
+        OpFilter, Revision, RevisionContent, RevisionStatus,
     },
 };
 
@@ -35,13 +35,70 @@ fn sha256_hex(data: &[u8]) -> String {
     })
 }
 
+enum WriteTarget {
+    Existing(Node),
+    New { parent: Option<Uuid>, name: String },
+}
+
+async fn resolve_write_target(
+    db: &dyn DbAdapter,
+    ws: Uuid,
+    path: &WorkspacePath,
+    ctx: &mut OpCtx<'_>,
+) -> Result<WriteTarget, FsError> {
+    match db.resolve_path(ws, path, read_ctx_for(ctx)).await {
+        Ok(node) => {
+            if node.kind != NodeKind::File {
+                return Err(
+                    FsError::new(ErrorCode::IsDirectory, format!("{path} is a directory"))
+                        .with_path(path.as_str()),
+                );
+            }
+            Ok(WriteTarget::Existing(node))
+        }
+        Err(error) if error.code == ErrorCode::NotFound => {
+            let parent_path = path.parent().unwrap_or_else(WorkspacePath::root);
+            let parent_node = if parent_path.is_root() {
+                None
+            } else {
+                Some(db.resolve_path(ws, &parent_path, read_ctx_for(ctx)).await?)
+            };
+            if parent_node
+                .as_ref()
+                .is_some_and(|parent| parent.kind != NodeKind::Directory)
+            {
+                return Err(FsError::new(
+                    ErrorCode::WrongKind,
+                    format!("parent {parent_path} is not a directory"),
+                )
+                .with_path(parent_path.as_str()));
+            }
+            let name = path.name().ok_or_else(|| {
+                FsError::new(ErrorCode::Internal, "validated non-root path has no name")
+            })?;
+            Ok(WriteTarget::New {
+                parent: parent_node.map(|node| node.id),
+                name: name.to_string(),
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// 从节点读当前 revision 的内容（inline 直给；external 经 storage 取字节）。
 pub async fn read_content(
     db: &dyn DbAdapter,
     storage: &dyn StorageAdapter,
     node: &Node,
+    read_ctx: DbReadCtx<'_>,
 ) -> Result<FileContent, FsError> {
-    let rev = db.read_current(node.id).await?;
+    if node.kind != NodeKind::File {
+        return Err(FsError::new(
+            ErrorCode::IsDirectory,
+            format!("{} is a directory", node.name),
+        ));
+    }
+    let rev = db.read_current(node.id, read_ctx).await?;
     match &rev.content {
         RevisionContent::Inline { text } => Ok(FileContent {
             data: Bytes::copy_from_slice(text.as_bytes()),
@@ -65,15 +122,30 @@ pub async fn read_url(
     storage: &dyn StorageAdapter,
     node: &Node,
     ttl: std::time::Duration,
+    read_ctx: DbReadCtx<'_>,
 ) -> Result<String, FsError> {
-    let rev = db.read_current(node.id).await?;
+    if node.kind != NodeKind::File {
+        return Err(FsError::new(
+            ErrorCode::IsDirectory,
+            format!("{} is a directory", node.name),
+        ));
+    }
+    let rev = db.read_current(node.id, read_ctx).await?;
     match &rev.content {
         RevisionContent::Inline { .. } => Err(FsError::new(
             ErrorCode::InvalidInput,
             format!("{} is inline; use `read` instead of `read_url`", node.name),
         )
         .with_hint("inline content lives in the DB; call `read`")),
-        RevisionContent::External { content_key } => storage.presign_get(content_key, ttl).await,
+        RevisionContent::External { content_key } => {
+            if !storage.capabilities().presign_get {
+                return Err(FsError::unsupported(
+                    "read_url (presign GET)",
+                    "current storage backend",
+                ));
+            }
+            storage.presign_get(content_key, ttl).await
+        }
     }
 }
 
@@ -93,9 +165,35 @@ pub async fn write(
     inline_threshold: u64,
     host_tx: Option<OpCtx<'_>>,
 ) -> Result<Node, FsError> {
+    if path.is_root() {
+        return Err(FsError::new(
+            ErrorCode::InvalidPath,
+            "the workspace root cannot be written as a file",
+        )
+        .with_path(path.as_str()));
+    }
+    let mut ctx = host_tx.unwrap_or_else(|| {
+        let mut c = OpCtx::autonomous(actor.clone());
+        if let Some(k) = opts.idempotency_key.clone() {
+            c = c.with_idempotency_key(k);
+        }
+        c
+    });
+    if ctx.idempotency_key.is_none() {
+        ctx.idempotency_key.clone_from(&opts.idempotency_key);
+    }
+
     let hash = sha256_hex(&content);
     let mime = opts.mime_type.clone().unwrap_or_else(|| guess_mime(path));
-    let size = i64::try_from(content.len()).unwrap_or(i64::MAX);
+    let size = i64::try_from(content.len()).map_err(|_| {
+        FsError::new(
+            ErrorCode::InvalidInput,
+            "content size exceeds the supported i64 range",
+        )
+    })?;
+
+    // 先完成纯 DB 边界校验，避免目标路径本身非法时仍向外部存储写入孤儿对象。
+    let target = resolve_write_target(db, ws, path, &mut ctx).await?;
 
     // inline/external 分流
     let is_text =
@@ -116,17 +214,8 @@ pub async fn write(
         RevisionContent::External { content_key: key }
     };
 
-    let ctx = host_tx.unwrap_or_else(|| {
-        let mut c = OpCtx::autonomous(actor.clone());
-        if let Some(k) = opts.idempotency_key.clone() {
-            c = c.with_idempotency_key(k);
-        }
-        c
-    });
-
-    // 已存在 → write_revision（CAS）；不存在 → create_node
-    match db.resolve_path(ws, path).await {
-        Ok(node) => {
+    match target {
+        WriteTarget::Existing(node) => {
             let rev = NewRevision::new(
                 opts.base_revision_id,
                 rev_content,
@@ -138,14 +227,7 @@ pub async fn write(
             db.write_revision(node.id, rev, ctx).await?;
             Ok(node)
         }
-        Err(e) if e.code == ErrorCode::NotFound => {
-            // 新建：父目录必须存在
-            let parent_path = path.parent().unwrap_or_else(WorkspacePath::root);
-            let parent_node = if parent_path.is_root() {
-                None
-            } else {
-                Some(db.resolve_path(ws, &parent_path).await?)
-            };
+        WriteTarget::New { parent, name } => {
             let rev = NewRevision::new(
                 None,
                 rev_content,
@@ -154,17 +236,9 @@ pub async fn write(
                 mime,
                 RevisionStatus::Committed,
             );
-            db.create_node(
-                ws,
-                parent_node.map(|n| n.id),
-                path.name().unwrap_or_default(),
-                NodeKind::File,
-                Some(rev),
-                ctx,
-            )
-            .await
+            db.create_node(ws, parent, &name, NodeKind::File, Some(rev), ctx)
+                .await
         }
-        Err(e) => Err(e),
     }
 }
 
@@ -177,23 +251,36 @@ pub async fn mkdir(
     parents: bool,
     host_tx: Option<OpCtx<'_>>,
 ) -> Result<Node, FsError> {
-    let ctx = host_tx.unwrap_or_else(|| OpCtx::autonomous(actor.clone()));
+    if path.is_root() {
+        return Err(FsError::new(
+            ErrorCode::InvalidPath,
+            "the workspace root already exists implicitly",
+        )
+        .with_path(path.as_str()));
+    }
+    let mut ctx = host_tx.unwrap_or_else(|| OpCtx::autonomous(actor.clone()));
     if parents {
-        // 逐段确保存在（mkdir -p 语义）
+        // 先沿已提交树读取最长既有前缀；遇到首个缺失段后只在同一写上下文中
+        // 连续创建。这样宿主事务写入首段后不会再经 adapter 连接池读取未提交状态。
         let mut cur: Option<Uuid> = None;
         let mut last_node: Option<Node> = None;
+        let mut current_path = WorkspacePath::root();
+        let mut creating = false;
         for seg in path.segments() {
-            let existing = match cur {
-                None => db
-                    .resolve_path(ws, &WorkspacePath::new(&format!("/{seg}"))?)
+            current_path = current_path.join(seg)?;
+            let existing = if creating {
+                None
+            } else {
+                match db
+                    .resolve_path(ws, &current_path, read_ctx_for(&mut ctx))
                     .await
-                    .ok(),
-                Some(p) => {
-                    let children = db.list_children(ws, Some(p)).await?;
-                    children
-                        .into_iter()
-                        .find(|e| e.node.name == seg)
-                        .map(|e| e.node)
+                {
+                    Ok(node) => Some(node),
+                    Err(error) if error.code == ErrorCode::NotFound => {
+                        creating = true;
+                        None
+                    }
+                    Err(error) => return Err(error),
                 }
             };
             let node = match existing {
@@ -207,7 +294,7 @@ pub async fn mkdir(
                     n
                 }
                 None => {
-                    db.create_node(ws, cur, seg, NodeKind::Directory, None, ctx_for(&ctx))
+                    db.create_node(ws, cur, seg, NodeKind::Directory, None, ctx_for(&mut ctx))
                         .await?
                 }
             };
@@ -222,12 +309,28 @@ pub async fn mkdir(
     let parent_node = if parent_path.is_root() {
         None
     } else {
-        Some(db.resolve_path(ws, &parent_path).await?)
+        Some(
+            db.resolve_path(ws, &parent_path, read_ctx_for(&mut ctx))
+                .await?,
+        )
     };
+    if parent_node
+        .as_ref()
+        .is_some_and(|parent| parent.kind != NodeKind::Directory)
+    {
+        return Err(FsError::new(
+            ErrorCode::WrongKind,
+            format!("parent {parent_path} is not a directory"),
+        )
+        .with_path(parent_path.as_str()));
+    }
+    let name = path
+        .name()
+        .ok_or_else(|| FsError::new(ErrorCode::Internal, "validated non-root path has no name"))?;
     db.create_node(
         ws,
         parent_node.map(|n| n.id),
-        path.name().unwrap_or_default(),
+        name,
         NodeKind::Directory,
         None,
         ctx,
@@ -235,12 +338,19 @@ pub async fn mkdir(
     .await
 }
 
-/// 从 &OpCtx 重借一个 OpCtx（mkdir -p 逐段调用需要多次持有）。
-fn ctx_for<'a>(ctx: &'a OpCtx<'a>) -> OpCtx<'a> {
+/// 从 `OpCtx` 重借一个短生命周期上下文（`mkdir -p` 逐段复用同一宿主事务）。
+fn ctx_for<'a>(ctx: &'a mut OpCtx<'_>) -> OpCtx<'a> {
     OpCtx {
         actor: ctx.actor.clone(),
         idempotency_key: ctx.idempotency_key.clone(),
-        tx: None, // 逐段调用各自自治；mkdir -p 的多段提交不是原子（每段一次）
+        tx: ctx.tx.as_deref_mut(),
+    }
+}
+
+/// 从写上下文重借同一宿主连接用于事务内读取。
+fn read_ctx_for<'a>(ctx: &'a mut OpCtx<'_>) -> DbReadCtx<'a> {
+    DbReadCtx {
+        tx: ctx.tx.as_deref_mut(),
     }
 }
 
@@ -253,22 +363,48 @@ pub async fn r#move(
     dst: &WorkspacePath,
     host_tx: Option<OpCtx<'_>>,
 ) -> Result<Node, FsError> {
-    let ctx = host_tx.unwrap_or_else(|| OpCtx::autonomous(actor.clone()));
-    let src_node = db.resolve_path(ws, src).await?;
+    if src.is_root() {
+        return Err(
+            FsError::new(ErrorCode::InvalidPath, "cannot move the workspace root")
+                .with_path(src.as_str()),
+        );
+    }
+    if dst.is_root() {
+        return Err(
+            FsError::new(ErrorCode::InvalidPath, "cannot replace the workspace root")
+                .with_path(dst.as_str()),
+        );
+    }
+    let mut ctx = host_tx.unwrap_or_else(|| OpCtx::autonomous(actor.clone()));
+    let src_node = db.resolve_path(ws, src, read_ctx_for(&mut ctx)).await?;
     // 目标父目录必须存在
     let dst_parent_path = dst.parent().unwrap_or_else(WorkspacePath::root);
     let dst_parent = if dst_parent_path.is_root() {
         None
     } else {
-        Some(db.resolve_path(ws, &dst_parent_path).await?)
+        Some(
+            db.resolve_path(ws, &dst_parent_path, read_ctx_for(&mut ctx))
+                .await?,
+        )
     };
-    db.move_node(
-        src_node.id,
-        dst_parent.map(|n| n.id),
-        dst.name().unwrap_or_default(),
-        ctx,
-    )
-    .await
+    if dst_parent
+        .as_ref()
+        .is_some_and(|parent| parent.kind != NodeKind::Directory)
+    {
+        return Err(FsError::new(
+            ErrorCode::WrongKind,
+            format!("destination parent {dst_parent_path} is not a directory"),
+        )
+        .with_path(dst_parent_path.as_str()));
+    }
+    let name = dst.name().ok_or_else(|| {
+        FsError::new(
+            ErrorCode::Internal,
+            "validated non-root destination has no name",
+        )
+    })?;
+    db.move_node(src_node.id, dst_parent.map(|n| n.id), name, ctx)
+        .await
 }
 
 /// 软删除。
@@ -280,8 +416,14 @@ pub async fn remove(
     recursive: bool,
     host_tx: Option<OpCtx<'_>>,
 ) -> Result<u64, FsError> {
-    let ctx = host_tx.unwrap_or_else(|| OpCtx::autonomous(actor.clone()));
-    let node = db.resolve_path(ws, path).await?;
+    if path.is_root() {
+        return Err(
+            FsError::new(ErrorCode::InvalidPath, "cannot delete the workspace root")
+                .with_path(path.as_str()),
+        );
+    }
+    let mut ctx = host_tx.unwrap_or_else(|| OpCtx::autonomous(actor.clone()));
+    let node = db.resolve_path(ws, path, read_ctx_for(&mut ctx)).await?;
     db.soft_delete(node.id, recursive, ctx).await
 }
 
@@ -294,8 +436,16 @@ pub async fn restore(
     path: &WorkspacePath,
     host_tx: Option<OpCtx<'_>>,
 ) -> Result<(), FsError> {
-    let ctx = host_tx.unwrap_or_else(|| OpCtx::autonomous(actor.clone()));
-    let node = db.resolve_path_any(ws, path).await?;
+    if path.is_root() {
+        return Err(
+            FsError::new(ErrorCode::InvalidPath, "cannot restore the workspace root")
+                .with_path(path.as_str()),
+        );
+    }
+    let mut ctx = host_tx.unwrap_or_else(|| OpCtx::autonomous(actor.clone()));
+    let node = db
+        .resolve_path_any(ws, path, read_ctx_for(&mut ctx))
+        .await?;
     if !node.is_deleted() {
         return Err(FsError::new(
             ErrorCode::InvalidInput,
@@ -310,13 +460,21 @@ pub async fn list(
     db: &dyn DbAdapter,
     ws: Uuid,
     path: &WorkspacePath,
+    mut read_ctx: DbReadCtx<'_>,
 ) -> Result<Vec<NodeEntry>, FsError> {
     let parent_id = if path.is_root() {
         None
     } else {
-        Some(db.resolve_path(ws, path).await?.id)
+        let parent = db.resolve_path(ws, path, read_ctx.reborrow()).await?;
+        if parent.kind != NodeKind::Directory {
+            return Err(
+                FsError::new(ErrorCode::WrongKind, format!("{path} is not a directory"))
+                    .with_path(path.as_str()),
+            );
+        }
+        Some(parent.id)
     };
-    db.list_children(ws, parent_id).await
+    db.list_children(ws, parent_id, read_ctx).await
 }
 
 /// 子树 glob 检索。
@@ -325,13 +483,14 @@ pub async fn find(
     ws: Uuid,
     path: &WorkspacePath,
     glob: &str,
+    mut read_ctx: DbReadCtx<'_>,
 ) -> Result<Vec<NodeEntry>, FsError> {
     let under = if path.is_root() {
         None
     } else {
-        Some(db.resolve_path(ws, path).await?.id)
+        Some(db.resolve_path(ws, path, read_ctx.reborrow()).await?.id)
     };
-    db.find(ws, under, glob).await
+    db.find(ws, under, glob, read_ctx).await
 }
 
 /// 内容检索。
@@ -341,23 +500,31 @@ pub async fn grep(
     path: &WorkspacePath,
     pattern: &str,
     ignore_case: bool,
+    mut read_ctx: DbReadCtx<'_>,
 ) -> Result<Vec<GrepHit>, FsError> {
     let under = if path.is_root() {
         None
     } else {
-        Some(db.resolve_path(ws, path).await?.id)
+        Some(db.resolve_path(ws, path, read_ctx.reborrow()).await?.id)
     };
-    db.grep(ws, under, pattern, ignore_case).await
+    db.grep(ws, under, pattern, ignore_case, read_ctx).await
 }
 
 /// 节点元信息。
-pub async fn stat(db: &dyn DbAdapter, ws: Uuid, path: &WorkspacePath) -> Result<NodeStat, FsError> {
-    let node = db.resolve_path(ws, path).await?;
+pub async fn stat(
+    db: &dyn DbAdapter,
+    ws: Uuid,
+    path: &WorkspacePath,
+    mut read_ctx: DbReadCtx<'_>,
+) -> Result<NodeStat, FsError> {
+    let node = db.resolve_path(ws, path, read_ctx.reborrow()).await?;
     let (size, mime, rev_id) = if node.kind == NodeKind::File {
-        match db.read_current(node.id).await {
-            Ok(r) => (r.size_bytes, r.mime_type.clone(), Some(r.id)),
-            Err(_) => (0, String::new(), None),
-        }
+        let revision = db.read_current(node.id, read_ctx).await?;
+        (
+            revision.size_bytes,
+            revision.mime_type.clone(),
+            Some(revision.id),
+        )
     } else {
         (0, String::new(), None)
     };
@@ -376,13 +543,14 @@ pub async fn log(
     ws: Uuid,
     path: Option<&WorkspacePath>,
     last: u32,
+    mut read_ctx: DbReadCtx<'_>,
 ) -> Result<Vec<OpEntry>, FsError> {
     let mut filter = OpFilter::new().with_limit(last);
     if let Some(p) = path {
-        let node = db.resolve_path(ws, p).await?;
+        let node = db.resolve_path(ws, p, read_ctx.reborrow()).await?;
         filter = filter.with_node(node.id);
     }
-    db.query_ops(ws, filter).await
+    db.query_ops(ws, filter, read_ctx).await
 }
 
 /// 撤销到历史版本（追加指向旧内容的新 revision——revision 链即历史，
@@ -395,18 +563,38 @@ pub async fn undo(
     to_revision: Uuid,
     host_tx: Option<OpCtx<'_>>,
 ) -> Result<Revision, FsError> {
-    let node = db.resolve_path(ws, path).await?;
-    let cur = db.read_current(node.id).await?;
+    if path.is_root() {
+        return Err(
+            FsError::new(ErrorCode::InvalidPath, "cannot undo the workspace root")
+                .with_path(path.as_str()),
+        );
+    }
+    let mut ctx = host_tx.unwrap_or_else(|| OpCtx::autonomous(actor.clone()));
+    let node = db.resolve_path(ws, path, read_ctx_for(&mut ctx)).await?;
+    if node.kind != NodeKind::File {
+        return Err(
+            FsError::new(ErrorCode::IsDirectory, format!("{path} is a directory"))
+                .with_path(path.as_str()),
+        );
+    }
+    let cur = db.read_current(node.id, read_ctx_for(&mut ctx)).await?;
     // 读目标历史版本（不论 status）
-    let target = db.read_revision(to_revision).await?;
+    let target = db
+        .read_revision(to_revision, read_ctx_for(&mut ctx))
+        .await?;
     if target.node_id != node.id {
         return Err(FsError::new(
             ErrorCode::InvalidInput,
             format!("revision {to_revision} does not belong to {path}"),
         ));
     }
+    if target.status != RevisionStatus::Committed {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            format!("revision {to_revision} is not committed and cannot be an undo target"),
+        ));
+    }
     // 追加新 revision：内容 = 目标旧版本的内容，base = 当前版本
-    let ctx = host_tx.unwrap_or_else(|| OpCtx::autonomous(actor.clone()));
     let new_rev = NewRevision::new(
         Some(cur.id),
         target.content.clone(),
@@ -414,7 +602,8 @@ pub async fn undo(
         target.size_bytes,
         target.mime_type.clone(),
         RevisionStatus::Committed,
-    );
+    )
+    .with_operation(crate::types::OpKind::Undo);
     db.write_revision(node.id, new_rev, ctx).await
 }
 

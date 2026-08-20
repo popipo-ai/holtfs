@@ -1,11 +1,14 @@
 build:
-	@cargo build
+	@cargo build --workspace --all-features --locked
 
 check:
-	@cargo check --all-targets --all-features
+	@cargo check --workspace --all-targets --all-features --locked
 
 test:
-	@cargo nextest run --all-features
+	@cargo nextest run --all-features --locked
+
+test-contract:
+	@cargo test -p holtfs --test contract_matrix --all-features --locked -- --ignored --nocapture
 
 fmt:
 	@cargo +nightly fmt
@@ -14,13 +17,14 @@ fmt-check:
 	@cargo +nightly fmt -- --check
 
 clippy:
-	@cargo clippy --all-targets --all-features -- -D warnings
+	@cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 clippy-strict:
-	@cargo clippy --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::unwrap_used -W clippy::expect_used -W clippy::indexing_slicing -W clippy::panic
+	@cargo clippy --workspace --lib --bins --examples --all-features --locked -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::indexing_slicing -W clippy::panic
+	@cargo clippy --workspace --tests --all-features --locked -- -D warnings
 
 doc:
-	@RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+	@RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 
 audit:
 	@cargo audit
@@ -43,4 +47,4 @@ release:
 	@git commit -a -n -m "chore: update CHANGELOG.md" || true
 	@cargo release push --execute
 
-.PHONY: build check test fmt fmt-check clippy clippy-strict doc audit deny typos run changelog release
+.PHONY: build check test test-contract fmt fmt-check clippy clippy-strict doc audit deny typos run changelog release

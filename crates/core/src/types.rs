@@ -301,6 +301,8 @@ pub struct NewRevision {
     pub mime_type: String,
     /// 初始状态（通常为 committed；staging 流程 P2 落地）。
     pub status: RevisionStatus,
+    /// 对应的审计操作种类（普通写为 `write`，撤销为 `undo`）。
+    pub operation: OpKind,
 }
 
 impl NewRevision {
@@ -321,26 +323,18 @@ impl NewRevision {
             size_bytes,
             mime_type,
             status,
+            operation: OpKind::Write,
         }
     }
 
     /// inline 文本内容的便捷构造（自动算 hash 与 size）。
     #[must_use]
     pub fn inline_text(text: impl Into<String>, mime_type: impl Into<String>) -> Self {
-        use std::fmt::Write as _;
         let text = text.into();
         // i64 是 SQLite INTEGER 的宽度；内存字符串长度超 i64::MAX（9 EB）物理不可能，
         // unwrap_or(i64::MAX) 只是类型收敛而非真实截断。
         let size = i64::try_from(text.len()).unwrap_or(i64::MAX);
-        let hash = {
-            use sha2::Digest as _;
-            let mut h = sha2::Sha256::new();
-            h.update(text.as_bytes());
-            h.finalize().iter().fold(String::new(), |mut acc, b| {
-                let _ = write!(acc, "{b:02x}");
-                acc
-            })
-        };
+        let hash = sha256_hex(text.as_bytes());
         Self {
             base_revision_id: None,
             content: RevisionContent::Inline { text },
@@ -348,6 +342,7 @@ impl NewRevision {
             size_bytes: size,
             mime_type: mime_type.into(),
             status: RevisionStatus::Committed,
+            operation: OpKind::Write,
         }
     }
 
@@ -358,6 +353,122 @@ impl NewRevision {
         self.base_revision_id = Some(base);
         self
     }
+
+    /// 设置审计操作种类。`write_revision` 仅接受 `write` 或 `undo`。
+    #[must_use]
+    pub fn with_operation(mut self, operation: OpKind) -> Self {
+        self.operation = operation;
+        self
+    }
+
+    /// 校验 P1 committed 写路径的不变量。
+    ///
+    /// adapter 在持久化边界调用，防止绕过 L1 的直接 port 调用把不一致的
+    /// size/hash/content key 或 staging 状态写成当前版本。
+    pub fn validate_committed(&self) -> Result<(), crate::error::FsError> {
+        use crate::error::{ErrorCode, FsError};
+
+        if self.status != RevisionStatus::Committed {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                "create_node/write_revision only accept committed revisions; use the staging API \
+                 for other states",
+            ));
+        }
+        if !matches!(self.operation, OpKind::Write | OpKind::Undo) {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                "revision operation must be write or undo",
+            ));
+        }
+        if self.size_bytes < 0 {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                "revision size_bytes must be non-negative",
+            ));
+        }
+        if self.mime_type.is_empty() || self.mime_type.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                "revision mime_type must be non-empty and contain no control characters",
+            ));
+        }
+        if self.content_hash.len() != 64
+            || !self
+                .content_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                "revision content_hash must be a lowercase sha256 hex digest",
+            ));
+        }
+        match &self.content {
+            RevisionContent::Inline { text } => {
+                let actual_size = i64::try_from(text.len()).map_err(|_| {
+                    FsError::new(ErrorCode::InvalidInput, "inline content size exceeds i64")
+                })?;
+                if self.size_bytes != actual_size {
+                    return Err(FsError::new(
+                        ErrorCode::InvalidInput,
+                        "inline content size does not match size_bytes",
+                    ));
+                }
+                let actual_hash = sha256_hex(text.as_bytes());
+                if self.content_hash != actual_hash {
+                    return Err(FsError::new(
+                        ErrorCode::InvalidInput,
+                        "inline content hash does not match content_text",
+                    ));
+                }
+            }
+            RevisionContent::External { content_key } => {
+                let expected = format!("content/{}", self.content_hash);
+                if content_key != &expected {
+                    return Err(FsError::new(
+                        ErrorCode::InvalidInput,
+                        format!("external content key must be {expected}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 供 adapter 幂等记录使用的稳定、短请求表示。
+    ///
+    /// 内容正文由 `content_hash` 代表，避免把文件内容复制进 `op_log.detail`；其余会
+    /// 影响结果的字段全部纳入，防止同键下 MIME、CAS base 或状态变化被误判为重放。
+    #[must_use]
+    pub fn request_fingerprint(&self) -> String {
+        serde_json::json!({
+            "base": self.base_revision_id,
+            "hash": self.content_hash,
+            "mime": self.mime_type,
+            "operation": self.operation.as_str(),
+            "size": self.size_bytes,
+            "status": self.status.as_str(),
+            "storage": self.content.storage().as_str(),
+        })
+        .to_string()
+    }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    use sha2::Digest as _;
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(data);
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::new(), |mut output, byte| {
+            let _ = write!(output, "{byte:02x}");
+            output
+        })
 }
 
 /// 数据库方言（用于 `dialect_mismatch` 错误的双方方言名）。
@@ -680,6 +791,46 @@ impl<'t> OpCtx<'t> {
     }
 }
 
+/// 数据库读取上下文。
+///
+/// 自治读取从 adapter 连接池获取连接；事务内读取复用宿主传入的方言连接，
+/// 因而可以看见同一事务中尚未提交的前序写入。与 [`OpCtx`] 分离是为了避免把
+/// actor/幂等键错误地扩散到只读端口。
+pub struct DbReadCtx<'t> {
+    /// 宿主事务句柄（解引用后的方言连接）。
+    pub tx: Option<&'t mut (dyn Any + Send)>,
+}
+
+impl fmt::Debug for DbReadCtx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DbReadCtx")
+            .field("tx", &self.tx.as_ref().map(|_| "<host tx>"))
+            .finish()
+    }
+}
+
+impl<'t> DbReadCtx<'t> {
+    /// 从 adapter 连接池读取已提交状态。
+    #[must_use]
+    pub const fn autonomous() -> Self {
+        Self { tx: None }
+    }
+
+    /// 在宿主事务连接上读取，包括该事务尚未提交的前序写入。
+    #[must_use]
+    pub fn in_host_tx(tx: &'t mut (dyn Any + Send)) -> Self {
+        Self { tx: Some(tx) }
+    }
+
+    /// 为一次短生命周期调用重新借用当前读取上下文。
+    #[must_use]
+    pub fn reborrow(&mut self) -> DbReadCtx<'_> {
+        DbReadCtx {
+            tx: self.tx.as_deref_mut(),
+        }
+    }
+}
+
 /// `find`/`list` 的结果项（节点 + 其当前 revision 摘要）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -772,5 +923,72 @@ mod tests {
             created_at: Utc::now(),
         };
         assert_eq!(entry.fingerprint(), Some("fp123"));
+    }
+
+    #[test]
+    fn committed_revision_validation_rejects_inconsistent_content() {
+        let valid = NewRevision::inline_text("hello", "text/plain");
+        valid.validate_committed().expect("valid inline revision");
+
+        let mut bad_size = valid.clone();
+        bad_size.size_bytes += 1;
+        assert_eq!(
+            bad_size
+                .validate_committed()
+                .expect_err("size mismatch")
+                .code,
+            crate::ErrorCode::InvalidInput
+        );
+
+        let mut bad_hash = valid.clone();
+        bad_hash.content_hash = "0".repeat(64);
+        assert_eq!(
+            bad_hash
+                .validate_committed()
+                .expect_err("hash mismatch")
+                .code,
+            crate::ErrorCode::InvalidInput
+        );
+
+        let mut bad_operation = valid;
+        bad_operation.operation = OpKind::Delete;
+        assert_eq!(
+            bad_operation
+                .validate_committed()
+                .expect_err("invalid revision operation")
+                .code,
+            crate::ErrorCode::InvalidInput
+        );
+
+        let bad_mime = NewRevision::inline_text("hello", "text/plain\tinvalid");
+        assert_eq!(
+            bad_mime
+                .validate_committed()
+                .expect_err("MIME control character")
+                .code,
+            crate::ErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn request_fingerprint_covers_metadata_and_cas_base() {
+        let base = NewRevision::inline_text("same", "text/plain");
+        let mut changed_mime = base.clone();
+        changed_mime.mime_type = "text/markdown".to_string();
+        let changed_base = base.clone().with_base_revision(Uuid::new_v4());
+        let changed_operation = base.clone().with_operation(OpKind::Undo);
+
+        assert_ne!(
+            base.request_fingerprint(),
+            changed_mime.request_fingerprint()
+        );
+        assert_ne!(
+            base.request_fingerprint(),
+            changed_base.request_fingerprint()
+        );
+        assert_ne!(
+            base.request_fingerprint(),
+            changed_operation.request_fingerprint()
+        );
     }
 }

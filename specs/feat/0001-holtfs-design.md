@@ -64,7 +64,7 @@ HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定 sch
 │  find/grep/stat/url/log/undo —— 幂等键/CAS/审计      │
 ├─ L0 op 原语: holtfs-core::ops ───────────────────────┤
 │  resolve/create_node/write_revision/move_node/       │
-│  soft_delete/staging_upload/finalize/append_op       │
+│  soft_delete/staging_upload/finalize + 原子审计      │
 ├─ Adapters ────────────────────┬──────────────────────┤
 │  holtfs-db: postgres|sqlite   │ holtfs-storage:      │
 │  (sqlx, 语义操作级 trait)      │ s3|local|memory      │
@@ -184,6 +184,7 @@ CREATE TABLE holtfs.op_log (               -- 审计 + 幂等
 - **`nodes.id` 是稳定身份**：`move` / `rename` 只改 `parent_id` / `name`，永不改 `id`。因此业务表可以安全持有 `node_id`，而持有 path 会在一次 `mv` 后失效。这是 parent_id 邻接表模型的直接红利，应作为集成卖点写入文档。
 - **不建跨 schema 物理外键**：业务表对 `holtfs.nodes(id)` 只做**逻辑引用**，不加 `REFERENCES`。物理外键会让 HoltFS 的节点删除被业务表的 `ON DELETE RESTRICT` 反向绑架，也会把宿主的 schema 迁移与 `holtfs` schema 耦合死。
 - **软删除保证逻辑引用永不悬空**：`remove` 写 `deleted_at` 而非物理 `DELETE`，被引用的行始终存在，宿主侧的悬空引用问题从根上消失。物理清理只发生在显式的 GC 流程中，且必须在文档中标注为「会使外部逻辑引用失效」的破坏性操作。
+- **递归恢复按删除批次收敛**：递归删除只遍历当时仍存活的后代，并为该批节点写入同一 `deleted_at` 标记；恢复目录时只恢复与根节点标记一致的后代，不能顺带复活此前已独立删除的节点。
 - **方向性**：引用由宿主持有并发起 join，HoltFS 不知道也不查询谁引用了它——与 §2 硬约束 6 一致。
 
 **依赖方向（crate 级，不可反转）**：调用方向 `shell → core → adapters`；依赖方向 `db/storage → core ← shell`——`DbAdapter`/`StorageAdapter` 作为 **port trait 与领域类型（`Node`/`Revision`/`FsError`/`OpCtx`）一起定义在 `holtfs-core`**，adapter 实现 crate 依赖 core，core 不依赖任何 adapter crate，装配（构造具体 adapter 注入 core）在 facade crate。由此不存在 core↔adapter 依赖环。
@@ -198,15 +199,18 @@ CREATE TABLE holtfs.op_log (               -- 审计 + 幂等
 #[async_trait]
 pub trait DbAdapter: Send + Sync {
     // 解析与读
-    async fn resolve_path(&self, ws: Uuid, path: &str) -> Result<Node, FsError>;
-    async fn get_node(&self, ws: Uuid, id: Uuid) -> Result<Node, FsError>;
-    async fn list_children(&self, ws: Uuid, parent: Option<Uuid>) -> Result<Vec<Node>, FsError>;
-    async fn read_current(&self, node: &Node) -> Result<Revision, FsError>;
+    // DbReadCtx::autonomous() 读已提交状态；in_host_tx(&mut *tx) 读同一事务内状态。
+    async fn resolve_path(&self, ws: Uuid, path: &WorkspacePath, read: DbReadCtx<'_>) -> Result<Node, FsError>;
+    async fn resolve_path_any(&self, ws: Uuid, path: &WorkspacePath, read: DbReadCtx<'_>) -> Result<Node, FsError>;
+    async fn get_node(&self, ws: Uuid, id: Uuid, read: DbReadCtx<'_>) -> Result<Node, FsError>;
+    async fn list_children(&self, ws: Uuid, parent: Option<Uuid>, read: DbReadCtx<'_>) -> Result<Vec<NodeEntry>, FsError>;
+    async fn read_current(&self, node: Uuid, read: DbReadCtx<'_>) -> Result<Revision, FsError>;
+    async fn read_revision(&self, revision: Uuid, read: DbReadCtx<'_>) -> Result<Revision, FsError>;
     // 写（单 op = 单事务）
     async fn create_node(&self, ws: Uuid, parent: Option<Uuid>, name: &str,
-                         kind: NodeKind, rev: NewRevision, ctx: OpCtx<'_>) -> Result<Node, FsError>;
+                         kind: NodeKind, rev: Option<NewRevision>, ctx: OpCtx<'_>) -> Result<Node, FsError>;
     async fn write_revision(&self, node: Uuid, rev: NewRevision,
-                            base: Option<Uuid>, ctx: OpCtx<'_>) -> Result<Revision, FsError>;  // CAS
+                            ctx: OpCtx<'_>) -> Result<Revision, FsError>;  // rev.base_revision_id 做 CAS
     async fn move_node(&self, node: Uuid, new_parent: Option<Uuid>, new_name: &str,
                        ctx: OpCtx<'_>) -> Result<Node, FsError>;
     async fn soft_delete(&self, node: Uuid, recursive: bool, ctx: OpCtx<'_>) -> Result<u64, FsError>;
@@ -215,17 +219,21 @@ pub trait DbAdapter: Send + Sync {
     async fn stage(&self, ops: Vec<StagedOp>, ctx: OpCtx<'_>) -> Result<Uuid, FsError>;
     async fn commit_staged(&self, txn: Uuid, ctx: OpCtx<'_>) -> Result<Vec<Revision>, FsError>;
     // 检索
-    async fn find(&self, ws: Uuid, under: Option<Uuid>, glob: &str) -> Result<Vec<Node>, FsError>;
-    async fn grep(&self, ws: Uuid, under: Option<Uuid>, pattern: &str) -> Result<Vec<GrepHit>, FsError>;
+    async fn find(&self, ws: Uuid, under: Option<Uuid>, glob: &str,
+                  read: DbReadCtx<'_>) -> Result<Vec<NodeEntry>, FsError>;
+    async fn grep(&self, ws: Uuid, under: Option<Uuid>, pattern: &str, ignore_case: bool,
+                  read: DbReadCtx<'_>) -> Result<Vec<GrepHit>, FsError>;
     // 审计
-    async fn append_op(&self, entry: OpEntry) -> Result<()>;
-    async fn query_ops(&self, ws: Uuid, filter: OpFilter) -> Result<Vec<OpEntry>, FsError>;
+    async fn query_ops(&self, ws: Uuid, filter: OpFilter,
+                       read: DbReadCtx<'_>) -> Result<Vec<OpEntry>, FsError>;
 }
 ```
 
 后端：**postgres**（主目标，Supabase 兼容，sqlx；要求 PG15+，doctor 检测）、**sqlite**（dev/test/嵌入式）。
 
 **grep 的双方言一致语义**（§8 `grep` 的实现依据）：匹配语义统一定义为**大小写敏感的子串匹配**（PG 用 `position($1 in content_text) > 0`，SQLite 用 `instr(content_text, $1) > 0`）——两侧行为逐字节一致、无正则、无 ReDoS 面、无 LIKE 通配符转义问题。`grep -i`（大小写不敏感）双方言都以 `LOWER(content_text)` 对 `LOWER($1)` 实现（仅 ASCII 折叠两侧一致，Unicode 折叠差异在文档声明）。L2 的正则/glob 模式在 shell 层翻译成上述子串/大小写语义，不进 DbAdapter。pattern 一律参数化绑定。
+
+**find 的双方言一致语义**：P1 是 `find -name` 的 basename glob，递归遍历 `under` 子树并匹配文件与目录；`*` 匹配任意数量字符、`?` 匹配单字符，其余为字面量，pattern 禁止 `/` 与 NUL且大小写敏感。SQLite 用 `GLOB`（转义 `[`），PG 用参数化 `LIKE ... ESCAPE`，契约矩阵钉死大小写与目录命中行为。
 
 **`OpCtx` 与外部事务句柄**（§1 差异化第 1 条的兑现机制；决策依据见 [`docs/research/spike-external-transaction-handle.md`](../../docs/research/spike-external-transaction-handle.md)）：
 
@@ -238,10 +246,16 @@ pub struct OpCtx<'t> {
     /// `Transaction<'c, DB>` 带生命周期参数，不满足 `Any: 'static`。
     pub tx: Option<&'t mut (dyn std::any::Any + Send)>,
 }
+
+pub struct DbReadCtx<'t> {
+    /// None = adapter 连接池；Some = 在宿主事务连接上读取，可见未提交的前序写。
+    pub tx: Option<&'t mut (dyn std::any::Any + Send)>,
+}
 ```
 
 - **`DbAdapter` 必须保持 object-safe**，`Arc<dyn DbAdapter>` 是架构不变量。**禁止在 trait 方法上引入任何泛型参数**（含「泛型 sqlx `Executor`」这条最直觉的写法）——实测触发 `E0038: not dyn compatible`，且 sqlx 的 `Executor` 自身也非 dyn-compatible。CI 需有编译期断言测试钉死该不变量。
 - adapter 将 `tx` downcast 到自己的方言连接（`PgConnection` / `SqliteConnection`）。类型擦除的代价是**方言不匹配退化为运行时错误**，必须映射为结构化 `FsError { code: "dialect_mismatch", … }`，消息中带上期望与实际方言名；adapter 在 `open()` 时即记录自身方言。
+- `ScopedFs` 的读与路径解析也必须走 `DbReadCtx` 复用宿主连接，否则事务内的 `mkdir → write → read/list` 无法形成 read-your-writes。每个 adapter 写 op 在宿主外层事务内再开一层 savepoint：成功释放，失败只回滚本 op，不污染或中止宿主事务。
 - **事务保护文件树与元数据，不保护对象字节**：external 内容写对象存储是网络副作用，宿主事务回滚后 staging 对象成为孤儿，由孤儿 sweeper 回收。此边界必须在用户文档中明说。
 - **staging 与外部事务是两个正交机制**，不得让用户以为二选一或必须叠加：staging 面向跨请求/跨 turn 的长事务（sandbox writeback、review），外部事务句柄面向单请求内与业务写入的原子提交。
 - **事务共享 ≠ 表交集**：`OpCtx.tx` 只是让 HoltFS 在宿主的连接上写**自己的**表，HoltFS 不因此获得任何访问业务表的能力——PG 的事务边界是连接级而非表级，故本机制与 §2 硬约束 6 并行不悖。
@@ -274,9 +288,13 @@ pub trait StorageAdapter: Send + Sync {
 
 后端：s3（endpoint/region/path-style 可配 → AWS/R2/MinIO/OSS/Supabase Storage 全覆盖）、local-fs、memory。object_store 不覆盖的厂商特殊语义时允许自实现 trait。**presign 是 s3 系后端独有能力**：memory/local-fs 的 `capabilities()` 返回 `presign_* = false` 且对应方法返回结构化 `unsupported`——**不得返回 `file://` 伪装的 presign URL**（会暴露宿主文件系统路径并绕过内容访问边界）。
 
+三后端共享同一逻辑 key 契约：key 是无前导 `/` 的相对路径，拒绝空段、`.`、`..`、NUL；`list(prefix)` 返回去除 S3 配置前缀后的逻辑 key。local-fs 还必须拒绝沿符号链接逃出内容根目录，不得把宿主绝对路径泄露到返回值。
+
 **写一致性（external 内容，服务端路径）**：**hash 先行，直写终态 key**——先计算内容 sha256，把字节写入内容寻址终态 key（`content/<sha256>`，对象级原子 put，重复写幂等），然后在**单个 DB 事务**内提交 revision 行（含 content_key 指向终态 key）+ op log 行 + 幂等键占位。DB 提交失败时对象成为孤儿，由孤儿 sweeper（P2）回收；不存在「committed revision 指向暂态 key 被移走」的窗口。浏览器直传的 staging 流程（presign PUT 到 staging key → 客户端直传 → 回调校验并转 committed）归 P2，以显式幂等的状态转换实现（§14）。
 
 **幂等与审计的原子性规则**：写 adapter 方法必须在**同一个 DB 事务**内完成——幂等指纹检查（同键同指纹→返回首次结果；同键不同指纹→`idempotency_conflict`）→ 数据变更（树/revision）→ op log 写入。core 不在操作完成后单独补写日志，避免「数据已改但日志缺失」的崩溃窗口。
+
+同一 workspace 的树结构变更必须串行化：SQLite 自治写使用 `BEGIN IMMEDIATE`，PG 使用 transaction advisory lock。该锁覆盖 parent/kind/workspace 校验与 create/move/delete/restore 的实际更新，避免递归删除的 CTE 快照与并发创建交错后留下存活孤儿；revision CAS 仍可按节点并发。
 
 **inline 阈值**默认 64KB 可配；文本优先 inline（grep 可下推），二进制一律 external。
 
@@ -360,25 +378,26 @@ impl WorkspaceFs {
 | 期 | 内容 | 产出 |
 |---|---|---|
 | P0 | spec + ADR 冻结（树模型/revision 链/三层 API/错误体系/写一致性/schema 契约 `specs/schema/0001-contract.md`）；技术验证：object_store presign、sqlx 双方言、PG15 `NULLS NOT DISTINCT`、SQLite 唯一索引模拟、**brush-parser AST 拒绝量级、just-bash IFileSystem conformance（§14，阻塞 ADR-0004）**；仓库卫生：`CLAUDE.md`（构建/测试命令）、`CHANGELOG.md`（keep-a-changelog + semver）骨架 | docs/adr/* + CLAUDE.md + CHANGELOG.md |
-| P1 | core + db(sqlite+pg) + storage(memory/local) + L0/L1 + op log + 契约测试套件 | 可跑通的 Rust API |
-| P2 | storage s3 + staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + CLI migrate/doctor/sh/demo | 单二进制 |
+| P1 ✅ | core + db(sqlite+pg) + storage(memory/local/最小 s3) + L0/L1 + op log + 六组合契约测试套件 | 可跑通的 Rust API |
+| P2 | staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + CLI migrate/doctor/sh/demo | 单二进制 |
 | P3 | shell L2（含命令注册表）+ 错误 JSON + demo 场景 | shell 可用 |
 | P4 | sdk-node + sdk-python + 发布流水线 + 文档站 | OSS 首发 |
 | P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、审批事件接口、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
 
 ## 13. 验证方式
 
-1. `cargo test --workspace`（含契约测试全矩阵）
-2. `holtfs doctor` 对真实 Supabase + R2 通过
-3. 端到端：`holtfs sh` 与 SDK 双通道完成「mkdir→write→grep→mv→rm→restore→undo」全流程
-4. 宿主侧 demo agent 用 shell 工具完成一次真实任务（读 workspace 上下文 → 产出文件 → 可被 grep 检索）
+1. `make test` 跑 SQLite + memory/local 零依赖快测
+2. `make test-contract` 经 PostgreSQL 17 + MinIO testcontainers 跑六组合契约矩阵
+3. `holtfs doctor` 对真实 Supabase + R2 通过
+4. 端到端：`holtfs sh` 与 SDK 双通道完成「mkdir→write→grep→mv→rm→restore→undo」全流程
+5. 宿主侧 demo agent 用 shell 工具完成一次真实任务（读 workspace 上下文 → 产出文件 → 可被 grep 检索）
 
 ## 14. 开放问题
 
 - **浏览器直传上传流程缺失（阻塞 ADR-0002 落地；归 P2，与 storage s3 同期）**：`StorageAdapter` 已有 `presign_put`（§7），但 L1 只暴露 `read_url`（presign GET），写侧只有「字节流经应用进程」的服务端路径（staging → finalize）。而用户上传是 workspace 文件的主要来源、前端直传是标配。需要设计三步流程并暴露到 L1/SDK：申请 presign PUT 并拿到 staging key → 客户端直传 → 回调 HoltFS 将 staging key 转为 committed revision（含 size/hash 校验与超时回收）。
 - **存量对象 adopt（落地生死线，阻塞 ADR-0002；归 P2）**：现有产品的文件已躺在自己的 bucket 里，若接入要求搬运 TB 级字节则无人会用。需要「按 key 注册」能力——把已存在的对象直接登记为 external revision，只写元数据不搬字节；需明确 hash 与 size 的获取方式（信任调用方声明 vs 后台校验）以及 key 归属冲突的处理。
 - SDK 的第三层事务语义在真实宿主上的体感：staging 可补偿两步提交（§7）在 P4 落地后回访，确认 saga 模式对 Node/Python 用户是否够用，或需要在 SDK 侧补一层 helper（不得违反 §2 硬约束 6）
-- ~~shell 层复用策略~~（[ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md)）**两个 spike 均已出结论（2026-08-15）**：brush-parser AST 拒绝面为 37 个变体的浅模式匹配（GO），just-bash IFileSystem 移植契约测试 10/10 + e2e 9/9（PASS）。ADR-0004 转 `Accepted` 的前置条件已满足，待维护者确认状态变更。
+- ~~shell 层复用策略~~：两个 spike 已通过，结论已由 [ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md) 以 `Accepted` 状态固化（Rust 侧 `brush-parser`，Node 侧 just-bash `IFileSystem`）。
 - **VFS 接口标准化站位**（**归 P4**，sdk-node 排期前定论）：`@cloudflare/dofs` 已发布 VFS 抽象与 `@platformatic/vfs` provider。若 Node 侧 VFS 接口形成事实标准，sdk-node 是否应实现该 provider 接口，把生态站位从"竞争"改为"实现"。→ `spike-platformatic-vfs-provider.md`
 - `holtfs.workspaces` 便利表是否默认启用（或纯外部管理 workspace_id）
 - GitHub org 命名空间：npm scope 用 `@holtfs`（npm 上 `holtfs` 未验证，holt 已验证可用；发布前确认）

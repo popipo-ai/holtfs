@@ -1,4 +1,4 @@
-//! S3 兼容后端（基于 `object_store` 0.12 包装）。
+//! S3 兼容后端（基于 `object_store` 0.14 包装）。
 //!
 //! 覆盖 AWS S3 / R2 / MinIO / OSS / Supabase Storage——S3 兼容端点一律
 //! path-style（spike-object-store-presign 实测）。
@@ -9,11 +9,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use holtfs_core::{ErrorCode, FsError, S3Config, StorageAdapter, StorageCaps};
 use object_store::{
-    ObjectStore as _, PutPayload,
+    Attribute, Attributes, ObjectStore as _, ObjectStoreExt as _, PutPayload,
     aws::{AmazonS3, AmazonS3Builder},
     path::Path as StorePath,
     signer::Signer as _,
 };
+
+use crate::{validate_mime_type, validate_object_key, validate_prefix};
 
 /// S3 兼容后端。
 ///
@@ -36,6 +38,7 @@ impl std::fmt::Debug for S3Adapter {
 impl S3Adapter {
     /// 从配置构建（S3 兼容端点恒 path-style）。
     pub fn new(cfg: &S3Config) -> Result<Self, FsError> {
+        validate_prefix(&cfg.prefix)?;
         let store = AmazonS3Builder::new()
             .with_endpoint(&cfg.endpoint)
             .with_region(&cfg.region)
@@ -48,13 +51,16 @@ impl S3Adapter {
             .map_err(|e| FsError::new(ErrorCode::InvalidInput, format!("build s3 store: {e}")))?;
         Ok(Self {
             store,
-            prefix: cfg.prefix.trim_matches('/').to_string(),
+            prefix: cfg
+                .prefix
+                .strip_suffix('/')
+                .unwrap_or(&cfg.prefix)
+                .to_string(),
         })
     }
 
     /// key 加前缀。
     fn full_key(&self, key: &str) -> StorePath {
-        let key = key.trim_start_matches('/');
         if self.prefix.is_empty() {
             StorePath::from(key)
         } else {
@@ -69,15 +75,25 @@ impl StorageAdapter for S3Adapter {
         StorageCaps::full()
     }
 
-    async fn put(&self, key: &str, data: Bytes, _mime: &str) -> Result<(), FsError> {
+    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError> {
+        validate_object_key(key)?;
+        validate_mime_type(mime)?;
+        let options = Attributes::from_iter([(Attribute::ContentType, mime.to_string())]).into();
         self.store
-            .put(&self.full_key(key), PutPayload::from_bytes(data))
+            .put_opts(&self.full_key(key), PutPayload::from_bytes(data), options)
             .await
             .map(|_put_result| ())
             .map_err(|e| FsError::new(ErrorCode::Backend, format!("s3 put {key}: {e}")))
     }
 
     async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, FsError> {
+        validate_object_key(key)?;
+        if range.as_ref().is_some_and(|value| value.start > value.end) {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                "range start must not exceed range end",
+            ));
+        }
         let path = self.full_key(key);
         match range {
             Some(r) => {
@@ -90,7 +106,7 @@ impl StorageAdapter for S3Adapter {
                 .get(&path)
                 .await
                 .map_err(|e| {
-                    if e.to_string().contains("not found") || e.to_string().contains("NoSuchKey") {
+                    if matches!(e, object_store::Error::NotFound { .. }) {
                         FsError::not_found(format!("object {key}"))
                     } else {
                         FsError::new(ErrorCode::Backend, format!("s3 get {key}: {e}"))
@@ -103,6 +119,7 @@ impl StorageAdapter for S3Adapter {
     }
 
     async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
+        validate_object_key(key)?;
         self.store
             .signed_url(http::Method::GET, &self.full_key(key), ttl)
             .await
@@ -111,6 +128,7 @@ impl StorageAdapter for S3Adapter {
     }
 
     async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
+        validate_object_key(key)?;
         self.store
             .signed_url(http::Method::PUT, &self.full_key(key), ttl)
             .await
@@ -119,6 +137,7 @@ impl StorageAdapter for S3Adapter {
     }
 
     async fn delete(&self, key: &str) -> Result<(), FsError> {
+        validate_object_key(key)?;
         self.store
             .delete(&self.full_key(key))
             .await
@@ -127,14 +146,72 @@ impl StorageAdapter for S3Adapter {
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, FsError> {
         use futures::StreamExt as _;
-        let path = self.full_key(prefix);
+        validate_prefix(prefix)?;
+        // `object_store::ObjectStore::list(Some(path))` treats `path` as a directory
+        // and appends `/` to the provider request. Our port contract is an arbitrary
+        // object-prefix (so `staging/hel` must match `staging/hello.txt`): list the
+        // nearest directory scope and apply the exact logical prefix locally.
+        let scope = if let Some(directory) = prefix.strip_suffix('/') {
+            directory
+        } else {
+            prefix.rsplit_once('/').map_or("", |(parent, _name)| parent)
+        };
+        let physical_scope = if scope.is_empty() {
+            (!self.prefix.is_empty()).then(|| StorePath::from(self.prefix.clone()))
+        } else {
+            Some(self.full_key(scope))
+        };
         let mut out = Vec::new();
-        let mut stream = self.store.list(Some(&path));
+        let mut stream = self.store.list(physical_scope.as_ref());
         while let Some(item) = stream.next().await {
             let meta =
                 item.map_err(|e| FsError::new(ErrorCode::Backend, format!("s3 list: {e}")))?;
-            out.push(meta.location.to_string());
+            let physical = meta.location.to_string();
+            let logical = if self.prefix.is_empty() {
+                physical
+            } else {
+                physical
+                    .strip_prefix(&format!("{}/", self.prefix))
+                    .ok_or_else(|| {
+                        FsError::new(
+                            ErrorCode::Backend,
+                            format!("s3 list returned key outside configured prefix: {physical}"),
+                        )
+                    })?
+                    .to_string()
+            };
+            if logical.starts_with(prefix) {
+                out.push(logical);
+            }
         }
+        out.sort();
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use holtfs_core::S3Config;
+
+    use super::S3Adapter;
+
+    fn config(prefix: &str) -> S3Config {
+        S3Config::builder()
+            .endpoint("http://127.0.0.1:9000")
+            .region("us-east-1")
+            .bucket("test")
+            .access_key_id("access")
+            .secret_access_key("secret")
+            .prefix(prefix)
+            .build()
+    }
+
+    #[test]
+    fn prefix_is_validated_instead_of_sanitized() {
+        assert!(S3Adapter::new(&config("tenant/")).is_ok());
+        for invalid in ["/tenant", "../tenant", "tenant//nested"] {
+            let error = S3Adapter::new(&config(invalid)).expect_err("invalid prefix must fail");
+            assert_eq!(error.code, holtfs_core::ErrorCode::InvalidPath);
+        }
     }
 }

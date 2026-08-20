@@ -21,12 +21,14 @@ pub mod path;
 pub mod ports;
 pub mod types;
 
-pub use config::{DbConfig, FsConfig, Limits, S3Config, StorageBackend, StorageConfig};
+pub use config::{
+    DbConfig, FsConfig, Limits, S3Config, StorageBackend, StorageConfig, validate_schema_name,
+};
 pub use error::{ErrorCode, FsError};
 pub use fs::{FileContent, NodeStat, ScopedFs, WorkspaceFs, WriteOpts};
-pub use path::{MAX_SEGMENT_LEN, WorkspacePath};
+pub use path::{MAX_SEGMENT_LEN, WorkspacePath, validate_name_glob};
 pub use ports::{DbAdapter, StorageAdapter, StorageCaps};
 pub use types::{
-    Actor, Dialect, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpCtx, OpEntry, OpFilter,
-    OpKind, Revision, RevisionContent, RevisionStatus, Storage,
+    Actor, DbReadCtx, Dialect, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpCtx, OpEntry,
+    OpFilter, OpKind, Revision, RevisionContent, RevisionStatus, Storage,
 };

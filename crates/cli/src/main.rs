@@ -4,5 +4,4 @@
 
 fn main() {
     println!("holtfs {}", env!("CARGO_PKG_VERSION"));
-    println!("skeleton build — subcommands (migrate/doctor/sh/demo) land in P2");
 }

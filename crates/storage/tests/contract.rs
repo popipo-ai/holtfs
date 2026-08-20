@@ -1,9 +1,10 @@
-//! storage adapter 契约测试：memory / local-fs 全测，s3 经 MinIO（需
-//! `HOLTFS_TEST_S3_ENDPOINT` 指向一个可写的 S3 兼容端点）。
+//! memory / local-fs 的零依赖快速契约测试。
+//!
+//! s3 与完整六组合由 facade 的 `contract_matrix` 通过 MinIO testcontainer 验证。
 
 use bytes::Bytes;
-use holtfs_core::{ErrorCode, S3Config, StorageAdapter};
-use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
+use holtfs_core::{ErrorCode, StorageAdapter};
+use holtfs_storage::{LocalFsAdapter, MemoryAdapter};
 
 fn mem() -> MemoryAdapter {
     MemoryAdapter::new()
@@ -12,20 +13,6 @@ fn mem() -> MemoryAdapter {
 fn local() -> (LocalFsAdapter, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     (LocalFsAdapter::new(dir.path()), dir)
-}
-
-fn s3() -> Option<S3Adapter> {
-    let endpoint = std::env::var("HOLTFS_TEST_S3_ENDPOINT").ok()?;
-    let cfg = S3Config::builder()
-        .endpoint(endpoint)
-        .region(std::env::var("HOLTFS_TEST_S3_REGION").unwrap_or_else(|_| "us-east-1".into()))
-        .bucket(std::env::var("HOLTFS_TEST_S3_BUCKET").unwrap_or_else(|_| "holtfs-test".into()))
-        .access_key_id(std::env::var("HOLTFS_TEST_S3_AK").unwrap_or_else(|_| "minioadmin".into()))
-        .secret_access_key(
-            std::env::var("HOLTFS_TEST_S3_SK").unwrap_or_else(|_| "minioadmin".into()),
-        )
-        .build();
-    Some(S3Adapter::new(&cfg).expect("build s3"))
 }
 
 /// 后端无关的核心行为套件：put/get/range/delete/list + presign 能力语义。
@@ -53,10 +40,30 @@ async fn contract_suite(a: &dyn StorageAdapter, label: &str) {
 
     // list with prefix
     let listed = a.list("staging/").await.expect("list");
-    assert!(
-        listed.iter().any(|k| k.contains("hello.txt")),
-        "{label}: list finds object"
+    assert_eq!(listed, vec!["staging/hello.txt"], "{label}: logical keys");
+    let partial = a.list("staging/hel").await.expect("partial-prefix list");
+    assert_eq!(
+        partial,
+        vec!["staging/hello.txt"],
+        "{label}: list uses object-prefix rather than directory semantics"
     );
+
+    for invalid in ["/absolute", "../escape", "a/./b", "a//b", "nul\0key"] {
+        let error = a
+            .put(invalid, Bytes::from_static(b"x"), "text/plain")
+            .await
+            .expect_err("invalid object key must fail");
+        assert_eq!(error.code, ErrorCode::InvalidPath, "{label}: {invalid:?}");
+    }
+    let mime_error = a
+        .put(
+            "valid-key",
+            Bytes::from_static(b"x"),
+            "text/plain\r\nx-bad: 1",
+        )
+        .await
+        .expect_err("control characters in MIME must fail");
+    assert_eq!(mime_error.code, ErrorCode::InvalidInput);
 
     // delete
     a.delete("staging/hello.txt").await.expect("delete");
@@ -100,13 +107,4 @@ async fn local_fs_path_traversal_rejected() {
     assert!(err.is_err(), "traversal must be rejected");
     let err = a.get("/../etc/passwd", None).await;
     assert!(err.is_err(), "absolute escape must be rejected");
-}
-
-#[tokio::test]
-async fn s3_contract() {
-    let Some(a) = s3() else {
-        eprintln!("HOLTFS_TEST_S3_ENDPOINT not set, skipping");
-        return;
-    };
-    contract_suite(&a, "s3").await;
 }

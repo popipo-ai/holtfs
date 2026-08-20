@@ -18,7 +18,6 @@ bytes.workspace = true
 futures.workspace = true
 http.workspace = true
 object_store.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

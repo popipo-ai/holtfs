@@ -1,0 +1,20 @@
+# SECURITY: Access to the Docker daemon is equivalent to host root access.
+# Use this profile only for trusted code and review every Docker-backed command.
+default_permissions = "holtfs-docker"
+
+[features]
+network_proxy = true
+
+[permissions.holtfs-docker]
+description = "Workspace access with the local Docker daemon"
+extends = ":workspace"
+
+[permissions.holtfs-docker.network]
+enabled = true
+
+[permissions.holtfs-docker.network.domains]
+"localhost" = "allow"
+"127.0.0.1" = "allow"
+
+[permissions.holtfs-docker.network.unix_sockets]
+"/var/run/docker.sock" = "allow"

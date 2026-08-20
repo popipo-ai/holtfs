@@ -6,7 +6,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-authors = ["popipo-ai"]
+authors = ["HoltFS contributors"]
 repository = "https://github.com/popipo-ai/holtfs"
 homepage = "https://github.com/popipo-ai/holtfs"
 description = "Agent workspace filesystem: file tree in your DB, bytes in your object storage, shell-grade API"
@@ -58,9 +58,12 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-r
 # Testing
 proptest = "1"
 tempfile = "3"
+reqwest = { version = "0.12", default-features = false }
+rusty-s3 = "0.10"
+testcontainers-modules = { version = "0.15", features = ["minio", "postgres"] }
 
 # Object storage (P2)
-object_store = { version = "0.12", features = ["aws", "fs"] }
+object_store = { version = "0.14.1", features = ["aws", "fs"] }
 
 # CLI (P2)
 clap = { version = "4", features = ["derive", "env"] }

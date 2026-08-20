@@ -1,6 +1,6 @@
 [package]
 name = "holtfs"
-description = "HoltFS unified facade crate: re-exports the three-layer API and adapters; feature `migrate` composes schema ensure + open"
+description = "HoltFS unified facade crate: re-exports core APIs and adapters with optional schema provisioning"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,17 +13,14 @@ workspace = true
 
 [features]
 default = ["migrate"]
-migrate = []
+migrate = ["dep:holtfs-schema"]
 
 [dependencies]
 holtfs-core.workspace = true
 holtfs-db.workspace = true
-holtfs-schema.workspace = true
+holtfs-schema = { workspace = true, optional = true }
 holtfs-storage.workspace = true
-async-trait.workspace = true
-bytes.workspace = true
 sqlx.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 holtfs-core.workspace = true
@@ -34,3 +31,8 @@ sqlx.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 bytes.workspace = true
+anyhow.workspace = true
+reqwest.workspace = true
+rusty-s3.workspace = true
+tempfile.workspace = true
+testcontainers-modules.workspace = true

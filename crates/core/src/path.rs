@@ -11,8 +11,23 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeErr
 
 use crate::error::{ErrorCode, FsError};
 
-/// 单段名的最大长度（与契约 `nodes.name` CHECK 一致）。
+/// 单段名的最大字符数（与契约 `nodes.name` CHECK 一致）。
 pub const MAX_SEGMENT_LEN: usize = 255;
+
+/// 校验 `find` 使用的 basename glob。
+///
+/// P1 只支持 `find -name` 语义：pattern 匹配后代节点的单个 basename，`*` 与 `?`
+/// 为通配符，`/`、NUL 和空 pattern 拒绝。
+pub fn validate_name_glob(glob: &str) -> Result<(), FsError> {
+    if glob.is_empty() || glob.contains('/') || glob.contains('\0') {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid basename glob: {glob:?}"),
+        )
+        .with_hint("use a non-empty find -name pattern without / or NUL"));
+    }
+    Ok(())
+}
 
 /// 工作区绝对路径的验证型表示。
 ///
@@ -20,7 +35,7 @@ pub const MAX_SEGMENT_LEN: usize = 255;
 /// - 以 `/` 开头（workspace 根为 `/`）
 /// - 无空段（无 `//`）、无 `.` 段、无 `..` 段、无 NUL
 /// - 不以 `/` 结尾（根 `/` 除外）
-/// - 每段 ≤ 255 字节，段内无 `/`
+/// - 每段 ≤ 255 个 Unicode 标量值，段内无 `/`
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WorkspacePath(String);
 
@@ -135,7 +150,9 @@ impl WorkspacePath {
         if segs.len() == 1 {
             return Some(Self::root());
         }
-        Some(Self(format!("/{}", segs[..segs.len() - 1].join("/"))))
+        let parent_len = segs.len().checked_sub(1)?;
+        let parent = segs.get(..parent_len)?;
+        Some(Self(format!("/{}", parent.join("/"))))
     }
 
     /// 追加一段（子路径）。段名校验沿用同一套规则。
@@ -256,6 +273,17 @@ mod tests {
         assert!(WorkspacePath::new(&long).is_err());
         let ok = format!("/{}", "x".repeat(MAX_SEGMENT_LEN));
         assert!(WorkspacePath::new(&ok).is_ok());
+    }
+
+    #[test]
+    fn basename_glob_boundary() {
+        for valid in ["*", "*.md", "file?.txt", "[literal]"] {
+            assert!(validate_name_glob(valid).is_ok(), "valid glob {valid:?}");
+        }
+        for invalid in ["", "dir/*.md", "nul\0glob"] {
+            let error = validate_name_glob(invalid).expect_err("invalid glob must fail");
+            assert_eq!(error.code, ErrorCode::InvalidInput);
+        }
     }
 
     #[test]

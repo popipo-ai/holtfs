@@ -8,6 +8,33 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
+use crate::{ErrorCode, FsError};
+
+/// 校验 PostgreSQL schema 标识符。
+///
+/// schema 名会进入 DDL/限定表名，数据库参数绑定无法覆盖标识符，因此只接受
+/// 未加引号的便携 SQL 标识符：首字符为 ASCII 字母或 `_`，其余字符为 ASCII
+/// 字母、数字或 `_`。调用方输入不做转义或清洗，非法值直接拒绝。
+pub fn validate_schema_name(schema: &str) -> Result<(), FsError> {
+    let mut chars = schema.chars();
+    let Some(first) = chars.next() else {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            "schema name must not be empty",
+        ));
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid schema name: {schema}"),
+        )
+        .with_hint("use an unquoted SQL identifier containing only ASCII letters, digits, and _"));
+    }
+    Ok(())
+}
+
 /// 顶层配置。
 #[derive(Clone, Debug, Serialize, Deserialize, TypedBuilder)]
 #[non_exhaustive]
@@ -220,5 +247,15 @@ mod tests {
             .build();
         assert_eq!(cfg.inline_threshold, 64 * 1024);
         assert_eq!(cfg.db.schema, "holtfs");
+    }
+
+    #[test]
+    fn schema_name_rejects_sql_fragments() {
+        assert!(validate_schema_name("holtfs_contract_1").is_ok());
+        assert!(validate_schema_name("_private").is_ok());
+        for invalid in ["", "1schema", "with-dash", "x; DROP SCHEMA x", "quoted\""] {
+            let error = validate_schema_name(invalid).expect_err("invalid schema must fail");
+            assert_eq!(error.code, ErrorCode::InvalidInput);
+        }
     }
 }

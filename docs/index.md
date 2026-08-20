@@ -11,9 +11,9 @@
 | [0001](./adr/0001-library-not-mount.md) | Accepted | 交付为进程内库，而非可挂载文件系统 |
 | [0002](./adr/0002-direct-use-not-sync.md) | Accepted | 业务侧直接使用 HoltFS，不与外部文件系统做同步 |
 | [0003](./adr/0003-table-ownership-boundary.md) | Accepted | 表所有权边界——HoltFS 只碰 `holtfs` schema |
-| [0004](./adr/0004-shell-layer-reuse-strategy.md) | Proposed | L2 shell 层的复用策略（两个 spike 均已通过，转 Accepted 待确认） |
+| [0004](./adr/0004-shell-layer-reuse-strategy.md) | Accepted | L2 shell 层的复用策略（Rust `brush-parser` + Node just-bash `IFileSystem`） |
 
-P0 仍需补齐：树模型、revision 链、三层 API、错误体系、写一致性、schema 契约分层。
+P1 core/db/storage 已实现；PostgreSQL 17 + MinIO testcontainers 六组合契约矩阵已全部通过，实施计划状态为 Implemented。
 
 ## Research
 
