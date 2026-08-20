@@ -9,17 +9,20 @@
 //!   key」的窗口。
 //! - 审计：每次写经 op log（actor/幂等键/from-to revision）。
 
+use std::num::NonZeroU64;
+
 use bytes::Bytes;
+use futures::StreamExt as _;
 use uuid::Uuid;
 
 use super::fs::{FileContent, NodeStat, WriteOpts};
 use crate::{
     error::{ErrorCode, FsError},
     path::WorkspacePath,
-    ports::{DbAdapter, StorageAdapter},
+    ports::{ByteStream, DbAdapter, StorageAdapter},
     types::{
-        Actor, DbReadCtx, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpCtx, OpEntry,
-        OpFilter, Revision, RevisionContent, RevisionStatus,
+        Actor, ContentDigest, DbReadCtx, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpCtx,
+        OpEntry, OpFilter, Revision, RevisionContent, RevisionStatus,
     },
 };
 
@@ -33,6 +36,56 @@ fn sha256_hex(data: &[u8]) -> String {
         let _ = write!(acc, "{b:02x}");
         acc
     })
+}
+
+/// Consume a byte stream while calculating SHA-256 and enforcing an allocation-independent
+/// file-size limit. The function stops polling as soon as the next chunk would exceed the limit.
+pub async fn digest_stream(
+    mut stream: ByteStream,
+    max_file_size: NonZeroU64,
+) -> Result<ContentDigest, FsError> {
+    use sha2::Digest as _;
+
+    let mut hasher = sha2::Sha256::new();
+    let mut size_bytes = 0_u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let chunk_size = u64::try_from(chunk.len()).map_err(|_| {
+            FsError::new(
+                ErrorCode::QuotaExceeded,
+                "stream chunk size exceeds the supported u64 range",
+            )
+            .with_constraint("max_file_size")
+        })?;
+        let next_size = size_bytes.checked_add(chunk_size).ok_or_else(|| {
+            FsError::new(
+                ErrorCode::QuotaExceeded,
+                "stream size exceeds the supported u64 range",
+            )
+            .with_constraint("max_file_size")
+        })?;
+        if next_size > max_file_size.get() {
+            return Err(FsError::new(
+                ErrorCode::QuotaExceeded,
+                format!(
+                    "stream exceeds the {}-byte max_file_size limit",
+                    max_file_size.get()
+                ),
+            )
+            .with_constraint("max_file_size"));
+        }
+        hasher.update(&chunk);
+        size_bytes = next_size;
+    }
+    let sha256 = hasher
+        .finalize()
+        .iter()
+        .fold(String::new(), |mut out, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+            out
+        });
+    Ok(ContentDigest::new(sha256, size_bytes))
 }
 
 enum WriteTarget {
@@ -106,7 +159,19 @@ pub async fn read_content(
             inline: true,
         }),
         RevisionContent::External { content_key } => {
-            let data = storage.get(content_key, None).await?;
+            let revision_size = u64::try_from(rev.size_bytes).map_err(|_| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    format!("revision {} has a negative size", rev.id),
+                )
+            })?;
+            let max_bytes = NonZeroU64::new(revision_size.max(1)).ok_or_else(|| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    "failed to construct a non-zero revision read limit",
+                )
+            })?;
+            let data = storage.get(content_key, None, max_bytes).await?;
             Ok(FileContent {
                 data,
                 mime_type: rev.mime_type.clone(),
@@ -627,4 +692,48 @@ fn guess_mime(path: &WorkspacePath) -> String {
         _ => "application/octet-stream",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn digest_stream_hashes_multiple_chunks() {
+        let stream: ByteStream = Box::pin(futures::stream::iter([
+            Ok(Bytes::from_static(b"hello ")),
+            Ok(Bytes::from_static(b"world")),
+        ]));
+        let digest = digest_stream(stream, NonZeroU64::new(11).unwrap_or(NonZeroU64::MIN))
+            .await
+            .expect("stream within the limit");
+        assert_eq!(digest.size_bytes, 11);
+        assert_eq!(
+            digest.sha256,
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        );
+    }
+
+    #[tokio::test]
+    async fn digest_stream_stops_at_size_limit() {
+        let stream: ByteStream = Box::pin(futures::stream::iter([
+            Ok(Bytes::from_static(b"1234")),
+            Ok(Bytes::from_static(b"5")),
+        ]));
+        let error = digest_stream(stream, NonZeroU64::new(4).unwrap_or(NonZeroU64::MIN))
+            .await
+            .expect_err("fifth byte must exceed the limit");
+        assert_eq!(error.code, ErrorCode::QuotaExceeded);
+        assert_eq!(error.constraint.as_deref(), Some("max_file_size"));
+    }
+
+    #[tokio::test]
+    async fn digest_stream_preserves_structured_stream_errors() {
+        let expected = FsError::new(ErrorCode::Backend, "injected stream failure");
+        let stream: ByteStream = Box::pin(futures::stream::iter([Err(expected.clone())]));
+        let actual = digest_stream(stream, NonZeroU64::MIN)
+            .await
+            .expect_err("stream failure must propagate");
+        assert_eq!(actual, expected);
+    }
 }

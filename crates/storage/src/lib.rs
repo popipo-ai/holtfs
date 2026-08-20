@@ -11,6 +11,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::{num::NonZeroU64, ops::Range};
+
 use holtfs_core::{ErrorCode, FsError};
 
 pub mod local_fs;
@@ -72,4 +74,39 @@ fn validate_mime_type(mime: &str) -> Result<(), FsError> {
         ));
     }
     Ok(())
+}
+
+/// Validate a requested aggregate read before allocating its result buffer.
+fn bounded_read_range(
+    object_size: u64,
+    requested: Option<Range<u64>>,
+    max_bytes: NonZeroU64,
+) -> Result<Range<u64>, FsError> {
+    let selected = requested.unwrap_or(0..object_size);
+    if selected.start > selected.end || selected.end > object_size {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "range {}..{} is out of bounds for {object_size}-byte object",
+                selected.start, selected.end
+            ),
+        ));
+    }
+    let selected_size = selected.end.checked_sub(selected.start).ok_or_else(|| {
+        FsError::new(
+            ErrorCode::InvalidInput,
+            "range length underflowed the supported u64 range",
+        )
+    })?;
+    if selected_size > max_bytes.get() {
+        return Err(FsError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "selected object range is {selected_size} bytes, exceeding the {}-byte limit",
+                max_bytes.get()
+            ),
+        )
+        .with_constraint("storage_get_max_bytes"));
+    }
+    Ok(selected)
 }

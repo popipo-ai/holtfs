@@ -309,21 +309,23 @@ pub trait StorageAdapter: Send + Sync {
     /// 后端能力声明：L1 的 read_url 等仅在对应能力为真时开放，否则返回结构化 `unsupported`。
     fn capabilities(&self) -> StorageCaps;   // { presign_get, presign_put, range_read, list }
     async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError>;
-    async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, FsError>;
+    async fn get(&self, key: &str, range: Option<Range<u64>>, max_bytes: NonZeroU64) -> Result<Bytes, FsError>;
     async fn head(&self, key: &str) -> Result<ObjectInfo, FsError>;
     async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError>;
-    fn list_stream(&self, prefix: &str) -> ObjectInfoStream<'_>;
+    fn list_stream(&self, prefix: &str) -> ObjectInfoStream;
     async fn copy(&self, from: &str, to: &str) -> Result<(), FsError>;
     async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
     async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
     async fn delete(&self, key: &str) -> Result<(), FsError>;
-    async fn list(&self, prefix: &str) -> Result<Vec<String>, FsError>;   // 孤儿 GC
+    async fn list(&self, prefix: &str, limit: NonZeroUsize) -> Result<Vec<String>, FsError>;
 }
 ```
 
 后端：s3（endpoint/region/path-style 可配 → AWS/R2/MinIO/OSS/Supabase Storage 全覆盖）、local-fs、memory。object_store 不覆盖的厂商特殊语义时允许自实现 trait。**presign 是 s3 系后端独有能力**：memory/local-fs 的 `capabilities()` 返回 `presign_* = false` 且对应方法返回结构化 `unsupported`——**不得返回 `file://` 伪装的 presign URL**（会暴露宿主文件系统路径并绕过内容访问边界）。
 
 三后端共享同一逻辑 key 契约：key 是无前导 `/` 的相对路径，拒绝空段、`.`、`..`、NUL；`list(prefix)` 返回去除 S3 配置前缀后的逻辑 key。local-fs 还必须拒绝沿符号链接逃出内容根目录，不得把宿主绝对路径泄露到返回值。
+
+`ByteStream` / `ObjectInfoStream` 是 `Send + 'static` 的 owned stream；调用方不需要在消费期间借用 adapter。`get` / `list` 只是显式携带上限的 convenience 聚合 API，超过上限返回 `quota_exceeded`。孤儿 GC 必须直接消费 `list_stream` 并分批查询引用，禁止调用 `list` 收集整个 bucket。
 
 **写一致性（external 内容，服务端路径）**：**hash 先行，直写终态 key**——先计算内容 sha256，把字节写入内容寻址终态 key（`content/<sha256>`，对象级原子 put，重复写幂等），然后在**单个 DB 事务**内提交 revision 行（含 content_key 指向终态 key）+ op log 行 + 幂等键占位。DB 提交失败时对象成为孤儿，由孤儿 sweeper（P2）回收；不存在「committed revision 指向暂态 key 被移走」的窗口。浏览器直传的 staging 流程（presign PUT 到 staging key → 客户端直传 → 回调校验并转 committed）归 P2，以显式幂等的状态转换实现（§14）。
 

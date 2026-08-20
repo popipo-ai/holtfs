@@ -511,6 +511,24 @@ impl ObjectInfo {
     }
 }
 
+/// Digest and byte count calculated while consuming an object byte stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ContentDigest {
+    /// Lowercase hexadecimal SHA-256 digest.
+    pub sha256: String,
+    /// Number of streamed bytes included in the digest.
+    pub size_bytes: u64,
+}
+
+impl ContentDigest {
+    /// Construct a stream digest result.
+    #[must_use]
+    pub fn new(sha256: String, size_bytes: u64) -> Self {
+        Self { sha256, size_bytes }
+    }
+}
+
 /// Temporary protection for a managed content object before DB commit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]

@@ -12,20 +12,34 @@
 //! 见 `docs/research/spike-external-transaction-handle.md`）。模块底部的
 //! 编译期断言钉死这条不变量。
 
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    ops::Range,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::{Stream, StreamExt as _};
 use uuid::Uuid;
 
 use crate::{
     error::FsError,
     path::WorkspacePath,
     types::{
-        DbReadCtx, Dialect, GrepHit, NewRevision, Node, NodeEntry, NodeKind, OpEntry, OpFilter,
-        Revision,
+        DbReadCtx, Dialect, GrepHit, NewRevision, Node, NodeEntry, NodeKind, ObjectInfo, OpEntry,
+        OpFilter, Revision,
     },
 };
+
+/// Owned asynchronous byte stream returned by storage reads.
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, FsError>> + Send + 'static>>;
+
+/// Owned asynchronous object-metadata stream returned by storage listings.
+pub type ObjectInfoStream =
+    Pin<Box<dyn Stream<Item = Result<ObjectInfo, FsError>> + Send + 'static>>;
 
 /// 数据库 adapter：文件树、revision、op log 的语义操作端口。
 ///
@@ -204,8 +218,26 @@ pub trait StorageAdapter: Send + Sync {
     /// 写入对象。
     async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError>;
 
-    /// 读取对象（可选字节范围）。
-    async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, FsError>;
+    /// 有界聚合读取对象（可选字节范围）。选中范围超过 `max_bytes` 时返回
+    /// `quota_exceeded`，不得先分配或读取超限正文。
+    async fn get(
+        &self,
+        key: &str,
+        range: Option<Range<u64>>,
+        max_bytes: NonZeroU64,
+    ) -> Result<Bytes, FsError>;
+
+    /// 读取对象元数据，不下载正文。
+    async fn head(&self, key: &str) -> Result<ObjectInfo, FsError>;
+
+    /// 流式读取完整对象。返回值拥有底层读取状态，不借用 adapter。
+    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError>;
+
+    /// 流式列举对象元数据。参数错误和遍历错误作为 stream item 返回。
+    fn list_stream(&self, prefix: &str) -> ObjectInfoStream;
+
+    /// 在同一后端内复制对象，目标存在时覆盖；源不存在返回 `not_found`。
+    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError>;
 
     /// 生成 presign GET URL（时限 `ttl`）。
     async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
@@ -216,8 +248,24 @@ pub trait StorageAdapter: Send + Sync {
     /// 删除对象。
     async fn delete(&self, key: &str) -> Result<(), FsError>;
 
-    /// 按前缀列举对象 key（孤儿 GC 用）。
-    async fn list(&self, prefix: &str) -> Result<Vec<String>, FsError>;
+    /// 有界聚合列举逻辑对象 key。孤儿 GC 必须直接消费 [`Self::list_stream`]。
+    async fn list(&self, prefix: &str, limit: NonZeroUsize) -> Result<Vec<String>, FsError> {
+        let mut stream = self.list_stream(prefix);
+        let mut keys = Vec::with_capacity(limit.get().min(1024));
+        while let Some(item) = stream.next().await {
+            let info = item?;
+            if keys.len() == limit.get() {
+                return Err(FsError::new(
+                    crate::ErrorCode::QuotaExceeded,
+                    format!("object listing exceeds the {}-item limit", limit.get()),
+                )
+                .with_constraint("storage_list_limit"));
+            }
+            keys.push(info.key);
+        }
+        keys.sort();
+        Ok(keys)
+    }
 }
 
 // ---- 编译期 object-safety 断言（AGENTS.md 规则 8）----

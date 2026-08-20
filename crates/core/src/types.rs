@@ -11,8 +11,8 @@ use std::{any::Any, fmt};
 
 use chrono::{DateTime, Utc};
 pub use objects::{
-    AdoptMode, ContentOwnership, GcFailure, GcOptions, GcReport, IntegrityStatus, NewUpload,
-    ObjectInfo, ObjectLease, UploadCommit, UploadRequest, UploadStatus, UploadTicket,
+    AdoptMode, ContentDigest, ContentOwnership, GcFailure, GcOptions, GcReport, IntegrityStatus,
+    NewUpload, ObjectInfo, ObjectLease, UploadCommit, UploadRequest, UploadStatus, UploadTicket,
 };
 use serde::{Deserialize, Serialize};
 pub use staging::{

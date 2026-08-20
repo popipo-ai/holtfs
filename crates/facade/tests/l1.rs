@@ -1,7 +1,7 @@
 //! L1 端到端测试：WorkspaceFs 全链路（mkdir→write→read→grep→mv→rm→restore→undo），
 //! sqlite + memory storage 组合。
 
-use std::{str::FromStr as _, sync::Arc};
+use std::{num::NonZeroUsize, str::FromStr as _, sync::Arc};
 
 use bytes::Bytes;
 use holtfs_core::{Actor, FsError, WorkspaceFs, WorkspacePath, WriteOpts};
@@ -250,7 +250,10 @@ async fn l1_external_db_failure_never_publishes_a_dangling_revision() {
     );
 
     let objects = storage
-        .list("content/")
+        .list(
+            "content/",
+            NonZeroUsize::new(10).unwrap_or(NonZeroUsize::MIN),
+        )
         .await
         .expect("list content objects");
     assert_eq!(
