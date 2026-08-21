@@ -377,11 +377,18 @@ sdk-artifact-audit:
 			nm --defined-only "$$go_native" 2>/dev/null | awk '{ print $$3 }' | \
 				grep -qE '^uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_open$$'; \
 		done; \
-		if { while IFS= read -r native_file; do \
-				strings "$$native_file"; \
-			done < "$$native_manifest"; } 2>/dev/null | \
-			grep -qE '^/(home|Users|root|io|source)/|^/usr/local/(cargo|rustup)/|database-secret|storage-secret|test-only bridge'; then \
-			echo 'release native artifact contains a build path, test hook, or fixture secret' >&2; \
+		leaks=""; \
+		while IFS= read -r native_file; do \
+			match=$$(strings "$$native_file" 2>/dev/null | \
+				grep -m1 -E '^/(home|Users|root|io|source)/|^/usr/local/(cargo|rustup)/|database-secret|storage-secret|test-only bridge' \
+				|| true); \
+			if [ -n "$$match" ]; then \
+				leaks="$$leaks$$native_file -> $$match"$$'\n'; \
+			fi; \
+		done < "$$native_manifest"; \
+		if [ -n "$$leaks" ]; then \
+			printf 'release native artifact contains a build path, test hook, or fixture secret:\n%s' \
+				"$$leaks" >&2; \
 			exit 1; \
 		fi
 
