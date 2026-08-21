@@ -21,11 +21,37 @@ use object_store::{
 
 use crate::{bounded_read_range, validate_mime_type, validate_object_key, validate_prefix};
 
+/// 把 object_store 错误归类为稳定的粗粒度原因——原始 `Display` 可能携带
+/// endpoint/bucket/请求 URL（reqwest source），不得进入 agent 面向的错误消息。
+fn s3_error_kind(error: &object_store::Error) -> &'static str {
+    use object_store::Error as E;
+    match error {
+        E::Generic { .. } => "storage backend request failed",
+        E::NotFound { .. } => "object not found",
+        E::InvalidPath { .. } => "invalid object path",
+        E::JoinError { .. } => "storage backend task failed",
+        E::NotSupported { .. } | E::NotImplemented { .. } => {
+            "operation not supported by this backend"
+        }
+        E::AlreadyExists { .. } => "object already exists",
+        E::Precondition { .. } => "request precondition failed",
+        E::NotModified { .. } => "object not modified",
+        E::PermissionDenied { .. } | E::Unauthenticated { .. } => {
+            "access denied by the storage backend"
+        }
+        E::UnknownConfigurationKey { .. } => "invalid storage configuration",
+        _ => "storage backend error",
+    }
+}
+
 fn map_s3_error(operation: &str, key: &str, error: &object_store::Error) -> FsError {
     if matches!(error, object_store::Error::NotFound { .. }) {
         FsError::not_found(format!("object {key}"))
     } else {
-        FsError::new(ErrorCode::Backend, format!("s3 {operation} {key}: {error}"))
+        FsError::new(
+            ErrorCode::Backend,
+            format!("s3 {operation} {key}: {}", s3_error_kind(error)),
+        )
     }
 }
 
@@ -39,7 +65,7 @@ fn logical_s3_key(backend_prefix: &str, physical: String) -> Result<String, FsEr
         .ok_or_else(|| {
             FsError::new(
                 ErrorCode::Backend,
-                format!("s3 list returned key outside configured prefix: {physical}"),
+                "s3 list returned an object key outside the configured prefix",
             )
         })
 }
@@ -75,7 +101,12 @@ impl S3Adapter {
             .with_allow_http(cfg.endpoint.starts_with("http://"))
             .with_virtual_hosted_style_request(!cfg.path_style)
             .build()
-            .map_err(|e| FsError::new(ErrorCode::InvalidInput, format!("build s3 store: {e}")))?;
+            .map_err(|e| {
+                FsError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid s3 storage configuration: {}", s3_error_kind(&e)),
+                )
+            })?;
         Ok(Self {
             store,
             prefix: cfg
@@ -110,7 +141,7 @@ impl StorageAdapter for S3Adapter {
             .put_opts(&self.full_key(key), PutPayload::from_bytes(data), options)
             .await
             .map(|_put_result| ())
-            .map_err(|e| FsError::new(ErrorCode::Backend, format!("s3 put {key}: {e}")))
+            .map_err(|e| map_s3_error("put", key, &e))
     }
 
     async fn get(
@@ -142,9 +173,10 @@ impl StorageAdapter for S3Adapter {
                 .await
                 .map_err(|error| map_s3_error("get", key, &error))?;
             bounded_read_range(result.meta.size, None, max_bytes)?;
-            result.bytes().await.map_err(|error| {
-                FsError::new(ErrorCode::Backend, format!("s3 read bytes {key}: {error}"))
-            })
+            result
+                .bytes()
+                .await
+                .map_err(|error| map_s3_error("read", key, &error))
         }
     }
 
@@ -220,7 +252,7 @@ impl StorageAdapter for S3Adapter {
                             }
                             Err(error) => Some(Err(FsError::new(
                                 ErrorCode::Backend,
-                                format!("s3 list: {error}"),
+                                format!("s3 list {exact_prefix}: {}", s3_error_kind(&error)),
                             ))),
                         }
                     }
@@ -247,7 +279,7 @@ impl StorageAdapter for S3Adapter {
             .signed_url(http::Method::GET, &self.full_key(key), ttl)
             .await
             .map(|u| u.to_string())
-            .map_err(|e| FsError::new(ErrorCode::Backend, format!("s3 presign_get {key}: {e}")))
+            .map_err(|e| map_s3_error("presign_get", key, &e))
     }
 
     async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
@@ -256,7 +288,7 @@ impl StorageAdapter for S3Adapter {
             .signed_url(http::Method::PUT, &self.full_key(key), ttl)
             .await
             .map(|u| u.to_string())
-            .map_err(|e| FsError::new(ErrorCode::Backend, format!("s3 presign_put {key}: {e}")))
+            .map_err(|e| map_s3_error("presign_put", key, &e))
     }
 
     async fn delete(&self, key: &str) -> Result<(), FsError> {
@@ -264,7 +296,7 @@ impl StorageAdapter for S3Adapter {
         self.store
             .delete(&self.full_key(key))
             .await
-            .map_err(|e| FsError::new(ErrorCode::Backend, format!("s3 delete {key}: {e}")))
+            .map_err(|e| map_s3_error("delete", key, &e))
     }
 }
 
@@ -292,5 +324,73 @@ mod tests {
             let error = S3Adapter::new(&config(invalid)).expect_err("invalid prefix must fail");
             assert_eq!(error.code, holtfs_core::ErrorCode::InvalidPath);
         }
+    }
+
+    #[test]
+    fn backend_error_messages_do_not_leak_endpoint_or_bucket() {
+        use holtfs_core::ErrorCode;
+
+        use super::{map_s3_error, s3_error_kind};
+
+        let leak = "http://minio.internal:9000/tenant-secret-bucket";
+        let cases = vec![
+            object_store::Error::Generic {
+                store: "S3",
+                source: format!("error performing PUT {leak}/content/ab - response error").into(),
+            },
+            object_store::Error::PermissionDenied {
+                path: "tenant-secret-bucket/content/ab".to_string(),
+                source: leak.into(),
+            },
+            object_store::Error::Unauthenticated {
+                path: "tenant-secret-bucket/content/ab".to_string(),
+                source: leak.into(),
+            },
+            object_store::Error::NotFound {
+                path: "tenant-secret-bucket/content/ab".to_string(),
+                source: leak.into(),
+            },
+        ];
+        for raw in cases {
+            let error = map_s3_error("put", "content/ab", &raw);
+            assert!(
+                !error.message.contains("minio.internal")
+                    && !error.message.contains("tenant-secret-bucket"),
+                "agent-facing message must not leak backend topology: {}",
+                error.message
+            );
+            assert!(error.hint.as_deref().is_none_or(|hint| {
+                !hint.contains("minio.internal") && !hint.contains("tenant-secret-bucket")
+            }));
+        }
+        let denied = map_s3_error(
+            "put",
+            "content/ab",
+            &object_store::Error::PermissionDenied {
+                path: "hidden".to_string(),
+                source: "hidden".into(),
+            },
+        );
+        assert_eq!(denied.code, ErrorCode::Backend);
+        assert_eq!(
+            denied.message,
+            "s3 put content/ab: access denied by the storage backend"
+        );
+        // NotFound 仍映射为结构化 not_found，且不含后端细节
+        let missing = map_s3_error(
+            "get",
+            "content/ab",
+            &object_store::Error::NotFound {
+                path: "hidden".to_string(),
+                source: "hidden".into(),
+            },
+        );
+        assert_eq!(missing.code, ErrorCode::NotFound);
+        // 构造期错误同样只暴露稳定归类
+        let build = s3_error_kind(&object_store::Error::UnknownConfigurationKey {
+            store: "S3",
+            key: "endpoint".to_string(),
+        });
+        assert_eq!(build, "invalid storage configuration");
     }
 }
