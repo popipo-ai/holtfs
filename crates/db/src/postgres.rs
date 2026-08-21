@@ -693,11 +693,11 @@ async fn idem_check(
     ws: Uuid,
     key: Option<&str>,
     fp: &str,
-    schema: &str,
+    op_log_table: &str,
 ) -> Result<Option<IdemReplay>, FsError> {
     let Some(key) = key else { return Ok(None) };
     let row = sqlx::query(&format!(
-        "SELECT node_id, to_revision_id, detail FROM {schema}.op_log
+        "SELECT node_id, to_revision_id, detail FROM {op_log_table}
          WHERE workspace_id=$1 AND idempotency_key=$2 ORDER BY created_at DESC, log_id DESC LIMIT 1"
     ))
     .bind(ws)
@@ -740,10 +740,10 @@ async fn log_op(
     from_rev: Option<Uuid>,
     to_rev: Option<Uuid>,
     detail: serde_json::Value,
-    schema: &str,
+    op_log_table: &str,
 ) -> Result<(), FsError> {
     sqlx::query(&format!(
-        "INSERT INTO {schema}.op_log \
+        "INSERT INTO {op_log_table} \
          (log_id,workspace_id,node_id,op,actor,idempotency_key,from_revision_id,to_revision_id,\
          detail,created_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now())"
@@ -957,7 +957,7 @@ impl DbAdapter for PostgresAdapter {
             ws,
             ctx.idempotency_key.as_deref(),
             &fp,
-            &self.schema,
+            &self.t("op_log"),
         )
         .await?
         {
@@ -1068,7 +1068,7 @@ impl DbAdapter for PostgresAdapter {
                 "request_fingerprint": fp,
                 "result_node": &node,
             }),
-            &self.schema,
+            &self.t("op_log"),
         )
         .await?;
         tx.commit().await?;
@@ -1132,7 +1132,7 @@ impl DbAdapter for PostgresAdapter {
             ws,
             ctx.idempotency_key.as_deref(),
             &fp,
-            &self.schema,
+            &self.t("op_log"),
         )
         .await?
         {
@@ -1234,7 +1234,7 @@ impl DbAdapter for PostgresAdapter {
             cur,
             Some(rid),
             serde_json::json!({ "request_fingerprint": fp }),
-            &self.schema,
+            &self.t("op_log"),
         )
         .await?;
         let row = sqlx::query(&format!(
@@ -1276,7 +1276,7 @@ impl DbAdapter for PostgresAdapter {
             ws,
             ctx.idempotency_key.as_deref(),
             &fp,
-            &self.schema,
+            &self.t("op_log"),
         )
         .await?
         {
@@ -1332,7 +1332,7 @@ impl DbAdapter for PostgresAdapter {
                 "request_fingerprint": fp,
                 "result_node": &node_out,
             }),
-            &self.schema,
+            &self.t("op_log"),
         )
         .await?;
         tx.commit().await?;
@@ -1361,7 +1361,7 @@ impl DbAdapter for PostgresAdapter {
             ws,
             ctx.idempotency_key.as_deref(),
             &fp,
-            &self.schema,
+            &self.t("op_log"),
         )
         .await?
         {
@@ -1453,7 +1453,7 @@ impl DbAdapter for PostgresAdapter {
                 "affected": affected,
                 "request_fingerprint": fp,
             }),
-            &self.schema,
+            &self.t("op_log"),
         )
         .await?;
         tx.commit().await?;
@@ -1473,7 +1473,7 @@ impl DbAdapter for PostgresAdapter {
             ws,
             ctx.idempotency_key.as_deref(),
             &fp,
-            &self.schema,
+            &self.t("op_log"),
         )
         .await?
         .is_some()
@@ -1511,7 +1511,7 @@ impl DbAdapter for PostgresAdapter {
                 "affected": row.rows_affected(),
                 "request_fingerprint": fp,
             }),
-            &self.schema,
+            &self.t("op_log"),
         )
         .await?;
         tx.commit().await?;
@@ -1747,7 +1747,7 @@ impl DbAdapter for PostgresAdapter {
             None,
             None,
             serde_json::json!({ "session_id": session, "result": &result }),
-            &self.schema,
+            &self.t("op_log"),
         )
         .await?;
         sqlx::query(&format!(
