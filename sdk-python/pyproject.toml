@@ -28,7 +28,7 @@ Repository = "https://github.com/popipo-ai/holtfs"
 Issues = "https://github.com/popipo-ai/holtfs/issues"
 
 [dependency-groups]
-dev = ["pyright==1.1.411"]
+dev = ["maturin==1.14.1", "pyright==1.1.411"]
 
 [tool.pyright]
 pythonVersion = "3.10"
