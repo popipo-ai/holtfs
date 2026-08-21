@@ -22,6 +22,7 @@ type sdkContractFixture struct {
 	Actor             string   `json:"actor"`
 	Directory         string   `json:"directory"`
 	File              string   `json:"file"`
+	EmptyFile         string   `json:"empty_file"`
 	MissingPath       string   `json:"missing_path"`
 	InvalidPaths      []string `json:"invalid_paths"`
 	ContentBytes      []byte   `json:"content_bytes"`
@@ -81,6 +82,20 @@ func TestVerticalFacade(t *testing.T) {
 	}
 	if !bytes.Equal(again.Data, want) {
 		t.Fatalf("mutating returned bytes changed stored content: %v", again.Data)
+	}
+
+	// FFI-01: empty buffers round-trip losslessly across the bridge.
+	if _, err := client.Write(ctx, fixture.EmptyFile, []byte{}, WriteOptions{
+		MimeType: fixture.MimeType,
+	}); err != nil {
+		t.Fatalf("write empty: %v", err)
+	}
+	empty, err := client.Read(ctx, fixture.EmptyFile)
+	if err != nil {
+		t.Fatalf("read empty: %v", err)
+	}
+	if len(empty.Data) != 0 || empty.MimeType != fixture.MimeType {
+		t.Fatalf("empty round trip = %d bytes, mime %q", len(empty.Data), empty.MimeType)
 	}
 
 	shell, err := client.Exec(ctx, fixture.ShellSource)
@@ -158,6 +173,53 @@ func TestPreCancelledContextDoesNotStartWork(t *testing.T) {
 	var failure *FsError
 	if !errors.As(err, &failure) || failure.Code != "not_found" {
 		t.Fatalf("cancelled operation created a directory: %v", err)
+	}
+}
+
+// LIFE-02/03 through the public API: cancel a large whole-file write while the native
+// side is in flight; the call returns context.Canceled after settlement, no partial
+// revision becomes visible, and the client stays usable.
+func TestMidFlightCancellationLeavesNoVisibleRevision(t *testing.T) {
+	client := openTestClient(t)
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	payload := bytes.Repeat([]byte{0x78}, 64*1024*1024)
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		close(started)
+		_, err := client.Write(ctx, "/cancelled-mid-flight.bin", payload, WriteOptions{
+			MimeType: "application/octet-stream",
+		})
+		result <- err
+	}()
+	<-started
+	// Let the write cross into the native side; 64 MiB of hashing/copying dominates
+	// this delay by an order of magnitude, so the cancel lands mid-flight.
+	time.Sleep(5 * time.Millisecond)
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-flight write error = %v, want context.Canceled", err)
+	}
+
+	_, err := client.Read(context.Background(), "/cancelled-mid-flight.bin")
+	var failure *FsError
+	if !errors.As(err, &failure) || failure.Code != "not_found" {
+		t.Fatalf("cancelled write left a visible revision: %v", err)
+	}
+	if _, err := client.Write(context.Background(), "/after-cancel.txt", []byte("ok"), WriteOptions{
+		MimeType: "text/plain",
+	}); err != nil {
+		t.Fatalf("write after cancellation: %v", err)
+	}
+	readback, err := client.Read(context.Background(), "/after-cancel.txt")
+	if err != nil || string(readback.Data) != "ok" {
+		t.Fatalf("client unusable after cancellation: readback=%q err=%v", readback.Data, err)
 	}
 }
 

@@ -56,6 +56,12 @@ test("complete tree, history, staging, bytes, and lifecycle contract", async (t)
   content.data[0] = 0x59;
   assert.deepEqual([...(await client.read(fixture.file)).data], fixture.content_bytes);
 
+  // FFI-01: empty buffers round-trip losslessly across the bridge.
+  await client.write(fixture.empty_file, Buffer.alloc(0), { mimeType: fixture.mime_type });
+  const empty = await client.read(fixture.empty_file);
+  assert.equal(empty.data.length, 0);
+  assert.equal(empty.mimeType, fixture.mime_type);
+
   const parityShell = await client.exec(fixture.shell_source);
   assert.equal(parityShell.status, 0);
   assert.deepEqual([...parityShell.stdout], fixture.content_bytes);

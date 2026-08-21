@@ -31,6 +31,7 @@ class ContractFixture(TypedDict):
     actor: str
     directory: str
     file: str
+    empty_file: str
     missing_path: str
     invalid_paths: list[str]
     content_bytes: list[int]
@@ -92,6 +93,16 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         source[0] = 0x58
         content = await self.client.read(CONTRACT_FIXTURE["file"])
         self.assertEqual(content.data, bytes(CONTRACT_FIXTURE["content_bytes"]))
+
+        # FFI-01: empty buffers round-trip losslessly across the bridge.
+        await self.client.write(
+            CONTRACT_FIXTURE["empty_file"],
+            b"",
+            WriteOptions(mime_type=CONTRACT_FIXTURE["mime_type"]),
+        )
+        empty = await self.client.read(CONTRACT_FIXTURE["empty_file"])
+        self.assertEqual(empty.data, b"")
+        self.assertEqual(empty.mime_type, CONTRACT_FIXTURE["mime_type"])
         parity_shell = await self.client.exec(CONTRACT_FIXTURE["shell_source"])
         self.assertEqual(parity_shell.status, 0)
         self.assertEqual(parity_shell.stdout, bytes(CONTRACT_FIXTURE["content_bytes"]))
