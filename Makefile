@@ -67,7 +67,7 @@ changelog:
 
 prepare-release:
 	@git cliff --unreleased --tag "v$(SDK_VERSION)" -o CHANGELOG.md
-	@rg -q '^## \[$(SDK_VERSION)\]' CHANGELOG.md
+	@grep -qE '^## \[$(SDK_VERSION)\]' CHANGELOG.md
 
 release: prepare-release
 	@git add CHANGELOG.md
@@ -171,10 +171,10 @@ test-sdk-python: sdk-python-build
 	@cd sdk-python && uv run python -X dev -m unittest discover -s tests -v
 
 sdk-native-safety:
-	@test "$$(rg -c '^#!\[deny\(unsafe_code\)\]' crates/sdk-node/src/lib.rs)" = 1
-	@test "$$(rg -c '^#!\[forbid\(unsafe_code\)\]' crates/sdk-ffi/src/lib.rs)" = 1
-	@test "$$(rg -c '^#!\[forbid\(unsafe_code\)\]' crates/sdk-python/src/lib.rs)" = 1
-	@if rg -n '\bunsafe[[:space:]]*(fn|\{|impl|trait)|extern[[:space:]]+"C"|no_mangle|export_name' \
+	@test "$$(grep -cE '^#!\[deny\(unsafe_code\)\]' crates/sdk-node/src/lib.rs)" = 1
+	@test "$$(grep -cE '^#!\[forbid\(unsafe_code\)\]' crates/sdk-ffi/src/lib.rs)" = 1
+	@test "$$(grep -cE '^#!\[forbid\(unsafe_code\)\]' crates/sdk-python/src/lib.rs)" = 1
+	@if grep -rnE '\bunsafe[[:space:]]*(fn|[{]|impl|trait)|extern[[:space:]]+"C"|no_mangle|export_name' \
 		crates/sdk-ffi/src crates/sdk-node/src crates/sdk-node/build.rs \
 		crates/sdk-python/src crates/sdk-python/build.rs; then \
 		echo 'handwritten native unsafe/ABI surface is forbidden' >&2; \
@@ -189,7 +189,7 @@ sdk-version-check:
 	@test "$$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("sdk-python/pyproject.toml").read_text())["project"]["version"])')" = "$(SDK_VERSION)"
 	@if test -n "$$RELEASE_TAG"; then \
 		test "$$RELEASE_TAG" = "v$(SDK_VERSION)"; \
-		rg -q '^## \[$(SDK_VERSION)\]' CHANGELOG.md; \
+		grep -qE '^## \[$(SDK_VERSION)\]' CHANGELOG.md; \
 	fi
 
 sdk-package-reset:
@@ -315,19 +315,19 @@ sdk-artifact-audit:
 		test -f "$$audit_root/package/LICENSE-APACHE"; \
 		test -f "$$audit_root/package/LICENSE-MIT"; \
 		tar -tzf "$(SDK_PACKAGE_OUT)/holtfs-$(SDK_VERSION).tar.gz" | \
-			rg -q '/LICENSE-APACHE$$'; \
+			grep -qE '/LICENSE-APACHE$$'; \
 		tar -tzf "$(SDK_PACKAGE_OUT)/holtfs-$(SDK_VERSION).tar.gz" | \
-			rg -q '/LICENSE-MIT$$'; \
+			grep -qE '/LICENSE-MIT$$'; \
 		node_addon=$$(find "$$audit_root" -type f -name '*.node' -print -quit); \
 		test -n "$$node_addon"; \
 		printf '%s\n' "$$node_addon" >> "$$native_manifest"; \
-		file "$$node_addon" | rg -q 'x86-64.*dynamically linked.*stripped'; \
+		file "$$node_addon" | grep -qE 'x86-64.*dynamically linked.*stripped'; \
 		node_exports=$$(nm -D --defined-only "$$node_addon" | awk '{ print $$3 }'); \
-		printf '%s\n' "$$node_exports" | rg -q '^napi_register_module_v1$$'; \
+		printf '%s\n' "$$node_exports" | grep -qE '^napi_register_module_v1$$'; \
 		test "$$(readelf --version-info "$$node_addon" | \
-			rg -o 'GLIBC_[0-9.]+' | sort -Vu | tail -1)" = 'GLIBC_2.30'; \
+			grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)" = 'GLIBC_2.30'; \
 		node_invalid=$$(printf '%s\n' "$$node_exports" | \
-			rg -v '^(napi_register_module_v1|crc_fast_[a-z0-9_]+)$$' || true); \
+			grep -vE '^(napi_register_module_v1|crc_fast_[a-z0-9_]+)$$' || true); \
 		test -z "$$node_invalid"; \
 		for wheel in "$(SDK_PACKAGE_OUT)"/*.whl; do \
 			wheel_root="$$audit_root/$$(basename "$$wheel" .whl)"; \
@@ -339,7 +339,7 @@ sdk-artifact-audit:
 			test -n "$$python_native"; \
 			find "$$wheel_root" -type f \( -name '*.so' -o -name '*.so.*' \) \
 				-print >> "$$native_manifest"; \
-			file "$$python_native" | rg -q 'x86-64.*dynamically linked.*stripped'; \
+			file "$$python_native" | grep -qE 'x86-64.*dynamically linked.*stripped'; \
 			python_exports=$$(nm -D --defined-only "$$python_native" | awk '{ print $$3 }'); \
 			test "$$python_exports" = 'PyInit__native'; \
 		done; \
@@ -351,12 +351,12 @@ sdk-artifact-audit:
 			test -n "$$go_native"; \
 			printf '%s\n' "$$go_native" >> "$$native_manifest"; \
 			nm --defined-only "$$go_native" 2>/dev/null | awk '{ print $$3 }' | \
-				rg -q '^uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_open$$'; \
+				grep -qE '^uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_open$$'; \
 		done; \
 		if { while IFS= read -r native_file; do \
 				strings "$$native_file"; \
 			done < "$$native_manifest"; } 2>/dev/null | \
-			rg -q '^/(home|Users|root|io|source)/|^/usr/local/(cargo|rustup)/|database-secret|storage-secret|test-only bridge'; then \
+			grep -qE '^/(home|Users|root|io|source)/|^/usr/local/(cargo|rustup)/|database-secret|storage-secret|test-only bridge'; then \
 			echo 'release native artifact contains a build path, test hook, or fixture secret' >&2; \
 			exit 1; \
 		fi
