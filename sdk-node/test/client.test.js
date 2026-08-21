@@ -262,6 +262,13 @@ test("just-bash adapter uses whole-file operations and rejects POSIX-only surfac
     () => fs.resolvePath("/", "../escape"),
     (error) => error instanceof HoltFsError && error.code === fixture.invalid_path_code,
   );
+  assert.throws(
+    () => fs.resolvePath("/shell", "plain\0.txt"),
+    (error) =>
+      error instanceof HoltFsError &&
+      error.code === fixture.invalid_path_code &&
+      error.constraint === "path_nul",
+  );
   assert.equal(await fs.realpath("/shell/plain.txt"), "/shell/plain.txt");
   for (const operation of [
     () => fs.chmod("/shell/data.bin", 0o600),

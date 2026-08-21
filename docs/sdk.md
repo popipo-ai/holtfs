@@ -74,6 +74,16 @@ local storage root。
 staging session；业务事务成功后 commit，失败时 abort，残留对象由 lease/grace/GC 规则收敛。
 这是可补偿 saga，不是跨连接原子事务。
 
+## Shell surfaces
+
+| Surface | Implementation | Notes |
+|---|---|---|
+| Rust / Go / Python `exec` | Rust `holtfs-shell` via facade/FFI | Shared parity fixtures |
+| Node `Client.exec` | Same Rust L2 over napi | Cross-SDK vertical gate only |
+| Node `createRestrictedBash` | just-bash + `HoltFsFileSystem` | Primary Node shell UX; path `..` / NUL reject |
+
+Rust↔just-bash golden alignment is deferred to appendix A (v1.1). Do not assume identical output.
+
 ## Browser upload、adopt 与 GC
 
 Browser upload 只适用于支持 presign PUT 的 S3-compatible backend：声明 hash、size、mime 申请

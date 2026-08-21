@@ -28,7 +28,7 @@ HoltFS 既要为从零用户提供可执行迁移，也要允许已有数据库�
 ### Costs / Risks
 
 - 每次 schema 变更必须维护文档、双方言 DDL、版本常量和验证用例，流程成本高但必要。
-- 仅检查版本号不能发现手工漂移；`doctor --check-schema` 必须做逐列、约束、索引与 checksum 验证。
+- 仅检查版本号不能发现手工漂移；`holtfs doctor` **始终**执行逐列、约束、索引与 checksum 的 schema conformance（无独立 `--check-schema` 开关——该检查不可关闭，避免部署把未知结构误报为健康）。
 - facade 的便利迁移入口可能被误用于应用启动热路径；文档应把生产变更审批与 runtime 打开流程分开说明。
 
 ## Alternatives Considered
@@ -40,4 +40,4 @@ HoltFS 既要为从零用户提供可执行迁移，也要允许已有数据库�
 
 ## Amendments
 
-（后补，逐条带日期）
+- **2026-08-21**：澄清 doctor 的 schema conformance 为 always-on 默认路径，不存在单独的 `--check-schema` 旗标；与 anchor §5.5 对齐。

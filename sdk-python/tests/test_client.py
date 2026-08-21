@@ -364,6 +364,10 @@ class ConfigurationTests(unittest.IsolatedAsyncioTestCase):
             migrate=False,
         )
         self.assertNotIn("database-secret", repr(config))
+        self.assertNotIn(
+            "database-secret",
+            repr(DatabaseConfig(url="postgres://user:database-secret@example.invalid/db")),
+        )
 
 
 if __name__ == "__main__":

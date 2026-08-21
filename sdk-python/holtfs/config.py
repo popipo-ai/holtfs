@@ -9,11 +9,18 @@ from datetime import timedelta
 from .errors import invalid_input
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class DatabaseConfig:
     url: str
     schema: str = "holtfs"
     pool_size: int = 10
+
+    def __repr__(self) -> str:
+        return (
+            "DatabaseConfig("
+            "url=<redacted>, "
+            f"schema={self.schema!r}, pool_size={self.pool_size!r})"
+        )
 
 
 @dataclass(frozen=True, slots=True)
