@@ -147,6 +147,8 @@ Node 使用 napi-rs 的异步 facade 与 just-bash `3.4.1` `IFileSystem` adapter
 - `status = staging|committed|abandoned` 保留单 revision 生命周期语义；**完整的多 op staging 不能只靠该列**——新路径与 mkdir/move/delete 在 commit 前没有合法 revision 可挂。P2 由 schema v2 的 `staging_sessions + staged_ops` 持久化透明 op 表示，只有一次 DB commit 才写入正式 node/revision/op_log；
 - 乐观并发用 `base_revision_id`（写时声明基于哪个版本，冲突即 CAS 失败），比 int version 表达能力更强。
 
+以下为 PG 方言示意（已省略部分注释）；DDL 的精确形状——含全部 CHECK、索引谓词与 SQLite 方言——以 [`specs/schema/0001-contract.md`](../schema/0001-contract.md) 为唯一事实源（§5.1），本图与之保持一致，修改契约时须同步本节。
+
 ```sql
 CREATE SCHEMA holtfs;
 
@@ -160,14 +162,20 @@ CREATE TABLE holtfs.nodes (                -- 稳定身份 + 树结构
     id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     workspace_id  UUID NOT NULL,
     parent_id     UUID REFERENCES holtfs.nodes(id) ON DELETE RESTRICT,
-    name          TEXT NOT NULL CHECK (name <> '' AND name NOT LIKE '%/%'),
+    name          TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 255
+                                       AND name NOT LIKE '%/%'
+                                       AND name <> '.' AND name <> '..'),
     kind          TEXT NOT NULL CHECK (kind IN ('file','directory')),
     current_revision_id UUID,
     deleted_at    TIMESTAMPTZ,                          -- 软删除
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    modified_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (workspace_id, parent_id, name) NULLS NOT DISTINCT   -- PG15+，doctor 检测
+    modified_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- 同级唯一性：带谓词的唯一索引（表级 UNIQUE 无法携带谓词）。
+-- NULLS NOT DISTINCT 使根级条目（parent_id IS NULL）也参与去重（PG15+，doctor 检测）；
+-- WHERE deleted_at IS NULL 使软删除行不占位——rm 后可在原位重建同名文件。
+CREATE UNIQUE INDEX nodes_uniq_idx ON holtfs.nodes (workspace_id, parent_id, name)
+    NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE INDEX ON holtfs.nodes (workspace_id, parent_id) WHERE deleted_at IS NULL;
 
 CREATE TABLE holtfs.revisions (            -- 不可变内容版本链
@@ -178,14 +186,16 @@ CREATE TABLE holtfs.revisions (            -- 不可变内容版本链
     content_text  TEXT,                                 -- inline 正文（≤ inline_threshold）
     content_key   TEXT,                                 -- 对象存储 key（非 URL）
     content_hash  TEXT NOT NULL,                        -- sha256：去重/校验
-    size_bytes    BIGINT NOT NULL,
+    size_bytes    BIGINT NOT NULL CHECK (size_bytes >= 0),
     mime_type     TEXT NOT NULL,
     status        TEXT NOT NULL DEFAULT 'committed'
                   CHECK (status IN ('committed','staging','abandoned')),
     actor         TEXT,                                 -- 如 "agent:<session>/<turn>"
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (storage = 'inline'   AND content_text IS NOT NULL AND content_key IS NULL
+        OR storage = 'external' AND content_key  IS NOT NULL)
 );
-CREATE INDEX ON holtfs.revisions (node_id, created_at DESC) WHERE status = 'committed';
+CREATE INDEX ON holtfs.revisions (node_id, created_at DESC);
 -- pg_trgm 可选索引（inline grep 下推），缺失时降级 ILIKE
 
 CREATE TABLE holtfs.op_log (               -- 审计 + 幂等
@@ -195,11 +205,14 @@ CREATE TABLE holtfs.op_log (               -- 审计 + 幂等
     op              TEXT NOT NULL CHECK (op IN
                     ('create','write','mkdir','move','delete','restore','commit','undo')),
     actor           TEXT,
-    idempotency_key TEXT UNIQUE,                        -- 重复提交返回首次结果
+    idempotency_key TEXT,                               -- 重复提交返回首次结果
     from_revision_id UUID, to_revision_id UUID,
     detail          JSONB DEFAULT '{}',
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- at-most-once 的物理保证：workspace 内幂等键唯一，NULL 不参与
+CREATE UNIQUE INDEX op_log_idem_idx ON holtfs.op_log (workspace_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
 ```
 
 **迁移**：规范 DDL 内嵌于 holtfs-schema crate（`migrations/postgres/`、`migrations/sqlite/`），`holtfs.schema_migrations` 单表记账 + runtime 只读检查（见 §5）；`holtfs migrate up/status` 幂等、`--dry-run`；PG 与 SQLite 双方言（SQLite 用部分唯一索引模拟 `NULLS NOT DISTINCT`）。

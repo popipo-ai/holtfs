@@ -44,7 +44,7 @@ pub enum ErrorCode {
     Timeout,
     /// 上游 DB / 对象存储错误。
     Backend,
-    /// schema 契约缺失（未迁移且未关闭检查）。
+    /// schema 契约缺失（未迁移；runtime 的只读检查不可关闭）。
     SchemaMissing,
     /// schema 契约版本低于运行时下限。
     SchemaVersionTooOld,
