@@ -77,13 +77,12 @@ release: prepare-release
 
 $(SDK_GO_BINDGEN):
 	@mkdir -p "$(SDK_GO_TOOL_ROOT)"
-	@# CI runner 内存有限且 libgit2 内联克隆大仓库（uniffi-rs）曾触发 SIGTERM：
-	@# git-fetch-with-cli 改用流式的 git CLI 拉取；并发限 2、关 LTO 降编译峰值内存。
-	@# 该工具每个 revision 只装一次，结果由 CI 的 actions/cache 持久化。
-	@CARGO_NET_GIT_FETCH_WITH_CLI=true \
-		CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_LTO=off \
-		CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-		cargo install --locked --root "$(SDK_GO_TOOL_ROOT)" \
+	@# CI 冷装曾在 release 编译期反复被 SIGTERM；该工具是一次性代码生成器，
+	@# debug 构建大幅缩短编译时间并降低峰值内存，生成结果完全相同。
+	@# git-fetch-with-cli：绕开 libgit2 内联克隆 uniffi-rs 大仓库的问题。
+	@# 安装结果由 CI 的 actions/cache 按 revision 持久化，只需成功一次。
+	@CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_BUILD_JOBS=2 \
+		cargo install --locked --debug --root "$(SDK_GO_TOOL_ROOT)" \
 		--git https://github.com/NordSecurity/uniffi-bindgen-go.git \
 		--rev "$(UNIFFI_GO_REV)" uniffi-bindgen-go
 
