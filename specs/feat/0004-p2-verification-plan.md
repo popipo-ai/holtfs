@@ -100,7 +100,7 @@ P2 的验收对象是失败窗口，不是方法数量。每个场景必须同�
 | GC-01..GC-10 | `contract_matrix::{db_v2_reference_contract,db_v2_reference_batch_contract,l1_gc_contract,l1_expired_upload_gc_contract,l1_cleanup_failure_gc_contract}`；2-item batch + 5 orphan fixture 证明跨批继续与逐项失败报告，在途保护窗口由 pending/open/lease 引用覆盖 |
 | L2-01..L2-02 | `contract_matrix::{l1_file_and_direct_node_limits,l1_concurrent_node_limit_contract,l1_staged_node_limit,l1_search_limits}` 在六组合覆盖严格节点并发上限和各数据配额；`holtfs_core::fs` 单测覆盖双 timeout 取严、future 取消、结构化 retryable error 与后续调用 |
 | F2-02 | `holtfs_cli::config::tests` 覆盖 flag > env > YAML、非法值与 secret redaction；配置构造在 CLI/doctor 与六组合装配中继续验证 |
-| C2-01..C2-05 | `crates/cli/tests/cli.rs` 覆盖 parser/help、纯 dry-run、SQLite migrate/status/doctor、可重复 demo；`doctor_contract.rs` 在真实 PG17+MinIO 覆盖 migrate、presign、权限/index warning、drift、hash mismatch 与错误 bucket；CLI 单测覆盖 PG<15 分类、稳定退出码和顶层错误脱敏 |
+| C2-01..C2-05 | `crates/cli/tests/cli.rs` 覆盖 parser/help、纯 dry-run、SQLite migrate/status/doctor、可重复 demo；`doctor_contract.rs` 在真实 PG17+MinIO 覆盖 migrate、presign、权限/index warning、drift 与错误 bucket，并经 `verify_storage_integrity_detection`（`CorruptGetStorage` 在读路径注入字节级损坏）证明 doctor 检出内容 hash mismatch；CLI 单测覆盖 PG<15 分类、稳定退出码和顶层错误脱敏 |
 
 六组合与真实端点测试统一由 `make test-contract` 接线，Docker 不可用时测试直接失败，不会静默跳过。
 

@@ -1,10 +1,14 @@
 //! Real PostgreSQL 17 and MinIO acceptance contract for `holtfs doctor`.
 
-use std::time::Duration;
+use std::{num::NonZeroU64, ops::Range, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use bytes::Bytes;
 use clap::Parser as _;
-use holtfs::{DbConfig, Dialect, FsConfig, S3Config, StorageBackend, StorageConfig};
+use holtfs::{
+    ByteStream, DbConfig, Dialect, FsConfig, FsError, ObjectInfo, ObjectInfoStream, S3Config,
+    StorageAdapter, StorageBackend, StorageCaps, StorageConfig,
+};
 use holtfs_cli::{Cli, CommandResult, doctor, execute};
 use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
 use sqlx::{Connection as _, Executor as _};
@@ -190,6 +194,85 @@ async fn verify_postgres_s3_shell(database_url: &str, schema: &str, endpoint: &s
     Ok(())
 }
 
+/// Fault-injection boundary: forwards every call to the real MinIO-backed adapter but
+/// flips one byte on each read, simulating silent content corruption at the endpoint.
+struct CorruptGetStorage {
+    inner: Arc<dyn StorageAdapter>,
+}
+
+#[async_trait::async_trait]
+impl StorageAdapter for CorruptGetStorage {
+    fn capabilities(&self) -> StorageCaps {
+        self.inner.capabilities()
+    }
+
+    async fn put(&self, key: &str, data: Bytes, mime: &str) -> std::result::Result<(), FsError> {
+        self.inner.put(key, data, mime).await
+    }
+
+    async fn get(
+        &self,
+        key: &str,
+        range: Option<Range<u64>>,
+        max_bytes: NonZeroU64,
+    ) -> std::result::Result<Bytes, FsError> {
+        let read = self.inner.get(key, range, max_bytes).await?;
+        let mut corrupted = read.to_vec();
+        if let Some(first) = corrupted.first_mut() {
+            *first ^= 0xFF;
+        }
+        Ok(Bytes::from(corrupted))
+    }
+
+    async fn head(&self, key: &str) -> std::result::Result<ObjectInfo, FsError> {
+        self.inner.head(key).await
+    }
+
+    async fn get_stream(&self, key: &str) -> std::result::Result<ByteStream, FsError> {
+        self.inner.get_stream(key).await
+    }
+
+    fn list_stream(&self, prefix: &str) -> ObjectInfoStream {
+        self.inner.list_stream(prefix)
+    }
+
+    async fn copy(&self, from: &str, to: &str) -> std::result::Result<(), FsError> {
+        self.inner.copy(from, to).await
+    }
+
+    async fn presign_get(&self, key: &str, ttl: Duration) -> std::result::Result<String, FsError> {
+        self.inner.presign_get(key, ttl).await
+    }
+
+    async fn presign_put(&self, key: &str, ttl: Duration) -> std::result::Result<String, FsError> {
+        self.inner.presign_put(key, ttl).await
+    }
+
+    async fn delete(&self, key: &str) -> std::result::Result<(), FsError> {
+        self.inner.delete(key).await
+    }
+}
+
+async fn verify_storage_integrity_detection(config: &FsConfig) -> Result<()> {
+    let storage = holtfs::build_storage(&config.storage).context("build real S3 adapter")?;
+    let corrupting: Arc<dyn StorageAdapter> = Arc::new(CorruptGetStorage { inner: storage });
+    let report = doctor::diagnose_storage(&corrupting).await;
+    let round_trip = report
+        .checks
+        .iter()
+        .find(|check| check.name == "storage_round_trip")
+        .context("storage round trip check missing")?;
+    ensure!(
+        !report.healthy(),
+        "content corruption did not fail the doctor report"
+    );
+    ensure!(
+        round_trip.status == holtfs_cli::doctor::CheckStatus::Fail,
+        "corrupted reads were not detected by the storage probe: {round_trip:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker; run `make test-contract`"]
 async fn doctor_detects_real_endpoint_failures_and_warnings() -> Result<()> {
@@ -297,5 +380,7 @@ async fn doctor_detects_real_endpoint_failures_and_warnings() -> Result<()> {
     let storage_failure = doctor::run(&missing_bucket).await;
     ensure!(storage_failure.exit_code() == 5);
     ensure!(rendered(&storage_failure, false).contains("[FAIL] storage_round_trip"));
+
+    verify_storage_integrity_detection(&healthy_config).await?;
     Ok(())
 }
