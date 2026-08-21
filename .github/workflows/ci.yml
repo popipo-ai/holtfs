@@ -178,7 +178,7 @@ jobs:
   sdk-packages:
     name: SDK release packages
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     needs: [sdk-go, sdk-node, sdk-python]
     env:
       # 预编译生成器资产的 gh 下载认证（私有仓库）
