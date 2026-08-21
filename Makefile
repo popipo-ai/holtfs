@@ -77,9 +77,11 @@ release: prepare-release
 
 $(SDK_GO_BINDGEN):
 	@mkdir -p "$(SDK_GO_TOOL_ROOT)"
-	@# CI runner 内存有限，冷装该生成器曾被 systemd-oomd SIGTERM（143）；
-	@# 限制并发并关闭 LTO 以降低峰值内存——该工具每个 revision 只装一次且有缓存。
-	@CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_LTO=off \
+	@# CI runner 内存有限且 libgit2 内联克隆大仓库（uniffi-rs）曾触发 SIGTERM：
+	@# git-fetch-with-cli 改用流式的 git CLI 拉取；并发限 2、关 LTO 降编译峰值内存。
+	@# 该工具每个 revision 只装一次，结果由 CI 的 actions/cache 持久化。
+	@CARGO_NET_GIT_FETCH_WITH_CLI=true \
+		CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_LTO=off \
 		CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
 		cargo install --locked --root "$(SDK_GO_TOOL_ROOT)" \
 		--git https://github.com/NordSecurity/uniffi-bindgen-go.git \
