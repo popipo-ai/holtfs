@@ -33,9 +33,10 @@ use uuid::Uuid;
 use crate::{
     error::map_db_err,
     shared::{
-        TerminalAction, ensure_upload_expiry_in_future, fingerprint, glob_to_sqlite_glob,
-        replay_node_snapshot, staging_abort_action, staging_expire_action, upload_abort_action,
-        upload_expire_action, validate_create_node,
+        SchemaTables, TerminalAction, ensure_upload_expiry_in_future, fingerprint,
+        glob_to_sqlite_glob, replay_node_snapshot, sqlite_move_cycle_exists,
+        sqlite_restore_subtree, sqlite_soft_delete_recursive, staging_abort_action,
+        staging_expire_action, upload_abort_action, upload_expire_action, validate_create_node,
     },
 };
 
@@ -43,6 +44,7 @@ use crate::{
 #[derive(Debug)]
 pub struct SqliteAdapter {
     pool: SqlitePool,
+    tables: SchemaTables,
 }
 
 impl SqliteAdapter {
@@ -66,13 +68,19 @@ impl SqliteAdapter {
             .connect_with(opts)
             .await
             .map_err(|e| FsError::new(ErrorCode::Backend, format!("connect sqlite: {e}")))?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            tables: SchemaTables::sqlite(),
+        })
     }
 
     /// 引用既有连接池（宿主复用）。
     #[must_use]
     pub fn from_pool(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            tables: SchemaTables::sqlite(),
+        }
     }
 }
 
@@ -1112,7 +1120,14 @@ impl DbAdapter for SqliteAdapter {
             tx.commit().await?;
             return Ok(node);
         }
-        validate_sqlite_move_target(&mut tx, &ws_s, &node_s, new_parent_s.as_deref()).await?;
+        validate_sqlite_move_target(
+            &mut tx,
+            self.tables.nodes.as_str(),
+            &ws_s,
+            &node_s,
+            new_parent_s.as_deref(),
+        )
+        .await?;
         let res = sqlx::query(
             "UPDATE holtfs_nodes SET parent_id=?, name=?, modified_at=? WHERE id=? AND deleted_at \
              IS NULL",
@@ -1187,19 +1202,12 @@ impl DbAdapter for SqliteAdapter {
         }
         let now = now_rfc3339();
         let affected = if recursive {
-            let res = sqlx::query(
-                "WITH RECURSIVE sub(id) AS (
-                   SELECT id FROM holtfs_nodes WHERE id=? AND deleted_at IS NULL
-                   UNION ALL
-                   SELECT n.id FROM holtfs_nodes n JOIN sub s ON n.parent_id=s.id
-                    WHERE n.deleted_at IS NULL
-                 ) UPDATE holtfs_nodes SET deleted_at=? WHERE id IN (SELECT id FROM sub)",
-            )
-            .bind(&node_s)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("soft_delete recursive", &e))?;
+            let res = sqlx::query(&sqlite_soft_delete_recursive(self.tables.nodes.as_str()))
+                .bind(&node_s)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_err("soft_delete recursive", &e))?;
             res.rows_affected()
         } else {
             let node_row =
@@ -1278,19 +1286,11 @@ impl DbAdapter for SqliteAdapter {
             tx.commit().await?;
             return Ok(());
         }
-        let res = sqlx::query(
-            "WITH RECURSIVE sub(id, marker) AS (
-               SELECT id, deleted_at FROM holtfs_nodes WHERE id=? AND deleted_at IS NOT NULL
-               UNION ALL
-               SELECT n.id, s.marker FROM holtfs_nodes n JOIN sub s ON n.parent_id=s.id
-                WHERE n.deleted_at=s.marker
-             ) UPDATE holtfs_nodes SET deleted_at=NULL
-               WHERE id IN (SELECT id FROM sub)",
-        )
-        .bind(&node_s)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_db_err("restore", &e))?;
+        let res = sqlx::query(&sqlite_restore_subtree(self.tables.nodes.as_str()))
+            .bind(&node_s)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("restore", &e))?;
         if res.rows_affected() == 0 {
             return Err(FsError::not_found(format!("deleted node {node_s}")));
         }
@@ -2347,6 +2347,7 @@ async fn enforce_sqlite_node_limit(
 
 async fn validate_sqlite_move_target(
     tx: &mut SqliteConnection,
+    nodes: &str,
     workspace_id: &str,
     node_id: &str,
     parent_id: Option<&str>,
@@ -2355,18 +2356,12 @@ async fn validate_sqlite_move_target(
     let Some(parent_id) = parent_id else {
         return Ok(());
     };
-    let is_descendant: i64 = sqlx::query_scalar(
-        "WITH RECURSIVE sub(id) AS (
-             SELECT id FROM holtfs_nodes WHERE id=?
-             UNION ALL
-             SELECT child.id FROM holtfs_nodes child JOIN sub ON child.parent_id=sub.id
-         ) SELECT EXISTS(SELECT 1 FROM sub WHERE id=?)",
-    )
-    .bind(node_id)
-    .bind(parent_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| map_db_err("validate move cycle", &e))?;
+    let is_descendant: i64 = sqlx::query_scalar(&sqlite_move_cycle_exists(nodes))
+        .bind(node_id)
+        .bind(parent_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err("validate move cycle", &e))?;
     if is_descendant != 0 {
         return Err(FsError::new(
             ErrorCode::InvalidInput,
