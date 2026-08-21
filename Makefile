@@ -18,6 +18,9 @@ SDK_CLI_RELEASE := $(CURDIR)/target/release/holtfs
 SDK_VERSION := 0.1.0
 SDK_HOST_RUSTFLAGS := --remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$(HOME)=.
 SDK_CONTAINER_RUSTFLAGS := --remap-path-prefix=/io=. --remap-path-prefix=/root=.
+# C/C++ 编译不吃 RUSTFLAGS；静态归档（.a）未被 strip，build script 编出的 C
+# 对象会把源码绝对路径带进符号表，sdk-artifact-audit 的泄漏扫描依赖此映射。
+SDK_HOST_CFLAGS := -ffile-prefix-map=$(CURDIR)=. -ffile-prefix-map=$(HOME)=.
 MATURIN_IMAGE := ghcr.io/pyo3/maturin:v1.14.1@sha256:2665227312dd1eab1c29c70a001dc8aac53155a2d048bede3b2df7f1691c8e38
 MATURIN_MUSL_IMAGE := holtfs-maturin-musllinux:1.14.1-clang
 PYTHON_MUSL_SMOKE_IMAGE := python:3.14-alpine@sha256:05b2b8b732ecd268fee8727a369f936f022d1321b59befd13c30ede22769dcdc
@@ -223,7 +226,9 @@ sdk-package-reset:
 package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist: | sdk-package-reset
 
 package-sdk-go: sdk-go-generate
-	@RUSTFLAGS='$(SDK_HOST_RUSTFLAGS)' cargo build -p holtfs-sdk-ffi --release --locked
+	@RUSTFLAGS='$(SDK_HOST_RUSTFLAGS)' CFLAGS='$(SDK_HOST_CFLAGS)' \
+		CXXFLAGS='$(SDK_HOST_CFLAGS)' \
+		cargo build -p holtfs-sdk-ffi --release --locked
 	@mkdir -p "$(SDK_PACKAGE_OUT)"
 	@package_root=$$(mktemp -d); \
 		trap 'rm -rf -- "$$package_root"' EXIT; \
