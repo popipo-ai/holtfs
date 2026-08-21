@@ -30,7 +30,14 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use crate::error::map_db_err;
+use crate::{
+    error::map_db_err,
+    shared::{
+        TerminalAction, ensure_upload_expiry_in_future, fingerprint, glob_to_sqlite_glob,
+        replay_node_snapshot, staging_abort_action, staging_expire_action, upload_abort_action,
+        upload_expire_action, validate_create_node,
+    },
+};
 
 /// SQLite `DbAdapter`。
 #[derive(Debug)]
@@ -546,40 +553,11 @@ fn now_rfc3339() -> String {
 
 // ---------- 写路径辅助（单事务内调用，参数为 &mut SqliteConnection） ----------
 
-/// 请求指纹（幂等冲突检测）：JSON 负责转义 hostile 字段，避免分隔符碰撞。
-fn fingerprint(pairs: &[(&str, &str)]) -> String {
-    let fields = pairs
-        .iter()
-        .map(|(key, value)| {
-            (
-                (*key).to_string(),
-                serde_json::Value::String((*value).to_string()),
-            )
-        })
-        .collect::<serde_json::Map<_, _>>();
-    serde_json::Value::Object(fields).to_string()
-}
-
 #[derive(Debug)]
 struct IdemReplay {
     node_id: Option<String>,
     revision_id: Option<String>,
     detail: serde_json::Value,
-}
-
-fn replay_node_snapshot(replay: &IdemReplay) -> Result<Option<Node>, FsError> {
-    replay
-        .detail
-        .get("result_node")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|error| {
-            FsError::new(
-                ErrorCode::Internal,
-                format!("invalid node snapshot in idempotency record: {error}"),
-            )
-        })
 }
 
 /// 幂等检查。同键同指纹 → 返回首次操作的结果引用；同键异指纹 →
@@ -787,36 +765,7 @@ impl DbAdapter for SqliteAdapter {
         ctx: OpCtx<'_>,
     ) -> Result<Node, FsError> {
         WorkspacePath::root().join(name)?;
-        match (kind, rev.as_ref()) {
-            (NodeKind::Directory, None) => {}
-            (NodeKind::File, Some(revision)) => {
-                revision.validate_committed()?;
-                if revision.operation != OpKind::Write {
-                    return Err(FsError::new(
-                        ErrorCode::InvalidInput,
-                        "a file's initial revision operation must be write",
-                    ));
-                }
-                if revision.base_revision_id.is_some() {
-                    return Err(FsError::new(
-                        ErrorCode::InvalidInput,
-                        "a file's initial revision must not declare base_revision_id",
-                    ));
-                }
-            }
-            (NodeKind::Directory, Some(_)) => {
-                return Err(FsError::new(
-                    ErrorCode::WrongKind,
-                    "directories cannot have revisions",
-                ));
-            }
-            (NodeKind::File, None) => {
-                return Err(FsError::new(
-                    ErrorCode::InvalidInput,
-                    "files require an initial committed revision",
-                ));
-            }
-        }
+        validate_create_node(kind, rev.as_ref())?;
         let ws_s = ws.to_string();
         let parent_s = parent.map(|p| p.to_string());
         let revision_fp = rev
@@ -842,7 +791,7 @@ impl DbAdapter for SqliteAdapter {
         if let Some(replay) =
             idem_check(&mut tx, &ws_s, ctx.idempotency_key.as_deref(), &fp).await?
         {
-            if let Some(node) = replay_node_snapshot(&replay)? {
+            if let Some(node) = replay_node_snapshot(&replay.detail)? {
                 tx.commit().await?;
                 return Ok(node);
             }
@@ -1147,7 +1096,7 @@ impl DbAdapter for SqliteAdapter {
         if let Some(replay) =
             idem_check(&mut tx, &ws_s, ctx.idempotency_key.as_deref(), &fp).await?
         {
-            if let Some(node) = replay_node_snapshot(&replay)? {
+            if let Some(node) = replay_node_snapshot(&replay.detail)? {
                 tx.commit().await?;
                 return Ok(node);
             }
@@ -1627,25 +1576,16 @@ impl DbAdapter for SqliteAdapter {
             .map_err(|error| map_db_err("lock staging session for abort", &error))?
             .ok_or_else(|| FsError::not_found(format!("staging session {session}")))?;
         let info = row_to_staging_session(&row)?;
-        match info.status {
-            StagingStatus::Aborted => {}
-            StagingStatus::Committed => {
-                return Err(FsError::new(
-                    ErrorCode::Conflict,
-                    "a committed staging session cannot be aborted",
-                ));
-            }
-            StagingStatus::Open => {
-                sqlx::query(
-                    "UPDATE holtfs_staging_sessions
-                     SET status='aborted', finalized_at=? WHERE id=? AND status='open'",
-                )
-                .bind(now_rfc3339())
-                .bind(&session_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| map_db_err("abort staging session", &error))?;
-            }
+        if staging_abort_action(info.status)? == TerminalAction::Apply {
+            sqlx::query(
+                "UPDATE holtfs_staging_sessions
+                 SET status='aborted', finalized_at=? WHERE id=? AND status='open'",
+            )
+            .bind(now_rfc3339())
+            .bind(&session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("abort staging session", &error))?;
         }
         tx.commit().await
     }
@@ -1665,31 +1605,16 @@ impl DbAdapter for SqliteAdapter {
             .map_err(|error| map_db_err("lock staging session for expiry", &error))?
             .ok_or_else(|| FsError::not_found(format!("staging session {session}")))?;
         let info = row_to_staging_session(&row)?;
-        match info.status {
-            StagingStatus::Aborted => {}
-            StagingStatus::Committed => {
-                return Err(FsError::new(
-                    ErrorCode::Conflict,
-                    "a committed staging session cannot expire",
-                ));
-            }
-            StagingStatus::Open if info.expires_at > now => {
-                return Err(FsError::new(
-                    ErrorCode::Conflict,
-                    "staging session has not reached its expiry deadline",
-                ));
-            }
-            StagingStatus::Open => {
-                sqlx::query(
-                    "UPDATE holtfs_staging_sessions
-                     SET status='aborted', finalized_at=? WHERE id=? AND status='open'",
-                )
-                .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
-                .bind(&session_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| map_db_err("expire staging session", &error))?;
-            }
+        if staging_expire_action(info.status, info.expires_at, now)? == TerminalAction::Apply {
+            sqlx::query(
+                "UPDATE holtfs_staging_sessions
+                 SET status='aborted', finalized_at=? WHERE id=? AND status='open'",
+            )
+            .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+            .bind(&session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("expire staging session", &error))?;
         }
         tx.commit().await
     }
@@ -1700,12 +1625,7 @@ impl DbAdapter for SqliteAdapter {
         ctx: OpCtx<'_>,
     ) -> Result<UploadRequest, FsError> {
         upload.validate()?;
-        if upload.expires_at <= chrono::Utc::now() {
-            return Err(FsError::new(
-                ErrorCode::InvalidInput,
-                "upload expiry must be in the future",
-            ));
-        }
+        ensure_upload_expiry_in_future(upload.expires_at)?;
         let fingerprint = upload.request_fingerprint();
         let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
         if let Some(key) = ctx.idempotency_key.as_deref() {
@@ -1878,25 +1798,16 @@ impl DbAdapter for SqliteAdapter {
             .map_err(|error| map_db_err("lock upload request for abort", &error))?
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
         let request = row_to_upload_request(&row)?;
-        match request.status {
-            UploadStatus::Aborted => {}
-            UploadStatus::Committed => {
-                return Err(FsError::new(
-                    ErrorCode::Conflict,
-                    "a committed upload request cannot be aborted",
-                ));
-            }
-            UploadStatus::Pending => {
-                sqlx::query(
-                    "UPDATE holtfs_upload_requests
-                     SET status='aborted', finalized_at=? WHERE id=? AND status='pending'",
-                )
-                .bind(now_rfc3339())
-                .bind(&upload_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| map_db_err("abort upload request", &error))?;
-            }
+        if upload_abort_action(request.status)? == TerminalAction::Apply {
+            sqlx::query(
+                "UPDATE holtfs_upload_requests
+                 SET status='aborted', finalized_at=? WHERE id=? AND status='pending'",
+            )
+            .bind(now_rfc3339())
+            .bind(&upload_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("abort upload request", &error))?;
         }
         tx.commit().await
     }
@@ -1916,31 +1827,16 @@ impl DbAdapter for SqliteAdapter {
             .map_err(|error| map_db_err("lock upload request for expiry", &error))?
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
         let request = row_to_upload_request(&row)?;
-        match request.status {
-            UploadStatus::Aborted => {}
-            UploadStatus::Committed => {
-                return Err(FsError::new(
-                    ErrorCode::Conflict,
-                    "a committed upload request cannot expire",
-                ));
-            }
-            UploadStatus::Pending if request.expires_at > now => {
-                return Err(FsError::new(
-                    ErrorCode::Conflict,
-                    "upload request has not reached its expiry deadline",
-                ));
-            }
-            UploadStatus::Pending => {
-                sqlx::query(
-                    "UPDATE holtfs_upload_requests
-                     SET status='aborted', finalized_at=? WHERE id=? AND status='pending'",
-                )
-                .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
-                .bind(&upload_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| map_db_err("expire upload request", &error))?;
-            }
+        if upload_expire_action(request.status, request.expires_at, now)? == TerminalAction::Apply {
+            sqlx::query(
+                "UPDATE holtfs_upload_requests
+                 SET status='aborted', finalized_at=? WHERE id=? AND status='pending'",
+            )
+            .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+            .bind(&upload_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("expire upload request", &error))?;
         }
         tx.commit().await
     }
@@ -2478,16 +2374,4 @@ async fn validate_sqlite_move_target(
         ));
     }
     Ok(())
-}
-
-/// basename glob → SQLite GLOB；转义 `[`，避免意外开启字符类语义。
-fn glob_to_sqlite_glob(glob: &str) -> String {
-    let mut out = String::with_capacity(glob.len() * 2);
-    for c in glob.chars() {
-        match c {
-            '[' => out.push_str("[[]"),
-            _ => out.push(c),
-        }
-    }
-    out
 }
