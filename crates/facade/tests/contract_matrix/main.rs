@@ -23,14 +23,16 @@ use testcontainers_modules::{
 };
 use uuid::Uuid;
 
-use crate::db_p1::{db_check_constraints_contract, db_contract};
-use crate::host_tx::host_transaction_contract;
-use crate::l1_p1::l1_contract;
-use crate::shell::shell_contract;
-use crate::storage::storage_contract;
-use crate::support::{
-    DbKind, MINIO_PORT, POSTGRES_PORT, S3_ACCESS_KEY, S3_SECRET_KEY, StorageKind,
-    create_minio_bucket, open_db, open_storage, verify_postgres_v1_upgrade,
+use crate::{
+    db_p1::{db_check_constraints_contract, db_contract},
+    host_tx::host_transaction_contract,
+    l1_p1::l1_contract,
+    shell::shell_contract,
+    storage::storage_contract,
+    support::{
+        DbKind, MINIO_PORT, POSTGRES_PORT, S3_ACCESS_KEY, S3_SECRET_KEY, StorageKind,
+        create_minio_bucket, open_db, open_storage, verify_postgres_v1_upgrade,
+    },
 };
 
 async fn run_case(

@@ -11,14 +11,18 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use bytes::Bytes;
 use holtfs_core::{
-    Actor, AdoptMode, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode,
-    GcOptions, IntegrityStatus, Limits, NewUpload, RuntimeOptions, StorageAdapter, UploadStatus, WorkspaceFs, WriteOpts,
+    Actor, AdoptMode, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, GcOptions,
+    IntegrityStatus, Limits, NewUpload, RuntimeOptions, StorageAdapter, UploadStatus, WorkspaceFs,
+    WriteOpts,
 };
 use uuid::Uuid;
 
 use crate::support::*;
 
-pub(crate) async fn send_presigned_upload(ticket: &holtfs_core::UploadTicket, body: Bytes) -> Result<()> {
+pub(crate) async fn send_presigned_upload(
+    ticket: &holtfs_core::UploadTicket,
+    body: Bytes,
+) -> Result<()> {
     let mut request = reqwest::Client::new().put(&ticket.url).body(body);
     for (name, value) in &ticket.headers {
         request = request.header(name, value);
@@ -145,7 +149,11 @@ pub(crate) async fn l1_adopt_replay_and_cas_contract(
     Ok(())
 }
 
-pub(crate) async fn l1_adopt_error_contract(fs: &WorkspaceFs, borrowed_key: &str, label: &str) -> Result<()> {
+pub(crate) async fn l1_adopt_error_contract(
+    fs: &WorkspaceFs,
+    borrowed_key: &str,
+    label: &str,
+) -> Result<()> {
     let mismatch = fs
         .adopt(
             &path("/bad-declare.bin")?,

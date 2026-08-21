@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
-use holtfs_core::{
-    Actor, ErrorCode, Limits, RuntimeOptions, WorkspaceFs, WriteOpts,
-};
+use holtfs_core::{Actor, ErrorCode, Limits, RuntimeOptions, WorkspaceFs, WriteOpts};
 use holtfs_storage::MemoryAdapter;
 use uuid::Uuid;
 
@@ -45,7 +43,11 @@ pub(crate) async fn scoped_savepoint_body(
     Ok(())
 }
 
-pub(crate) async fn host_transaction_contract(kind: DbKind, handle: &DbHandle, label: &str) -> Result<()> {
+pub(crate) async fn host_transaction_contract(
+    kind: DbKind,
+    handle: &DbHandle,
+    label: &str,
+) -> Result<()> {
     use sqlx::Connection as _;
 
     let fs = WorkspaceFs::new(

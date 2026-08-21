@@ -1,9 +1,6 @@
 //! L1 quota and limit contracts.
 
-use std::{
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, ensure};
 use bytes::Bytes;

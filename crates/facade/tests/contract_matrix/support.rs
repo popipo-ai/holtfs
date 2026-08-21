@@ -21,9 +21,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt as _;
 use holtfs_core::{
-    Actor, ByteStream, DbAdapter, ErrorCode, FsError, ObjectInfoStream, OpCtx,
-    S3Config, StorageAdapter, StorageCaps,
-    WorkspacePath,
+    Actor, ByteStream, DbAdapter, ErrorCode, FsError, ObjectInfoStream, OpCtx, S3Config,
+    StorageAdapter, StorageCaps, WorkspacePath,
 };
 use holtfs_db::{PostgresAdapter, SqliteAdapter};
 use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
@@ -372,7 +371,11 @@ pub(crate) async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle
     }
 }
 
-pub(crate) fn open_storage(kind: StorageKind, minio_endpoint: &str, case_id: Uuid) -> Result<StorageFixture> {
+pub(crate) fn open_storage(
+    kind: StorageKind,
+    minio_endpoint: &str,
+    case_id: Uuid,
+) -> Result<StorageFixture> {
     match kind {
         StorageKind::Memory => Ok(StorageFixture {
             adapter: Arc::new(MemoryAdapter::new()),
