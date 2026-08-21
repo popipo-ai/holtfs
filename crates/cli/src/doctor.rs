@@ -78,6 +78,17 @@ pub async fn diagnose(config: &FsConfig) -> DoctorReport {
     DoctorReport { checks }
 }
 
+/// Run only the storage diagnostics against an injected adapter.
+///
+/// `diagnose` builds the adapter from configuration; this entry point lets conformance
+/// tests wrap a real adapter with fault injection (e.g. corrupted reads) while keeping
+/// the exact production check sequence.
+pub async fn diagnose_storage(storage: &Arc<dyn StorageAdapter>) -> DoctorReport {
+    let mut checks = Vec::new();
+    check_storage_with(storage, &mut checks).await;
+    DoctorReport { checks }
+}
+
 /// Run all diagnostics and prepare CLI output.
 pub async fn run(config: &FsConfig) -> CommandResult {
     let report = diagnose(config).await;
@@ -292,11 +303,16 @@ async fn check_storage(config: &FsConfig, checks: &mut Vec<DoctorCheck>) {
             return;
         }
     };
+    check_storage_with(&storage, checks).await;
+}
+
+async fn check_storage_with(storage: &Arc<dyn StorageAdapter>, checks: &mut Vec<DoctorCheck>) {
+    let adapter: &dyn StorageAdapter = &**storage;
     let suffix = Uuid::new_v4();
     let source = format!("doctor/{suffix}/source");
     let copy = format!("doctor/{suffix}/copy");
     let presigned = format!("doctor/{suffix}/presigned");
-    let result = storage_round_trip(&*storage, &source, &copy).await;
+    let result = storage_round_trip(adapter, &source, &copy).await;
     match result {
         Ok(()) => checks.push(pass(
             "storage_round_trip",
@@ -305,8 +321,8 @@ async fn check_storage(config: &FsConfig, checks: &mut Vec<DoctorCheck>) {
         Err(error) => checks.push(failure("storage_round_trip", "probe", &error)),
     }
 
-    if storage.capabilities().presign_get && storage.capabilities().presign_put {
-        match presign_round_trip(&*storage, &presigned).await {
+    if adapter.capabilities().presign_get && adapter.capabilities().presign_put {
+        match presign_round_trip(adapter, &presigned).await {
             Ok(()) => checks.push(pass(
                 "storage_presign",
                 "presigned HTTP PUT and GET behavior passed",
@@ -319,7 +335,7 @@ async fn check_storage(config: &FsConfig, checks: &mut Vec<DoctorCheck>) {
             "backend declares presign unsupported; no HTTP probe is required",
         ));
     }
-    cleanup(&storage, [&source, &copy, &presigned]).await;
+    cleanup(storage, [&source, &copy, &presigned]).await;
 }
 
 async fn storage_round_trip(
