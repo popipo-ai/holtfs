@@ -86,6 +86,8 @@ All commands are resolved through `CommandRegistry`; HoltFS never looks at the h
 
 The grammar supports quoting, escaping, `;`, `&&`, `||`, `|`, and `echo`-only `>`/`>>`. It deliberately rejects command/parameter expansion, assignments, background jobs, compound syntax, arbitrary redirects, and every external command. Writes remain whole-file operations, `>>` is a checked read-concatenate-write, and `rm` is always a soft delete.
 
+`grep` matching is a substring match over whole-file content (no regex, no `LIKE` wildcards, so no ReDoS or escaping surprises), case-sensitive by default. `-i` folds case through the database's `LOWER()` on both sides: ASCII folding is byte-identical on PostgreSQL and SQLite, but Unicode case folding is **not** part of the contract — the database candidate gate folds ASCII only, while the per-line filter applies Unicode-aware folding, so a cross-case non-ASCII match surfaces only in files that also contain an ASCII-equivalent match of the pattern. Patterns are line-bound in the output: a pattern containing a newline may match a file's content yet yields no `path:line:text` hits, mirroring GNU grep's line-oriented semantics.
+
 ## When *not* to use HoltFS
 
 We'd rather lose you here than in production:
