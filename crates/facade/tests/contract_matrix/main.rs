@@ -1,0 +1,112 @@
+//! 完整 adapter 契约矩阵。
+//!
+//! 同一套 DB、storage 与 L1 行为断言跑遍
+//! db{sqlite,postgres} × storage{memory,local,s3} 六种组合。测试用
+//! testcontainers 启动固定 PostgreSQL 17 与 MinIO 镜像，因此默认忽略；CI 与本地
+//! `make test-contract` 显式运行，Docker 不可用时直接失败。
+
+mod db_p1;
+mod db_v2;
+mod host_tx;
+mod l1_limits;
+mod l1_p1;
+mod l1_p2;
+mod shell;
+mod storage;
+mod support;
+
+use anyhow::{Context as _, Result};
+use testcontainers_modules::{
+    minio::MinIO,
+    postgres::Postgres,
+    testcontainers::{ImageExt as _, runners::AsyncRunner as _},
+};
+use uuid::Uuid;
+
+use crate::db_p1::{db_check_constraints_contract, db_contract};
+use crate::host_tx::host_transaction_contract;
+use crate::l1_p1::l1_contract;
+use crate::shell::shell_contract;
+use crate::storage::storage_contract;
+use crate::support::{
+    DbKind, MINIO_PORT, POSTGRES_PORT, S3_ACCESS_KEY, S3_SECRET_KEY, StorageKind,
+    create_minio_bucket, open_db, open_storage, verify_postgres_v1_upgrade,
+};
+
+async fn run_case(
+    db_kind: DbKind,
+    storage_kind: StorageKind,
+    postgres_url: &str,
+    minio_endpoint: &str,
+) -> Result<()> {
+    let label = format!("{db_kind}+{storage_kind}");
+    let db = open_db(db_kind, postgres_url)
+        .await
+        .with_context(|| format!("{label}: provision database"))?;
+    let storage = open_storage(storage_kind, minio_endpoint, Uuid::new_v4())
+        .with_context(|| format!("{label}: provision storage"))?;
+    db_contract(&*db.adapter)
+        .await
+        .with_context(|| format!("{label}: DB contract"))?;
+    db_check_constraints_contract(db_kind, &db)
+        .await
+        .with_context(|| format!("{label}: DB CHECK constraint contract"))?;
+    storage_contract(&*storage.adapter, &label)
+        .await
+        .with_context(|| format!("{label}: storage contract"))?;
+    host_transaction_contract(db_kind, &db, &label)
+        .await
+        .with_context(|| format!("{label}: host transaction contract"))?;
+    l1_contract(db.adapter.clone(), storage.adapter.clone(), &label)
+        .await
+        .with_context(|| format!("{label}: L1 contract"))?;
+    shell_contract(db.adapter, storage.adapter.clone(), &label)
+        .await
+        .with_context(|| format!("{label}: shell contract"))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker; run `make test-contract`"]
+async fn all_six_adapter_combinations() -> Result<()> {
+    let postgres = Postgres::default()
+        .with_tag("17.6-alpine")
+        .start()
+        .await
+        .context("start PostgreSQL 17 testcontainer")?;
+    let postgres_host = postgres
+        .get_host()
+        .await
+        .context("resolve PostgreSQL testcontainer host")?;
+    let postgres_port = postgres
+        .get_host_port_ipv4(POSTGRES_PORT)
+        .await
+        .context("resolve PostgreSQL testcontainer port")?;
+    let postgres_url =
+        format!("postgres://postgres:postgres@{postgres_host}:{postgres_port}/postgres");
+    verify_postgres_v1_upgrade(&postgres_url).await?;
+
+    let minio = MinIO::default()
+        .with_env_var("MINIO_ROOT_USER", S3_ACCESS_KEY)
+        .with_env_var("MINIO_ROOT_PASSWORD", S3_SECRET_KEY)
+        .start()
+        .await
+        .context("start MinIO testcontainer")?;
+    let minio_host = minio
+        .get_host()
+        .await
+        .context("resolve MinIO testcontainer host")?;
+    let minio_port = minio
+        .get_host_port_ipv4(MINIO_PORT)
+        .await
+        .context("resolve MinIO testcontainer port")?;
+    let minio_endpoint = format!("http://{minio_host}:{minio_port}");
+    create_minio_bucket(&minio_endpoint).await?;
+
+    for db_kind in [DbKind::Sqlite, DbKind::Postgres] {
+        for storage_kind in [StorageKind::Memory, StorageKind::Local, StorageKind::S3] {
+            run_case(db_kind, storage_kind, &postgres_url, &minio_endpoint).await?;
+        }
+    }
+    Ok(())
+}
