@@ -30,7 +30,7 @@
 ## 上游现状
 
 - [UniFFI 官方文档](https://mozilla.github.io/uniffi-rs/latest/)只把 Kotlin、Swift、Python列为完整支持；Go 属于第三方 binding，因此不能把生成器的 API 直接当 HoltFS 公共 API。
-- [`uniffi-bindgen-go`](https://github.com/NordSecurity/uniffi-bindgen-go) 当前版本为 `0.x`，README 明确提示生成绑定的稳定性尚未确定；`v0.7.1+v0.31.0` 固定在 UniFFI 0.31.0，版本必须成对锁定。其 2026-04-16 release 修复过 async error propagation，也说明 async 路径仍需回归测试。
+- [`uniffi-bindgen-go`](https://github.com/NordSecurity/uniffi-bindgen-go) 当前版本为 `0.x`，README 明确提示生成绑定的稳定性尚未确定；`v0.7.1+v0.31.0` 固定在 UniFFI 0.31.0，版本必须成对锁定。实现同时固定该 tag 对应的 revision `0b7fb4ceef12021bd7f790cc516fa9133e001813`，避免 tag 漂移。其 2026-04-16 release 修复过 async error propagation，也说明 async 路径仍需回归测试。
 - [Go cgo 文档](https://pkg.go.dev/cmd/cgo)明确：使用 `import "C"` 时不能以 `CGO_ENABLED=0` 构建，交叉编译需指定目标 C 编译器；`${SRCDIR}` 可用于链接随 package 分发的预编译静态库。
 - [Rust Reference 的 linkage 章节](https://doc.rust-lang.org/reference/linkage.html)明确把 `staticlib` 定位为链接进非 Rust 应用的系统静态库；它包含 Rust 上游依赖，但外部链接方仍须补齐系统库。
 - [`cbindgen`](https://github.com/mozilla/cbindgen)可以从 Rust C API 生成头文件，但它只解决 header 同步，不消除 Rust 2024 导出符号所需的 unsafe attribute，也不提供对象、错误和 async scaffolding。

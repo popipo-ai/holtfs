@@ -2,6 +2,10 @@
 
 项目文档索引。spec（设计契约）在 [`../specs`](../specs/README.md)；本目录放 ADR、调研 memo 与其他文档。
 
+## Guides
+
+- [SDK 与发布指南](./sdk.md) — 平台兼容、安装、最小权限、事务边界、adopt/GC 与升级
+
 ## ADR（Architecture Decision Records）
 
 见 [`adr/README.md`](./adr/README.md)。
@@ -16,8 +20,10 @@
 | [0006](./adr/0006-layered-api-restricted-writes.md) | Accepted | 三层 API 与受限写操作集 |
 | [0007](./adr/0007-db-authority-external-bytes.md) | Accepted | 数据库持有权威元数据，对象存储只持有外部字节 |
 | [0008](./adr/0008-schema-contract-migration-ownership.md) | Accepted | Schema 契约独立于迁移机制 |
+| [0009](./adr/0009-native-binding-generated-unsafe-boundary.md) | Accepted | Native binding 的生成 unsafe 边界 |
 
-P0 架构决策已冻结；P1 core/db/storage 已实现。PostgreSQL 17 + MinIO testcontainers 六组合契约矩阵已全部通过，实施计划状态为 Implemented。
+P0 架构决策已冻结；P1–P4 已实现。PostgreSQL 17 + MinIO testcontainers 六组合契约矩阵、
+四语言 parity 与 native package consumer matrix 纳入 CI。
 
 ## Research
 
@@ -33,3 +39,4 @@ P0 架构决策已冻结；P1 core/db/storage 已实现。PostgreSQL 17 + MinIO 
 | [spike-object-store-presign](./research/spike-object-store-presign.md) | 2026-08-15 | PASS：object_store 0.12 presign GET/PUT 在 MinIO（7/7）与 Supabase Storage（put + presign GET/PUT）全通；R2/OSS 待凭证回归 |
 | [spike-sqlite-unique-nulls](./research/spike-sqlite-unique-nulls.md) | 2026-08-15 | PASS：SQLite 两个部分唯一索引正确模拟 `NULLS NOT DISTINCT`（含软删除排除与并发竞态），契约 D1 成立 |
 | [spike-go-sdk-ffi](./research/spike-go-sdk-ffi.md) | 2026-08-20 | PASS WITH GATES：UniFFI 私有桥 + cgo + Rust staticlib 可交付静态 Go consumer；P4 需补 Tokio runtime、context 取消、glibc/musl 矩阵与生成稳定性 gate |
+| [spike-platformatic-vfs-provider](./research/spike-platformatic-vfs-provider.md) | 2026-08-20 | DECIDED：v1 继续实现 just-bash async `IFileSystem`，不实现同时要求 sync/fd/随机写语义的 `@platformatic/vfs` provider；保留后续 async-only 标准适配 seam |

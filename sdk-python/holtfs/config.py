@@ -1,0 +1,224 @@
+"""Public configuration types and private validated transport."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import timedelta
+
+from .errors import invalid_input
+
+
+@dataclass(frozen=True, slots=True)
+class DatabaseConfig:
+    url: str
+    schema: str = "holtfs"
+    pool_size: int = 10
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryStorage:
+    kind: str = field(default="memory", init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class LocalStorage:
+    root: str
+    kind: str = field(default="local", init=False)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class S3Storage:
+    endpoint: str
+    region: str
+    bucket: str
+    access_key_id: str
+    secret_access_key: str
+    path_style: bool = True
+    prefix: str = ""
+    kind: str = field(default="s3", init=False)
+
+    def __repr__(self) -> str:
+        return (
+            "S3Storage("
+            f"endpoint={self.endpoint!r}, region={self.region!r}, bucket={self.bucket!r}, "
+            "access_key_id=<redacted>, secret_access_key=<redacted>, "
+            f"path_style={self.path_style!r}, prefix={self.prefix!r})"
+        )
+
+
+StorageConfig = MemoryStorage | LocalStorage | S3Storage
+
+
+@dataclass(frozen=True, slots=True)
+class Limits:
+    max_file_size: int = 256 * 1024 * 1024
+    max_nodes_per_workspace: int = 1_000_000
+    grep_timeout: timedelta = timedelta(seconds=30)
+    max_find_results: int = 10_000
+    max_grep_results: int = 10_000
+    max_output_bytes: int = 16 * 1024 * 1024
+    max_source_bytes: int = 64 * 1024
+    max_pipe_stages: int = 16
+    max_command_count: int = 64
+    operation_timeout: timedelta = timedelta(seconds=30)
+    staging_ttl: timedelta = timedelta(hours=1)
+    upload_ttl: timedelta = timedelta(minutes=15)
+    orphan_grace: timedelta = timedelta(hours=1)
+    gc_batch_size: int = 256
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Config:
+    database: DatabaseConfig
+    storage: StorageConfig = field(default_factory=MemoryStorage)
+    inline_threshold: int = 64 * 1024
+    limits: Limits = field(default_factory=Limits)
+    migrate: bool = False
+
+    def __repr__(self) -> str:
+        return (
+            "Config(database=DatabaseConfig(url=<redacted>, "
+            f"schema={self.database.schema!r}, pool_size={self.database.pool_size!r}), "
+            f"storage={self.storage!r}, inline_threshold={self.inline_threshold!r}, "
+            f"limits={self.limits!r}, migrate={self.migrate!r})"
+        )
+
+
+def encode_config(config: object) -> tuple[str, int]:
+    if not isinstance(config, Config):
+        raise invalid_input("configuration must be a Config instance", "sdk_config")
+    database = _database_config(config.database)
+    database_url = _nonempty_string(database.url, "database_url", "database URL must not be empty")
+    database_schema = _string(database.schema, "database_schema")
+    storage = _storage_config(config.storage)
+    limits = _limits(config.limits)
+    migrate = _boolean(config.migrate, "migrate")
+    payload: dict[str, object] = {
+        "databaseUrl": database_url,
+        "databaseSchema": database_schema,
+        "databasePoolSize": _positive_int(database.pool_size, "database_pool_size"),
+        "storageKind": storage.kind,
+        "localRoot": None,
+        "s3Endpoint": None,
+        "s3Region": None,
+        "s3Bucket": None,
+        "s3AccessKeyId": None,
+        "s3SecretAccessKey": None,
+        "s3PathStyle": True,
+        "s3Prefix": "",
+        "inlineThreshold": _positive_int(config.inline_threshold, "inline_threshold"),
+        "maxFileSize": _positive_int(limits.max_file_size, "max_file_size"),
+        "maxNodesPerWorkspace": _positive_int(limits.max_nodes_per_workspace, "max_nodes_per_workspace"),
+        "grepTimeoutNanos": _duration_nanos(limits.grep_timeout, "grep_timeout"),
+        "maxFindResults": _positive_int(limits.max_find_results, "max_find_results"),
+        "maxGrepResults": _positive_int(limits.max_grep_results, "max_grep_results"),
+        "maxOutputBytes": _positive_int(limits.max_output_bytes, "max_output_bytes"),
+        "maxSourceBytes": _positive_int(limits.max_source_bytes, "max_source_bytes"),
+        "maxPipeStages": _positive_int(limits.max_pipe_stages, "max_pipe_stages"),
+        "maxCommandCount": _positive_int(limits.max_command_count, "max_command_count"),
+        "operationTimeoutNanos": _duration_nanos(limits.operation_timeout, "operation_timeout"),
+        "stagingTtlNanos": _duration_nanos(limits.staging_ttl, "staging_ttl"),
+        "uploadTtlNanos": _duration_nanos(limits.upload_ttl, "upload_ttl"),
+        "orphanGraceNanos": _duration_nanos(limits.orphan_grace, "orphan_grace"),
+        "gcBatchSize": _positive_int(limits.gc_batch_size, "gc_batch_size"),
+        "migrate": migrate,
+    }
+    if isinstance(storage, LocalStorage):
+        payload["localRoot"] = _nonempty_string(
+            storage.root, "local_root", "local storage root must not be empty"
+        )
+    elif isinstance(storage, S3Storage):
+        required = {
+            "s3_endpoint": storage.endpoint,
+            "s3_region": storage.region,
+            "s3_bucket": storage.bucket,
+            "s3_access_key_id": storage.access_key_id,
+            "s3_secret_access_key": storage.secret_access_key,
+        }
+        validated = {
+            constraint: _nonempty_string(value, constraint, "required S3 configuration is empty")
+            for constraint, value in required.items()
+        }
+        payload.update(
+            {
+                "s3Endpoint": validated["s3_endpoint"],
+                "s3Region": validated["s3_region"],
+                "s3Bucket": validated["s3_bucket"],
+                "s3AccessKeyId": validated["s3_access_key_id"],
+                "s3SecretAccessKey": validated["s3_secret_access_key"],
+                "s3PathStyle": _boolean(storage.path_style, "s3_path_style"),
+                "s3Prefix": _string(storage.prefix, "s3_prefix"),
+            }
+        )
+    return json.dumps(payload, separators=(",", ":")), limits.max_file_size
+
+
+def duration_nanos(value: timedelta, constraint: str) -> int:
+    return _duration_nanos(value, constraint)
+
+
+def positive_int(value: int, constraint: str) -> int:
+    return _positive_int(value, constraint)
+
+
+def nonnegative_int(value: int, constraint: str) -> int:
+    return _nonnegative_int(value, constraint)
+
+
+def _nonnegative_int(value: object, constraint: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 2**63 - 1:
+        raise invalid_input(f"{constraint} must be a non-negative 63-bit integer", constraint)
+    return value
+
+
+def _positive_int(value: object, constraint: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0 or value > 2**63 - 1:
+        raise invalid_input(f"{constraint} must be a positive 63-bit integer", constraint)
+    return value
+
+
+def _duration_nanos(value: object, constraint: str) -> int:
+    if not isinstance(value, timedelta) or value <= timedelta(0):
+        raise invalid_input(f"{constraint} must be a positive timedelta", constraint)
+    nanos = (value.days * 86_400 + value.seconds) * 1_000_000_000 + value.microseconds * 1_000
+    if nanos > 2**63 - 1:
+        raise invalid_input(f"{constraint} exceeds the native duration range", constraint)
+    return nanos
+
+
+def _database_config(value: object) -> DatabaseConfig:
+    if not isinstance(value, DatabaseConfig):
+        raise invalid_input("database must be a DatabaseConfig instance", "database")
+    return value
+
+
+def _storage_config(value: object) -> StorageConfig:
+    if not isinstance(value, (MemoryStorage, LocalStorage, S3Storage)):
+        raise invalid_input("storage configuration type is unsupported", "storage")
+    return value
+
+
+def _limits(value: object) -> Limits:
+    if not isinstance(value, Limits):
+        raise invalid_input("limits must be a Limits instance", "limits")
+    return value
+
+
+def _string(value: object, constraint: str) -> str:
+    if not isinstance(value, str):
+        raise invalid_input(f"{constraint} must be a string", constraint)
+    return value
+
+
+def _nonempty_string(value: object, constraint: str, message: str) -> str:
+    text = _string(value, constraint)
+    if not text.strip():
+        raise invalid_input(message, constraint)
+    return text
+
+
+def _boolean(value: object, constraint: str) -> bool:
+    if not isinstance(value, bool):
+        raise invalid_input(f"{constraint} must be a boolean", constraint)
+    return value

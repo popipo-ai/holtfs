@@ -1,6 +1,6 @@
 # HoltFS — 设计文档
 
-> 状态：初版方案（2026-08-15）
+> 状态：Implemented（P0–P4 于 2026-08-21 完成并通过各阶段验证矩阵）
 > 仓库：git@github.com:popipo-ai/holtfs.git
 > 命名：holt（古英语「小树林」）+ fs —— 每个 workspace 是一片小树林。
 
@@ -94,7 +94,7 @@ sdk-golang/    # Go module：公开惯用 API + internal 生成绑定 + 分平�
 
 采用以下边界：
 
-1. **生成绑定只是私有机制**：`sdk-golang` 暴露独立、惯用且遵循 semver 的 Go API；生成代码放在 `internal/`，不得让 UniFFI 类型进入公共签名。UniFFI 与 `uniffi-bindgen-go` 精确成对锁定，升级必须单独评审并通过生成 diff。
+1. **生成绑定只是私有机制**：`sdk-golang` 暴露独立、惯用且遵循 semver 的 Go API；生成代码放在 `internal/`，不得让 UniFFI 类型进入公共签名。P4 精确锁定当前最新兼容对 `uniffi = 0.31.0` + `uniffi-bindgen-go v0.7.1+v0.31.0`，并固定 generator revision `0b7fb4c`；上游 UniFFI `0.32.0` 尚无对应 Go generator release，禁止混搭。升级必须单独评审并通过生成 diff。
 2. **无手写 unsafe**：Rust 2024 的手写导出符号需要 unsafe attribute，与仓库安全约束冲突；`sdk-ffi` 只使用外部宏生成 scaffolding，crate 继续 `#![forbid(unsafe_code)]`。若生成路线无法满足真实 API，后备的手写 C ABI 必须先提交新 ADR，不得在实现中静默放宽 lint。
 3. **异步由 Rust runtime 承载**：`sdk-ffi` 持有受管理的 Tokio runtime，把 facade future spawn 到该 runtime；adapter 继续全异步且不得 `block_on`。Go 公开 I/O 方法一律接收 `context.Context`，通过显式 `CancellationToken` 把取消传回 Rust，并在返回前回收 goroutine/future/opaque handle。
 4. **错误与生命周期是公开契约**：Go 暴露可由 `errors.As` 识别的 `*FsError`，无损保留 `code/message/hint/path/constraint/retryable`；跨 FFI 字节立即复制，Rust 不保留 Go pointer；`Close()` 幂等并拒绝新调用，panic 必须在 scaffolding 边界转成结构化 `internal` 错误。
@@ -103,6 +103,12 @@ sdk-golang/    # Go module：公开惯用 API + internal 生成绑定 + 分平�
 7. **consumer adapter 不跨语言复用**：`sdk-golang` 不能接收 Go `pgxpool.Pool`、HTTP 数据 client 或原生对象存储 client；Rust adapters 使用自己的最小权限 PostgreSQL URL 与 S3-compatible 配置。目标 endpoint 必须以真实凭证跑契约代表流程，不能把“协议兼容”当成验证完成。
 
 P4 全量实现前先做真实 facade 竖切：SQLite + memory 的 `open → mkdir → write bytes → read → structured error → shell exec → close`，同时覆盖超时取消；通过 `go test -race`、无 goroutine/handle 泄漏、真实 PG + 目标 S3-compatible endpoint 代表流程、glibc/musl 双构建和生成可复现检查后，才扩展到完整 L0/L1/L2 surface。原生 Go 重写因复制领域语义被拒绝；HTTP/sidecar 仍留后续版本评估。
+
+### 4.2 P4 SDK 共同边界
+
+P4 的规定性任务分解与验证矩阵分别见 [`0007-p4-sdk-release-impl-plan`](./0007-p4-sdk-release-impl-plan.md) 和 [`0008-p4-sdk-release-verification-plan`](./0008-p4-sdk-release-verification-plan.md)。Go/Node/Python 共用 `open → mkdir → write/read → structured error → close` parity contract，扩全后覆盖完整 L1；生成 DTO、native handle 与 bridge 类型永不进入公开 API。
+
+Node 使用 napi-rs 的异步 facade 与 just-bash `3.4.1` `IFileSystem` adapter，Rust L2 不跨 FFI。根据 [`spike-platformatic-vfs-provider`](../../docs/research/spike-platformatic-vfs-provider.md)，v1 不实现 `@platformatic/vfs` provider：其 sync/fd/随机写契约与 adapter 全异步、受限写语义冲突。Python 使用 PyO3 + asyncio bridge，只发布 async client，不用隐藏 `block_on` 提供同步 convenience API。三语言都必须无损映射 `FsError` 六字段、支持显式取消与幂等 close，并在释放 native handle 前等待 active future 收敛。
 
 ## 5. Schema 契约与迁移分层
 
@@ -443,14 +449,14 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 
 **DB 权限最小化**（§2 硬约束 6 的直接红利）：HoltFS 承诺只读写 `holtfs` schema，因此宿主可以给它一个**仅授予该 schema 权限**的 DB 角色，对业务表零授权。这把「让 agent 碰生产库」从信任问题降级为权限问题——即便 L2 shell 被 prompt injection 攻破，可触及的边界也止于 workspace 文件树。安全模型文档必须给出该角色的 SQL 模板，`doctor` 应能检出被授予了超额权限的连接并告警。
 
-**文档**：mdBook 站（quickstart 主打「Supabase + R2 五分钟」、三层 API 参考、shell 命令参考、安全模型：最小权限 DB 角色 + 最小权限 IAM 模板/只读视图/软删除语义、ADR 集）。
+**文档**：仓库内版本化文档（quickstart、三层 API、shell 命令、安全模型、SDK/发布指南与 ADR 集）是 0.1 的发布源；静态站与公共 package registry 上线是 release-channel 运维动作，不作为代码实现完成的前提，也不得在渠道真正可用前写成已发布。
 
 ## 11. 测试与发布
 
 - **Adapter 契约测试**：同一套行为测试套件参数化跑遍 db{sqlite, pg(testcontainers)} × storage{memory, local, s3(MinIO)} 组合
 - core/shell 单测（memory 后端，零依赖 CI）
 - SDK parity tests：同一组 `open → mkdir → write/read → structured error → shell exec → close` 行为用例跑 Rust/Node/Python/Go；Go 额外跑 `go test -race`、取消/并发 close/handle 泄漏测试
-- 发布流水线：GitHub Actions → cargo-dist（CLI 预编译）、napi 预编译 npm 包（@holtfs/sdk）、PyPI maturin wheels（holtfs）、Go module + 带 checksum/SBOM 的 glibc/musl native assets、docs.rs + mdBook Pages；生成 Go binding 后必须 `git diff --exit-code`
+- 发布流水线：GitHub Actions 构建 CLI tarball、napi npm package、maturin abi3 wheels/sdist、带 native staticlib 的 Go glibc/musl archives；release 附 SHA-256、SPDX SBOM、license inventory 与 provenance。生成 Go binding 后必须零 diff。公共 registry/Pages 发布必须在对应 channel 实际配置后单独启用，0.1 不虚构可用性。
 
 ## 12. 分期实施
 
@@ -460,7 +466,7 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 | P1 ✅ | core + db(sqlite+pg) + storage(memory/local/最小 s3) + L0/L1 + op log + 六组合契约测试套件 | 可跑通的 Rust API |
 | P2 ✅ | schema v2 + staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + facade/config + CLI migrate/doctor/demo | 可运维的 Rust API + 单二进制基础 |
 | P3 ✅ | shell L2（含命令注册表）+ 错误 JSON + `holtfs sh` + shell demo 场景 | shell 可用 |
-| P4 | sdk-node + sdk-python + **sdk-golang（§4.1：先竖切 gate，再扩全 API）** + 发布流水线 + 文档站 | OSS 首发 |
+| P4 ✅ | sdk-node + sdk-python + **sdk-golang（§4.1：先竖切 gate，再扩全 API）** + 可验证发布制品 + SDK/安全文档；实施/验证 SSOT 为 0007/0008 | OSS 首发 |
 | P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、审批事件接口、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
 
 ## 13. 验证方式
@@ -470,7 +476,8 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 3. `holtfs doctor` 对真实 Supabase + R2 通过
 4. 端到端：`holtfs sh` 与 SDK 双通道完成「mkdir→write→grep→mv→rm→restore→undo」全流程
 5. `sdk-golang` 在 Linux x86-64 glibc/musl 双矩阵通过 `go test -race`；musl 静态产物可在 `scratch` 运行，取消与并发 `Close()` 后无 goroutine/handle 泄漏
-6. 宿主侧 demo agent 用 shell 工具完成一次真实任务（读 workspace 上下文 → 产出文件 → 可被 grep 检索）
+6. Node just-bash adapter 与 Python asyncio SDK 跑同一 parity fixture；取消、并发 close、owned bytes 与错误六字段在各自 runtime 下无泄漏
+7. 宿主侧 demo agent 用 shell 工具完成一次真实任务（读 workspace 上下文 → 产出文件 → 可被 grep 检索）
 
 ## 14. 开放问题
 
@@ -478,7 +485,7 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 - **存量对象 adopt（P2 已实现）**：按 key 登记 borrowed external revision，不搬字节并永不由 HoltFS GC；`Verify` 流式计算 hash/size，`Declare` 用 HEAD 校验 size 且显式标记 `integrity=declared`。`content/` / `staging/` 为 managed 保留前缀，禁止 adopt，避免所有权歧义。
 - SDK 的第三层事务语义在真实宿主上的体感：staging 可补偿两步提交（§7）在 P4 落地后回访，确认 saga 模式对 Node/Python/Go 用户是否够用，或需要在 SDK 侧补一层 helper（不得违反 §2 硬约束 6）
 - ~~shell 层复用策略~~：两个 spike 已通过，结论已由 [ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md) 以 `Accepted` 状态固化（Rust 侧 `brush-parser`，Node 侧 just-bash `IFileSystem`）。
-- **VFS 接口标准化站位**（**归 P4**，sdk-node 排期前定论）：`@cloudflare/dofs` 已发布 VFS 抽象与 `@platformatic/vfs` provider。若 Node 侧 VFS 接口形成事实标准，sdk-node 是否应实现该 provider 接口，把生态站位从"竞争"改为"实现"。→ `spike-platformatic-vfs-provider.md`
+- ~~VFS 接口标准化站位~~：P4 已完成 [`spike-platformatic-vfs-provider`](../../docs/research/spike-platformatic-vfs-provider.md)。结论是 v1 实现 just-bash async `IFileSystem`，不实现要求 sync/fd/随机写的 `@platformatic/vfs` provider；保留上游出现 async-only 子契约后的重新评估 seam。
 - `holtfs.workspaces` 便利表是否默认启用（或纯外部管理 workspace_id）
 - GitHub org 命名空间：npm scope 用 `@holtfs`（npm 上 `holtfs` 未验证，holt 已验证可用；发布前确认）
 - BYO-schema 用户的契约验证体验：`doctor` 在 P2 落地后回访，确认 conformance 报告是否足以支撑自行 provision

@@ -1,0 +1,2 @@
+sdk-golang/internal/bindings/* linguist-generated=true
+sdk-golang/internal/bindings/holtfs_ffi.h whitespace=-blank-at-eol

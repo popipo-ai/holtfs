@@ -1,0 +1,216 @@
+//go:build linux && amd64 && cgo
+
+package holtfs
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// NodeKind is the stable file-tree node discriminator.
+type NodeKind string
+
+const (
+	NodeFile      NodeKind = "file"
+	NodeDirectory NodeKind = "directory"
+)
+
+// Storage is the committed content representation.
+type Storage string
+
+const (
+	StorageInline   Storage = "inline"
+	StorageExternal Storage = "external"
+)
+
+// IntegrityStatus describes how a content digest was established.
+type IntegrityStatus string
+
+const (
+	IntegrityVerified IntegrityStatus = "verified"
+	IntegrityDeclared IntegrityStatus = "declared"
+)
+
+// ContentOwnership controls whether orphan collection may remove an object.
+type ContentOwnership string
+
+const (
+	OwnershipManaged  ContentOwnership = "managed"
+	OwnershipBorrowed ContentOwnership = "borrowed"
+)
+
+// Node is stable file-tree metadata. File contents are fetched separately with Read.
+type Node struct {
+	ID                string     `json:"id"`
+	WorkspaceID       string     `json:"workspace_id"`
+	ParentID          *string    `json:"parent_id"`
+	Name              string     `json:"name"`
+	Kind              NodeKind   `json:"kind"`
+	CurrentRevisionID *string    `json:"current_revision_id"`
+	DeletedAt         *time.Time `json:"deleted_at"`
+	CreatedAt         time.Time  `json:"created_at"`
+	ModifiedAt        time.Time  `json:"modified_at"`
+}
+
+// RevisionContent is either inline UTF-8 text or an external object key.
+type RevisionContent struct {
+	Storage    Storage `json:"storage"`
+	Text       string  `json:"text,omitempty"`
+	ContentKey string  `json:"content_key,omitempty"`
+}
+
+// Revision is an immutable committed content version.
+type Revision struct {
+	ID               string           `json:"id"`
+	NodeID           string           `json:"node_id"`
+	BaseRevisionID   *string          `json:"base_revision_id"`
+	Content          RevisionContent  `json:"content"`
+	ContentHash      string           `json:"content_hash"`
+	SizeBytes        int64            `json:"size_bytes"`
+	MimeType         string           `json:"mime_type"`
+	IntegrityStatus  IntegrityStatus  `json:"integrity_status"`
+	ContentOwnership ContentOwnership `json:"content_ownership"`
+	Status           string           `json:"status"`
+	Actor            *string          `json:"actor"`
+	CreatedAt        time.Time        `json:"created_at"`
+}
+
+// NodeEntry is one list or find result without file content.
+type NodeEntry struct {
+	Node Node   `json:"node"`
+	Path string `json:"path"`
+}
+
+// GrepHit is a one-based line match.
+type GrepHit struct {
+	Node       Node   `json:"node"`
+	Path       string `json:"path"`
+	LineNumber uint64 `json:"line_number"`
+	Line       string `json:"line"`
+}
+
+// NodeStat combines node identity with current revision metadata.
+type NodeStat struct {
+	Node              Node              `json:"node"`
+	Path              string            `json:"path"`
+	SizeBytes         int64             `json:"size_bytes"`
+	MimeType          string            `json:"mime_type"`
+	CurrentRevisionID *string           `json:"current_revision_id"`
+	IntegrityStatus   *IntegrityStatus  `json:"integrity_status"`
+	ContentOwnership  *ContentOwnership `json:"content_ownership"`
+}
+
+// OpEntry is one append-only audit record.
+type OpEntry struct {
+	LogID          string          `json:"log_id"`
+	WorkspaceID    string          `json:"workspace_id"`
+	NodeID         *string         `json:"node_id"`
+	Operation      string          `json:"op"`
+	Actor          *string         `json:"actor"`
+	IdempotencyKey *string         `json:"idempotency_key"`
+	FromRevisionID *string         `json:"from_revision_id"`
+	ToRevisionID   *string         `json:"to_revision_id"`
+	Detail         json.RawMessage `json:"detail"`
+	CreatedAt      time.Time       `json:"created_at"`
+}
+
+// Actor is the persisted creator identity contained in lifecycle snapshots.
+type Actor struct {
+	ID string `json:"id"`
+}
+
+// StagedRevision is the immutable revision request stored outside the visible tree.
+type StagedRevision struct {
+	BaseRevisionID   *string          `json:"base_revision_id"`
+	Content          RevisionContent  `json:"content"`
+	ContentHash      string           `json:"content_hash"`
+	SizeBytes        int64            `json:"size_bytes"`
+	MimeType         string           `json:"mime_type"`
+	IntegrityStatus  IntegrityStatus  `json:"integrity_status"`
+	ContentOwnership ContentOwnership `json:"content_ownership"`
+	Status           string           `json:"status"`
+	Operation        string           `json:"operation"`
+}
+
+// StagedOperation is one restricted operation awaiting atomic commit.
+type StagedOperation struct {
+	Kind        string          `json:"op"`
+	Path        string          `json:"path,omitempty"`
+	Source      string          `json:"source,omitempty"`
+	Destination string          `json:"destination,omitempty"`
+	Parents     bool            `json:"parents,omitempty"`
+	Recursive   bool            `json:"recursive,omitempty"`
+	Revision    *StagedRevision `json:"revision,omitempty"`
+}
+
+// StagedOpRecord is one persisted operation in a staging session.
+type StagedOpRecord struct {
+	OperationID        string          `json:"op_id"`
+	SessionID          string          `json:"session_id"`
+	Ordinal            uint64          `json:"ordinal"`
+	Operation          StagedOperation `json:"operation"`
+	ContentKey         *string         `json:"content_key"`
+	RequestFingerprint string          `json:"request_fingerprint"`
+	CreatedAt          time.Time       `json:"created_at"`
+}
+
+// StagedOpResult is the committed result of one staged operation.
+type StagedOpResult struct {
+	OperationID   string  `json:"op_id"`
+	Ordinal       uint64  `json:"ordinal"`
+	NodeID        *string `json:"node_id"`
+	RevisionID    *string `json:"revision_id"`
+	AffectedNodes uint64  `json:"affected_nodes"`
+}
+
+// StagedCommit is the replayable atomic staging result.
+type StagedCommit struct {
+	SessionID   string           `json:"session_id"`
+	Operations  []StagedOpResult `json:"operations"`
+	CommittedAt time.Time        `json:"committed_at"`
+}
+
+// StagingSessionInfo is a persisted session snapshot.
+type StagingSessionInfo struct {
+	ID                 string        `json:"id"`
+	WorkspaceID        string        `json:"workspace_id"`
+	Status             string        `json:"status"`
+	Actor              *Actor        `json:"actor"`
+	IdempotencyKey     *string       `json:"idempotency_key"`
+	RequestFingerprint string        `json:"request_fingerprint"`
+	ExpiresAt          time.Time     `json:"expires_at"`
+	Result             *StagedCommit `json:"result"`
+	CreatedAt          time.Time     `json:"created_at"`
+	FinalizedAt        *time.Time    `json:"finalized_at"`
+}
+
+// UploadTicket authorizes one direct object upload before FinalizeUpload.
+type UploadTicket struct {
+	UploadID  string            `json:"upload_id"`
+	URL       string            `json:"url"`
+	Headers   map[string]string `json:"headers"`
+	ExpiresAt time.Time         `json:"expires_at"`
+}
+
+// GcFailure records one object deletion error while collection continues.
+type GcFailure struct {
+	Key   string  `json:"key"`
+	Error FsError `json:"error"`
+}
+
+// GcReport is the exact result of an orphan collection pass.
+type GcReport struct {
+	ScannedObjects   uint64      `json:"scanned_objects"`
+	EligibleObjects  uint64      `json:"eligible_objects"`
+	ProtectedObjects uint64      `json:"protected_objects"`
+	DeletedKeys      []string    `json:"deleted_keys"`
+	WouldDeleteKeys  []string    `json:"would_delete_keys"`
+	Failures         []GcFailure `json:"failures"`
+}
+
+// GcOptions controls one bounded orphan scan.
+type GcOptions struct {
+	GracePeriod time.Duration
+	BatchSize   uint64
+	DryRun      bool
+}

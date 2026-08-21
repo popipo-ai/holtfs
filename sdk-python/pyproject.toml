@@ -1,0 +1,44 @@
+[build-system]
+requires = ["maturin==1.14.1"]
+build-backend = "maturin"
+
+[project]
+name = "holtfs"
+version = "0.1.0"
+description = "Async Python SDK for the HoltFS agent workspace filesystem"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+authors = [{ name = "HoltFS contributors" }]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/popipo-ai/holtfs"
+Repository = "https://github.com/popipo-ai/holtfs"
+Issues = "https://github.com/popipo-ai/holtfs/issues"
+
+[dependency-groups]
+dev = ["pyright==1.1.411"]
+
+[tool.pyright]
+pythonVersion = "3.10"
+typeCheckingMode = "strict"
+include = ["holtfs", "tests"]
+
+[tool.maturin]
+manifest-path = "../crates/sdk-python/Cargo.toml"
+python-source = "."
+module-name = "holtfs._native"
+bindings = "pyo3"
+compatibility = "manylinux_2_28"
+strip = true

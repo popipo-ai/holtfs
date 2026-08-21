@@ -18,12 +18,14 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 
 | Spec | Type | Status | Description |
 |------|------|--------|-------------|
-| [feat/0001-holtfs-design](./feat/0001-holtfs-design.md) | Design | Draft | HoltFS 总体设计（anchor spec）：定位与差异化论证（库型三护城河）、三层 API、adapter、schema 契约分层、数据模型与业务集成契约、四语言 SDK、三层事务能力、分期实施 |
+| [feat/0001-holtfs-design](./feat/0001-holtfs-design.md) | Design | Implemented | HoltFS 总体设计（anchor spec）：定位与差异化论证（库型三护城河）、三层 API、adapter、schema 契约分层、数据模型与业务集成契约、四语言 SDK、三层事务能力、分期实施 |
 | [feat/0002-p1-core-impl-plan](./feat/0002-p1-core-impl-plan.md) | Impl-plan | Implemented | P1 实施计划：core 类型/错误体系 → schema 迁移 → db 双方言 → storage memory/local/最小 s3 → L0/L1 + op log → 六组合契约测试矩阵，含退出判据 |
 | [feat/0003-p2-staging-cli-impl-plan](./feat/0003-p2-staging-cli-impl-plan.md) | Impl-plan | Implemented | P2 实施计划：schema v2 → staging/直传/adopt/GC → limits/facade/config → migrate/doctor/demo → 六组合收口 |
 | [feat/0004-p2-verification-plan](./feat/0004-p2-verification-plan.md) | Verification-plan | Implemented | P2 验证矩阵：升级、状态机失败窗口、对象一致性、adopt/GC、CLI 与真实 PG17+MinIO 可用性 |
 | [feat/0005-p3-shell-impl-plan](./feat/0005-p3-shell-impl-plan.md) | Impl-plan | Implemented | P3 实施计划：shell limits → brush AST 拒绝边界 → CommandRegistry/执行器 → 18 个内建命令 → `holtfs sh` 与全矩阵收口 |
 | [feat/0006-p3-shell-verification-plan](./feat/0006-p3-shell-verification-plan.md) | Verification-plan | Implemented | P3 验证矩阵：parser 安全边界、registry/pipeline、命令行为、CLI/PTY 与六组合可用性 |
+| [feat/0007-p4-sdk-release-impl-plan](./feat/0007-p4-sdk-release-impl-plan.md) | Impl-plan | Implemented | P4 实施计划：Go UniFFI vertical gate → 完整 Go API → Node napi/just-bash → Python PyO3 → 多语言发布制品 |
+| [feat/0008-p4-sdk-release-verification-plan](./feat/0008-p4-sdk-release-verification-plan.md) | Verification-plan | Implemented | P4 验证矩阵：跨语言 parity、FFI 内存/取消/close、Go glibc/musl、Node/Python 包与供应链 |
 
 ### schema/
 
@@ -42,4 +44,6 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 6. `feat/0004-p2-verification-plan.md` — P2 验证矩阵
 7. `feat/0005-p3-shell-impl-plan.md` — P3 实施计划
 8. `feat/0006-p3-shell-verification-plan.md` — P3 验证矩阵
-9. 后续 impl-plan / verification-plan 按序号阅读
+9. `feat/0007-p4-sdk-release-impl-plan.md` — P4 三语言 SDK 与发布实施计划
+10. `feat/0008-p4-sdk-release-verification-plan.md` — P4 parity、生命周期与发布验证矩阵
+11. 后续 impl-plan / verification-plan 按序号阅读

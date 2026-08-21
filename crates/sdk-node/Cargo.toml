@@ -1,0 +1,25 @@
+[package]
+name = "holtfs-sdk-node"
+description = "Private napi-rs mechanism for the HoltFS Node SDK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+holtfs-sdk-ffi = { path = "../sdk-ffi", default-features = false }
+napi.workspace = true
+napi-derive.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+napi-build = "=2.4.1"

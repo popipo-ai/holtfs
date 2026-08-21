@@ -97,7 +97,7 @@ Two complementary disciplines. **Safety** is about Rust's memory and concurrency
 
 ### Rust Safety
 
-- **No `unsafe`**: `#![forbid(unsafe_code)]` at the crate root of every holtfs crate. If a dependency genuinely requires it, isolate behind a thin safe wrapper, document every safety invariant.
+- **No handwritten `unsafe`**: `#![forbid(unsafe_code)]` at every HoltFS crate root. The sole exception is the isolated `holtfs-sdk-node` Node-API mechanism crate: napi-rs expands registration glue containing `unsafe fn` plus a local allow, so [ADR-0009](docs/adr/0009-native-binding-generated-unsafe-boundary.md) requires `#![deny(unsafe_code)]` there. This permits only the upstream macro expansion to lower the lint; repository source remains mechanically forbidden from containing handwritten `unsafe`, C ABI exports, or symbol attributes.
 - **No panics on external input**: `unwrap()`, `expect()`, `[]` indexing, `unreachable!()`, `todo!()`, `panic!()` reachable from user data is a DoS vector. Use `?`, `.get()`, `try_into()`, explicit `match`.
 - **Checked arithmetic on external values**: Use `checked_*`/`saturating_*` explicitly when arithmetic touches user input (e.g. size_bytes, range reads).
 

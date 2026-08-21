@@ -73,3 +73,12 @@ rustyline = { version = "=18.0.1", default-features = false }
 
 # Restricted shell parser (P3; exact pin keeps the exhaustively matched AST stable)
 brush-parser = { version = "=0.4.0", default-features = false }
+
+# P4 SDK boundary (exact UniFFI pair is matched by uniffi-bindgen-go v0.7.1+v0.31.0)
+uniffi = { version = "=0.31.0", default-features = false }
+tokio-util = { version = "=0.7.19", default-features = false, features = ["rt"] }
+dashmap = "=6.2.1"
+napi = { version = "=3.12.1", default-features = false, features = ["napi8", "tokio_rt"] }
+napi-derive = { version = "=3.6.3", default-features = false, features = ["type-def"] }
+pyo3 = { version = "=0.29.2", default-features = false, features = ["abi3-py310", "extension-module"] }
+pyo3-async-runtimes = { version = "=0.29.0", default-features = false, features = ["tokio-runtime"] }

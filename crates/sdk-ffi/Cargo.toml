@@ -1,0 +1,34 @@
+[package]
+name = "holtfs-sdk-ffi"
+description = "Private UniFFI bridge for the HoltFS Go SDK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+default = ["uniffi-bindings"]
+uniffi-bindings = ["dep:uniffi"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+dashmap.workspace = true
+holtfs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+typed-builder.workspace = true
+uniffi = { workspace = true, optional = true }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
