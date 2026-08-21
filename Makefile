@@ -4,6 +4,9 @@ CARGO_ZIGBUILD_VERSION := 0.23.0
 ZIG_VERSION := 0.16.0
 SDK_GO_TOOL_ROOT := $(CURDIR)/target/sdk-tools/uniffi-bindgen-go/$(UNIFFI_GO_REV)
 SDK_GO_BINDGEN := $(SDK_GO_TOOL_ROOT)/bin/uniffi-bindgen-go
+# 与锁定 revision 对应的预编译生成器（仓库 tools release 资产，SHA256 固定）。
+SDK_GO_BINDGEN_RELEASE := tools-uniffi-bindgen-go-0b7fb4c
+SDK_GO_BINDGEN_SHA256 := ad8fea85e22b40f830fde6cb29c502ff76092d6e6af5181b69bc719a8339e8bb
 SDK_CARGO_ZIGBUILD_ROOT := $(CURDIR)/target/sdk-tools/cargo-zigbuild/$(CARGO_ZIGBUILD_VERSION)
 SDK_CARGO_ZIGBUILD := $(SDK_CARGO_ZIGBUILD_ROOT)/bin/cargo-zigbuild
 SDK_GO_LIBRARY := $(CURDIR)/target/debug/libholtfs_sdk_ffi.a
@@ -76,17 +79,31 @@ release: prepare-release
 	@cargo release push --execute
 
 $(SDK_GO_BINDGEN):
-	@mkdir -p "$(SDK_GO_TOOL_ROOT)"
-	@# CI 冷装曾在 release 编译期反复被 SIGTERM；该工具是一次性代码生成器，
-	@# debug 构建大幅缩短编译时间并降低峰值内存，生成结果完全相同。
-	@# git-fetch-with-cli：绕开 libgit2 内联克隆 uniffi-rs 大仓库的问题。
-	@# 本地按 file target 幂等；CI 在 Dockerfile.glibc-test 容器内执行本规则。
-	@# 关闭 debuginfo：全量调试符号的 debug 链接在受限 runner 上同样会触发 OOM。
-	@CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_BUILD_JOBS=2 \
-		CARGO_PROFILE_DEBUG_DEBUG=0 CARGO_PROFILE_DEBUG_STRIP=debuginfo \
-		cargo install --locked --debug --root "$(SDK_GO_TOOL_ROOT)" \
-		--git https://github.com/NordSecurity/uniffi-bindgen-go.git \
-		--rev "$(UNIFFI_GO_REV)" uniffi-bindgen-go
+	@mkdir -p "$(dir $(SDK_GO_BINDGEN))"
+	@# 优先下载与锁定 revision 对应的预编译生成器（私有仓库资产，经 gh 认证；
+	@# SHA256 固定）：CI runner（2C/8G）多次在源码编译期被 SIGTERM，本地复现
+	@# 同约束容器 3.5 分钟即可完成，确认为 runner 基础设施问题。生成物完整性
+	@# 的真正锚点是 sdk-go-check-generated 的零 diff 再生成门禁；需要审计式
+	@# 重建时设 SDK_GO_BINDGEN_FROM_SOURCE=1 强制源码安装。
+	@if [ -z "$(SDK_GO_BINDGEN_FROM_SOURCE)" ] && command -v gh >/dev/null && \
+		gh release download "$(SDK_GO_BINDGEN_RELEASE)" --repo popipo-ai/holtfs \
+			--pattern uniffi-bindgen-go-linux-amd64 \
+			--dir "$(dir $(SDK_GO_BINDGEN))" --clobber 2>/dev/null; then \
+		mv "$(dir $(SDK_GO_BINDGEN))/uniffi-bindgen-go-linux-amd64" "$(SDK_GO_BINDGEN)"; \
+		actual="$$({ sha256sum "$(SDK_GO_BINDGEN)" 2>/dev/null \
+			|| shasum -a 256 "$(SDK_GO_BINDGEN)"; } | awk '{print $$1}')"; \
+		if [ "$$actual" != "$(SDK_GO_BINDGEN_SHA256)" ]; then \
+			echo "uniffi-bindgen-go checksum mismatch: $$actual" >&2; \
+			rm -f "$(SDK_GO_BINDGEN)"; exit 1; \
+		fi; \
+		chmod +x "$(SDK_GO_BINDGEN)"; \
+	else \
+		CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_BUILD_JOBS=2 \
+			CARGO_PROFILE_DEBUG_DEBUG=0 CARGO_PROFILE_DEBUG_STRIP=debuginfo \
+			cargo install --locked --debug --root "$(SDK_GO_TOOL_ROOT)" \
+			--git https://github.com/NordSecurity/uniffi-bindgen-go.git \
+			--rev "$(UNIFFI_GO_REV)" uniffi-bindgen-go; \
+	fi
 
 sdk-go-generate: $(SDK_GO_BINDGEN)
 	@cargo build -p holtfs-sdk-ffi --locked
@@ -130,10 +147,6 @@ sdk-go-native-dev:
 test-sdk-go: sdk-go-generate sdk-go-native-dev
 	@cd sdk-golang && go vet ./...
 	@cd sdk-golang && go test -race ./...
-
-test-sdk-go-docker:
-	@docker build --file sdk-golang/Dockerfile.glibc-test \
-		--tag holtfs-sdk-go-glibc-test:local .
 
 test-sdk-go-musl:
 	@docker build --file sdk-golang/Dockerfile.musl-test --target smoke \
@@ -420,4 +433,4 @@ test-package-sdk: package-sdk
 		 /tmp/venv/bin/pip install --no-index --find-links=/packages holtfs==$(SDK_VERSION) >/dev/null && \
 		 /tmp/venv/bin/python /package_smoke.py'
 
-.PHONY: build check test test-contract fmt fmt-check clippy clippy-strict doc audit deny typos run changelog prepare-release release sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev test-sdk-go test-sdk-go-docker test-sdk-go-musl test-sdk-go-contract sdk-node-install sdk-node-build test-sdk-node sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk sdk-version-check sdk-package-reset package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk sdk-artifact-audit test-package-sdk
+.PHONY: build check test test-contract fmt fmt-check clippy clippy-strict doc audit deny typos run changelog prepare-release release sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev test-sdk-go test-sdk-go-musl test-sdk-go-contract sdk-node-install sdk-node-build test-sdk-node sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk sdk-version-check sdk-package-reset package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk sdk-artifact-audit test-package-sdk
