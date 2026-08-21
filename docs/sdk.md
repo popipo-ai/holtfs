@@ -1,0 +1,94 @@
+# SDK 与发布指南
+
+HoltFS 0.1 的 Rust facade 是唯一领域语义实现。Go、Node.js 和 Python SDK 只负责惯用 API、
+类型映射、取消与 native 生命周期；revision、CAS、staging、审计、adopt、GC 和 shell 语义均不在
+语言 wrapper 中重写。
+
+## 支持矩阵
+
+| Surface | 版本/平台 | 交付物 | 运行时下载 |
+|---|---|---|---|
+| Rust facade / CLI | Rust 1.95.0，Linux x86-64 glibc | Git tag 源码；CLI tar.gz | 无 |
+| Go | Go 1.23–1.25，Linux x86-64，`CGO_ENABLED=1` | glibc / musl tar.gz，内含 staticlib | 无 |
+| Node.js | Node 20.18.1、22、24，Linux x86-64，glibc ≥ 2.30 | npm `.tgz`，内含 Node-API addon | 无 |
+| Python | CPython 3.10–3.14，Linux x86-64 glibc / musl | abi3 manylinux / musllinux wheel；sdist | 无 |
+
+未列出的 OS、CPU 或 libc 不是 0.1 支持目标。Go 的非 Linux/amd64、关闭 cgo，以及错误的 libc
+选择会在编译期失败；Node package metadata 也只声明实际构建过的 target。当前流水线生成 GitHub
+Release 制品，不声称这些包已经发布到公共 npm、PyPI 或 Go module proxy。
+
+各语言的可运行 quickstart 与 API 约定见：
+
+- [Go SDK](../sdk-golang/README.md)
+- [Node.js SDK](../sdk-node/README.md)
+- [Python SDK](../sdk-python/README.md)
+
+## 安装发布制品
+
+每个 tag release 都包含 CLI、Go glibc/musl archives、Node package、Python wheels/sdist、
+`ARTIFACTS.tsv`（压缩/归档体积与文件类型）、`SHA256SUMS`、SPDX JSON SBOM、第三方许可证清单和 GitHub artifact attestation。各语言包本身也包含 Apache-2.0/MIT license。下载后先执行：
+
+```sh
+sha256sum --check SHA256SUMS
+```
+
+Go archive 本身是一个带目标 staticlib 的 module tree；选择与运行环境匹配的 libc archive。musl
+consumer 还要加 `-tags holtfs_musl`。Node 可对 `.tgz` 执行 `npm install ./holtfs-sdk-<version>.tgz`；
+Python 可对匹配平台的 wheel 执行 `python -m pip install ./holtfs-<version>-*.whl`。安装后不会联网
+获取 native library。
+
+同一 tag 的同名 asset 不允许覆盖；release workflow 的重跑遇到已存在 asset 会失败。若渠道发布失败，撤销 latest/channel 指针，但保留已经生成的 release、checksum 与 attestation 供审计，再以新版本修复。
+创建 release tag 前先运行 `make prepare-release`，由 git-cliff 把对应版本写入 `CHANGELOG.md`；打包门禁同时校验 tag、Cargo、npm、Python metadata 与 changelog 标题一致。
+
+## 配置与迁移角色
+
+生产环境把 DDL 与 runtime 分离。migration role 运行 `holtfs migrate up`；SDK runtime 使用
+`migrate=false`，启动时只读校验 schema contract version。PostgreSQL runtime role 的授权边界可以
+收窄到 HoltFS 自有 schema：
+
+```sql
+GRANT CONNECT ON DATABASE app_database TO holtfs_runtime;
+GRANT USAGE ON SCHEMA holtfs TO holtfs_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA holtfs TO holtfs_runtime;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA holtfs TO holtfs_runtime;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE holtfs_migrator IN SCHEMA holtfs
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO holtfs_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE holtfs_migrator IN SCHEMA holtfs
+  GRANT USAGE, SELECT ON SEQUENCES TO holtfs_runtime;
+```
+
+不要给 runtime role 其他业务 schema 的权限。S3-compatible 凭证同样应只允许配置的 bucket/prefix
+执行读、写、列举和删除；presign GET/PUT 仍受该身份权限约束。SQLite 场景用文件权限隔离数据库和
+local storage root。
+
+## 事务能力
+
+| 能力 | Rust in-process | Go / Node.js / Python |
+|---|---|---|
+| 单个 HoltFS op 原子性 | 支持 | 支持 |
+| 多个 HoltFS op 原子提交 | staging | staging |
+| 与宿主业务表共用同一 DB transaction | `OpCtx.tx` | 不跨 FFI |
+
+外部 SDK 无法把宿主 driver 的连接交给 Rust sqlx。需要“业务提交后再发布一组文件”时，先创建
+staging session；业务事务成功后 commit，失败时 abort，残留对象由 lease/grace/GC 规则收敛。
+这是可补偿 saga，不是跨连接原子事务。
+
+## Browser upload、adopt 与 GC
+
+Browser upload 只适用于支持 presign PUT 的 S3-compatible backend：声明 hash、size、mime 申请
+ticket，上传到 staging key，再调用 finalize；memory/local 会稳定返回 `unsupported`。
+
+`adopt` 用于登记已经存在的 caller-owned object。`Verify` 流式校验 hash/size，`Declare` 只核对
+size 并保留 declared integrity 标记。adopt 内容是 borrowed ownership，HoltFS GC 永不删除；
+`content/` 与 `staging/` 是 managed 保留前缀，不能 adopt。`gc_orphans` 只扫描这两个保留前缀，
+并受 grace period、lease、staging/upload 状态和 DB live reference 保护。
+
+## 兼容与升级
+
+0.1 的 Cargo、npm、Python 与 release tag 使用同一 semver。Go UniFFI binding/header/native archive
+必须来自同一 release；生成代码在初始化时校验 UniFFI contract version 和逐方法 checksum。SDK
+升级时不要混用旧 native asset，并先运行 `holtfs migrate status`；runtime 接受 schema contract
+version 大于或等于其最低版本，但永不自行执行 DDL。
+
+0.1 的自动化 S3-compatible qualification endpoint 是 PostgreSQL 17 + MinIO 组合；部署到其他托管实现前，应以目标环境的最小权限凭证重跑等价的 write/read、presign GET/PUT、finalize、adopt 与 GC 流程。

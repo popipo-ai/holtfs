@@ -2,7 +2,7 @@
 
 **Embedded workspace filesystem for agents** — the workspace file tree as a first-class citizen in *your own* database.
 
-> ⚠️ **Early stage — P3 implemented.** The Rust API now includes schema v2, staging, browser upload finalization, adoption/GC, configuration, migrations, diagnostics, the restricted shell, and an interactive CLI. P4 language SDKs, release automation, and production hardening are still pending, so this is not production-ready.
+> ⚠️ **Early stage — P4 implemented.** The Rust API, restricted shell/CLI, Go, Node.js, and Python SDKs, native package matrix, and release provenance pipeline are implemented. The project remains alpha and should be validated against your target PostgreSQL/S3-compatible deployment before production use.
 
 ## What is this
 
@@ -37,6 +37,15 @@ Three structural capabilities that mount-based platforms (S3 Files, `@cloudflare
 3. **No sandbox required** — HoltFS runs inside your application process (`sandbox in agent`, not `agent in sandbox`); safety comes from never executing code, enforced by your DB's permission system
 
 Platform-independent: Supabase + R2, self-hosted PG + MinIO, or local SQLite + in-memory storage all work.
+
+## Language SDKs
+
+- [Go](sdk-golang/README.md): Go 1.23–1.25, Linux x86-64 glibc/musl, cgo, context cancellation, static native asset
+- [Node.js](sdk-node/README.md): Node 20.18.1–24, Linux x86-64 with glibc ≥ 2.30, Promise API and restricted just-bash adapter
+- [Python](sdk-python/README.md): CPython 3.10–3.14 abi3, manylinux/musllinux, asyncio API
+
+The [SDK and release guide](docs/sdk.md) records the exact compatibility matrix, artifact installation,
+least-privilege configuration, transaction boundary, browser upload, adopt/GC, and upgrade rules.
 
 ## Try it
 
@@ -85,15 +94,16 @@ We'd rather lose you here than in production:
 - You're already all-in on AWS with data in S3 and no need for transactional co-location with a business DB
 - Single-tenant, local-first agent with modest file needs
 
-Current limits are intentional: memory and local storage do not issue browser-facing presigned URLs; direct browser upload requires S3-compatible storage. HoltFS does not mount a filesystem, execute user code, provide full POSIX semantics, or silently fall back to a host shell. P4 language SDKs are not available yet.
+Current limits are intentional: memory and local storage do not issue browser-facing presigned URLs; direct browser upload requires S3-compatible storage. HoltFS does not mount a filesystem, execute user code, provide full POSIX semantics, or silently fall back to a host shell. External language SDKs do not share a transaction with a host-language database driver; use staging as the documented compensating workflow.
 
 ## Status & docs
 
-- **Current milestone**: P0–P3 complete; the Rust API, restricted shell, and CLI pass zero-dependency tests plus the PostgreSQL 17 + MinIO six-combination and real-endpoint contracts
+- **Current milestone**: P0–P4 complete; Rust, Go, Node.js, and Python surfaces share the versioned SDK parity contract, and release packages pass clean-consumer tests
 - **Design spec**: [specs/feat/0001-holtfs-design.md](specs/feat/0001-holtfs-design.md) — positioning, architecture, data model, phased plan
 - **P1 implementation plan**: [specs/feat/0002-p1-core-impl-plan.md](specs/feat/0002-p1-core-impl-plan.md) — implemented deliverables and exit gates
 - **P2 implementation and verification**: [specs/feat/0003-p2-staging-cli-impl-plan.md](specs/feat/0003-p2-staging-cli-impl-plan.md), [specs/feat/0004-p2-verification-plan.md](specs/feat/0004-p2-verification-plan.md)
 - **P3 shell implementation and verification**: [specs/feat/0005-p3-shell-impl-plan.md](specs/feat/0005-p3-shell-impl-plan.md), [specs/feat/0006-p3-shell-verification-plan.md](specs/feat/0006-p3-shell-verification-plan.md)
+- **P4 SDK implementation and verification**: [specs/feat/0007-p4-sdk-release-impl-plan.md](specs/feat/0007-p4-sdk-release-impl-plan.md), [specs/feat/0008-p4-sdk-release-verification-plan.md](specs/feat/0008-p4-sdk-release-verification-plan.md)
 - **ADRs**: [docs/adr/](docs/adr/README.md) — why a library not a mount, why direct use not sync, table ownership boundary
 - **Research**: [docs/research/](docs/index.md#research) — competitive landscape survey and design spikes
 - **Specs index**: [specs/README.md](specs/README.md)

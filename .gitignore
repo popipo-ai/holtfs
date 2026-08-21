@@ -8,6 +8,14 @@
 !/.cargo/audit.toml
 /node_modules
 /dist
+/sdk-node/node_modules/
+/sdk-node/dist/
+/sdk-node/*.node
+/sdk-node/index.d.ts
+/sdk-python/holtfs/*.so
+/sdk-python/LICENSE-APACHE
+/sdk-python/LICENSE-MIT
+/sdk-golang/internal/native/
 *.tsbuildinfo
 
 # Python (sdk-python, P4)

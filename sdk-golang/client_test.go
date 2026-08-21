@@ -1,0 +1,302 @@
+//go:build linux && amd64 && cgo
+
+package holtfs
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type sdkContractFixture struct {
+	Version           uint32   `json:"version"`
+	WorkspaceID       string   `json:"workspace_id"`
+	Actor             string   `json:"actor"`
+	Directory         string   `json:"directory"`
+	File              string   `json:"file"`
+	MissingPath       string   `json:"missing_path"`
+	InvalidPaths      []string `json:"invalid_paths"`
+	ContentBytes      []byte   `json:"content_bytes"`
+	MimeType          string   `json:"mime_type"`
+	ShellSource       string   `json:"shell_source"`
+	NotFoundCode      string   `json:"not_found_code"`
+	UnsupportedCode   string   `json:"unsupported_code"`
+	InvalidInputCode  string   `json:"invalid_input_code"`
+	InvalidPathCode   string   `json:"invalid_path_code"`
+	UploadPath        string   `json:"upload_path"`
+	BorrowedPath      string   `json:"borrowed_path"`
+	BorrowedKey       string   `json:"borrowed_key"`
+	BorrowedContent   []byte   `json:"borrowed_content_bytes"`
+	ReservedAdoptPath string   `json:"reserved_adopt_path"`
+	ReservedAdoptKey  string   `json:"reserved_adopt_key"`
+	OrphanKey         string   `json:"orphan_key"`
+	OrphanContent     []byte   `json:"orphan_content_bytes"`
+}
+
+func TestVerticalFacade(t *testing.T) {
+	fixture := loadSDKContractFixture(t)
+	client := openTestClient(t)
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	})
+
+	ctx := context.Background()
+	if _, err := client.Mkdir(ctx, fixture.Directory, true); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	written := bytes.Clone(fixture.ContentBytes)
+	if _, err := client.Write(ctx, fixture.File, written, WriteOptions{
+		MimeType:       fixture.MimeType,
+		IdempotencyKey: "go-vertical-write",
+	}); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	written[0] = 'X'
+
+	content, err := client.Read(ctx, fixture.File)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	want := fixture.ContentBytes
+	if !bytes.Equal(content.Data, want) {
+		t.Fatalf("read bytes = %v, want %v", content.Data, want)
+	}
+	if content.MimeType != fixture.MimeType || content.Inline {
+		t.Fatalf("read metadata = mime %q inline %t", content.MimeType, content.Inline)
+	}
+	content.Data[0] = 'Y'
+	again, err := client.Read(ctx, fixture.File)
+	if err != nil {
+		t.Fatalf("read owned copy: %v", err)
+	}
+	if !bytes.Equal(again.Data, want) {
+		t.Fatalf("mutating returned bytes changed stored content: %v", again.Data)
+	}
+
+	shell, err := client.Exec(ctx, fixture.ShellSource)
+	if err != nil {
+		t.Fatalf("shell exec: %v", err)
+	}
+	if shell.Status != 0 || shell.Stderr != "" || !bytes.Equal(shell.Stdout, want) {
+		t.Fatalf("shell result = status %d stdout %v stderr %q", shell.Status, shell.Stdout, shell.Stderr)
+	}
+}
+
+func TestStructuredErrorAndLifecycle(t *testing.T) {
+	fixture := loadSDKContractFixture(t)
+	client := openTestClient(t)
+
+	_, err := client.Read(context.Background(), fixture.MissingPath)
+	var failure *FsError
+	if !errors.As(err, &failure) {
+		t.Fatalf("read error type = %T, want *FsError", err)
+	}
+	if failure.Code != fixture.NotFoundCode || failure.Message == "" || failure.Hint == nil || failure.Path == nil {
+		t.Fatalf("incomplete structured error: %#v", failure)
+	}
+	if *failure.Path != fixture.MissingPath || failure.Retryable {
+		t.Fatalf("unexpected structured error fields: %#v", failure)
+	}
+	for _, invalidPath := range fixture.InvalidPaths {
+		_, err = client.Mkdir(context.Background(), invalidPath, true)
+		if !isCode(err, fixture.InvalidPathCode) {
+			t.Fatalf("invalid path %q error = %v, want %s", invalidPath, err, fixture.InvalidPathCode)
+		}
+	}
+
+	if err := client.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	if _, err := client.Mkdir(context.Background(), "/after-close", true); !errors.Is(err, ErrClosed) {
+		t.Fatalf("post-close error = %v, want ErrClosed", err)
+	}
+}
+
+func TestOpenPropagatesBridgeFailure(t *testing.T) {
+	databasePath := filepath.ToSlash(filepath.Join(t.TempDir(), "unprovisioned.db"))
+	client, err := Open(context.Background(), Config{
+		Database: DatabaseConfig{URL: "sqlite://" + databasePath + "?mode=rwc"},
+		Storage:  StorageConfig{Kind: StorageMemory},
+		Migrate:  false,
+	}, loadSDKContractFixture(t).WorkspaceID, "agent:go/open-failure")
+	if client != nil {
+		t.Fatal("failed open returned a client")
+	}
+	var failure *FsError
+	if !errors.As(err, &failure) || failure.Code != "schema_missing" {
+		t.Fatalf("open error = %#v, want structured schema_missing", err)
+	}
+}
+
+func TestPreCancelledContextDoesNotStartWork(t *testing.T) {
+	client := openTestClient(t)
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.Mkdir(ctx, "/cancelled", true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled mkdir error = %v", err)
+	}
+	_, err := client.Read(context.Background(), "/cancelled")
+	var failure *FsError
+	if !errors.As(err, &failure) || failure.Code != "not_found" {
+		t.Fatalf("cancelled operation created a directory: %v", err)
+	}
+}
+
+func TestCancellationWaitsForForeignCallSettlement(t *testing.T) {
+	ctx, cancelContext := context.WithCancel(context.Background())
+	resultChannel := make(chan operationResult[struct{}], 1)
+	var cancelCalled atomic.Bool
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		resultChannel <- operationResult[struct{}]{value: struct{}{}}
+	}()
+	cancelContext()
+	started := time.Now()
+	_, err := awaitOperation(ctx, resultChannel, func() { cancelCalled.Store(true) })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled operation error = %v", err)
+	}
+	if !cancelCalled.Load() {
+		t.Fatal("cancellation was not forwarded to the foreign call")
+	}
+	if elapsed := time.Since(started); elapsed < 40*time.Millisecond {
+		t.Fatalf("operation returned before foreign settlement: %s", elapsed)
+	}
+}
+
+func TestForeignPanicAbandonsOperationBeforeClose(t *testing.T) {
+	client := openTestClient(t)
+	_, err := runOperation(context.Background(), client, func(uint64) struct{} {
+		panic("test-only generated call panic")
+	})
+	if !isCode(err, "internal") {
+		t.Fatalf("foreign panic error = %v, want structured internal", err)
+	}
+	closed := make(chan error, 1)
+	go func() {
+		closed <- client.Close()
+	}()
+	select {
+	case closeErr := <-closed:
+		if closeErr != nil {
+			t.Fatalf("close after foreign panic: %v", closeErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("close waited on an abandoned foreign operation")
+	}
+}
+
+func TestConcurrentCloseIsIdempotent(t *testing.T) {
+	client := openTestClient(t)
+	const callers = 16
+	errorsByCaller := make(chan error, callers)
+	var wait sync.WaitGroup
+	wait.Add(callers)
+	for range callers {
+		go func() {
+			defer wait.Done()
+			errorsByCaller <- client.Close()
+		}()
+	}
+	wait.Wait()
+	close(errorsByCaller)
+	for err := range errorsByCaller {
+		if err != nil {
+			t.Fatalf("concurrent close: %v", err)
+		}
+	}
+}
+
+func TestConfigurationDiagnosticsRedactSecrets(t *testing.T) {
+	database := DatabaseConfig{
+		URL:      "postgres://user:database-secret@localhost/db",
+		Schema:   "holtfs",
+		PoolSize: 3,
+	}
+	s3 := S3Config{
+		Endpoint:        "https://storage.invalid",
+		Region:          "test",
+		Bucket:          "bucket",
+		AccessKeyID:     "access",
+		SecretAccessKey: "storage-secret",
+		PathStyle:       true,
+	}
+	secrets := [][]byte{
+		[]byte("database-secret"),
+		[]byte("access"),
+		[]byte("storage-secret"),
+	}
+	for label, rendered := range map[string]string{
+		"database": fmt.Sprintf("%#v", database),
+		"s3":       fmt.Sprintf("%#v", s3),
+	} {
+		for _, secret := range secrets {
+			if bytes.Contains([]byte(rendered), secret) {
+				t.Fatalf("%s diagnostics leaked a credential: %s", label, rendered)
+			}
+		}
+	}
+}
+
+func openTestClient(t *testing.T) *Client {
+	t.Helper()
+	fixture := loadSDKContractFixture(t)
+	databasePath := filepath.ToSlash(filepath.Join(t.TempDir(), "holtfs.db"))
+	client, err := Open(context.Background(), Config{
+		Database: DatabaseConfig{
+			URL:      "sqlite://" + databasePath + "?mode=rwc",
+			PoolSize: 2,
+		},
+		Storage: StorageConfig{Kind: StorageMemory},
+		Migrate: true,
+	}, fixture.WorkspaceID, fixture.Actor)
+	if err != nil {
+		t.Fatalf("open client: %v", err)
+	}
+	return client
+}
+
+func loadSDKContractFixture(t *testing.T) sdkContractFixture {
+	t.Helper()
+	var data []byte
+	var readError error
+	for _, candidate := range []string{
+		"../sdk-contract/fixture-v1.json",
+		"sdk-contract/fixture-v1.json",
+	} {
+		data, readError = os.ReadFile(candidate)
+		if readError == nil {
+			break
+		}
+	}
+	if readError != nil {
+		t.Fatalf("read shared SDK contract fixture: %v", readError)
+	}
+	var fixture sdkContractFixture
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatalf("decode shared SDK contract fixture: %v", err)
+	}
+	if fixture.Version != 1 {
+		t.Fatalf("SDK contract fixture version = %d, want 1", fixture.Version)
+	}
+	return fixture
+}

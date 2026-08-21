@@ -1,0 +1,66 @@
+FROM rust:1.95-alpine@sha256:606fd313a0f49743ee2a7bd49a0914bab7deedb12791f3a846a34a4711db7ed2 AS builder
+
+RUN apk add --no-cache file gcc git go make musl-dev perl pkgconf
+
+WORKDIR /source
+COPY . .
+
+ENV RUSTFLAGS="--remap-path-prefix=/source=. --remap-path-prefix=/usr/local/cargo=. --remap-path-prefix=/usr/local/rustup=."
+
+RUN cargo build -p holtfs-sdk-ffi --release --locked
+RUN mkdir -p /out/tmp sdk-golang/internal/native/linux_amd64_musl && \
+    cp target/release/libholtfs_sdk_ffi.a \
+      sdk-golang/internal/native/linux_amd64_musl/libholtfs_sdk_ffi.a && \
+    cd sdk-golang && \
+    CGO_ENABLED=1 \
+    go test -race -tags holtfs_musl ./...
+RUN cd sdk-golang && \
+    CGO_ENABLED=1 \
+    go test -c -tags holtfs_musl,netgo,osusergo \
+      -ldflags '-linkmode external -extldflags -static' \
+      -o /out/holtfs-sdk-go.test . && \
+    file /out/holtfs-sdk-go.test | grep 'statically linked'
+
+FROM scratch AS smoke
+
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /out/tmp /tmp
+COPY --from=builder /out/holtfs-sdk-go.test /holtfs-sdk-go.test
+COPY sdk-contract/fixture-v1.json /sdk-contract/fixture-v1.json
+
+ENTRYPOINT ["/holtfs-sdk-go.test", "-test.run", "TestVerticalFacade|TestStructuredErrorAndLifecycle|TestConcurrentCloseIsIdempotent", "-test.v"]
+
+FROM builder AS contract-builder
+
+RUN cd sdk-golang && \
+    CGO_ENABLED=1 \
+    go test -c -tags contract,holtfs_musl,netgo,osusergo \
+      -ldflags '-linkmode external -extldflags -static' \
+      -o /out/holtfs-sdk-go-contract.test . && \
+    file /out/holtfs-sdk-go-contract.test | grep 'statically linked'
+
+FROM scratch AS contract
+
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /out/tmp /tmp
+COPY --from=contract-builder /out/holtfs-sdk-go-contract.test /holtfs-sdk-go-contract.test
+
+ENTRYPOINT ["/holtfs-sdk-go-contract.test", "-test.run", "TestExternalPostgresAndS3Contract", "-test.v"]
+
+FROM builder AS package-builder
+
+RUN package_root="$(mktemp -d)" && \
+    stage="$package_root/holtfs-sdk-go-0.1.0" && \
+    mkdir -p "$stage" && \
+    tar -C sdk-golang --exclude='./internal/native/linux_amd64_glibc' -cf - . | \
+      tar -C "$stage" -xf - && \
+    mkdir -p "$stage/sdk-contract" && \
+    cp sdk-contract/fixture-v1.json sdk-contract/README.md "$stage/sdk-contract/" && \
+    cp LICENSE-APACHE LICENSE-MIT "$stage/" && \
+    tar -C "$package_root" -czf \
+      /out/holtfs-sdk-go-0.1.0-linux-amd64-musl.tar.gz \
+      holtfs-sdk-go-0.1.0
+
+FROM scratch AS package
+
+COPY --from=package-builder /out/holtfs-sdk-go-0.1.0-linux-amd64-musl.tar.gz /

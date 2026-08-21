@@ -50,5 +50,6 @@
 | [0006](./0006-layered-api-restricted-writes.md) | Accepted | 三层 API 与受限写操作集 |
 | [0007](./0007-db-authority-external-bytes.md) | Accepted | 数据库持有权威元数据，对象存储只持有外部字节 |
 | [0008](./0008-schema-contract-migration-ownership.md) | Accepted | Schema 契约独立于迁移机制 |
+| [0009](./0009-native-binding-generated-unsafe-boundary.md) | Accepted | Native binding 的生成 unsafe 边界 |
 
 P0 架构决策已全部冻结；后续推翻既有决定时必须新增 ADR，并把旧 ADR 标记为 `Superseded`。

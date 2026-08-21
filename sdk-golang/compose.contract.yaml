@@ -1,0 +1,64 @@
+name: holtfs-sdk-go-contract
+
+services:
+  postgres:
+    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+    environment:
+      POSTGRES_PASSWORD: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 1s
+      timeout: 5s
+      retries: 30
+
+  minio:
+    image: minio/minio:RELEASE.2025-02-28T09-55-16Z@sha256:a929054ae025fa7997857cd0e2a2e3029238e31ad89877326dc032f4c1a14259
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+
+  create-bucket:
+    image: minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727
+    depends_on:
+      minio:
+        condition: service_started
+    environment:
+      NO_PROXY: minio,postgres,127.0.0.1,localhost
+      no_proxy: minio,postgres,127.0.0.1,localhost
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        attempt=0
+        until mc alias set contract http://minio:9000 minioadmin minioadmin; do
+          attempt=$$((attempt + 1))
+          if [ "$$attempt" -ge 60 ]; then
+            echo "MinIO did not become ready within 60 seconds" >&2
+            exit 1
+          fi
+          sleep 1
+        done
+        mc mb --ignore-existing contract/holtfs-sdk-go-contract
+        printf 'borrowed object fixture\n' | mc pipe contract/holtfs-sdk-go-contract/borrowed/fixture.txt
+        printf 'orphan object fixture\n' | mc pipe contract/holtfs-sdk-go-contract/content/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+  test:
+    build:
+      context: ..
+      dockerfile: sdk-golang/Dockerfile.musl-test
+      target: contract
+    depends_on:
+      postgres:
+        condition: service_healthy
+      create-bucket:
+        condition: service_completed_successfully
+    environment:
+      NO_PROXY: minio,postgres,127.0.0.1,localhost
+      no_proxy: minio,postgres,127.0.0.1,localhost
+      HOLTFS_TEST_DATABASE_URL: postgres://postgres:postgres@postgres:5432/postgres
+      HOLTFS_TEST_S3_ENDPOINT: http://minio:9000
+      HOLTFS_TEST_S3_REGION: us-east-1
+      HOLTFS_TEST_S3_BUCKET: holtfs-sdk-go-contract
+      HOLTFS_TEST_S3_ACCESS_KEY_ID: minioadmin
+      HOLTFS_TEST_S3_SECRET_ACCESS_KEY: minioadmin

@@ -1,0 +1,9 @@
+FROM ghcr.io/pyo3/maturin:v1.14.1-musllinux@sha256:914778fa188869eaa259c19bc6576acd77446818b5bb8c14db8a172b58fec1a2
+
+# The upstream image is Alpine 3.12 with GCC 9.3, which aws-lc-sys rejects due
+# to GCC PR 95189. Alpine's Clang toolchain is not affected by that compiler bug.
+RUN apk add --no-cache clang
+
+ENV CC=clang
+ENV CXX=clang++
+ENV RUSTFLAGS="--remap-path-prefix=/io=. --remap-path-prefix=/root=."

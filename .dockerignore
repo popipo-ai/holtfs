@@ -1,0 +1,11 @@
+.git
+target
+node_modules
+**/node_modules
+dist
+**/dist
+.venv
+**/.venv
+sdk-golang/internal/native
+*.egg-info
+*.pyc

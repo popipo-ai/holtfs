@@ -1,0 +1,63 @@
+{
+  "name": "@holtfs/sdk",
+  "version": "0.1.0",
+  "description": "Node.js SDK for the HoltFS agent workspace filesystem",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/popipo-ai/holtfs.git",
+    "directory": "sdk-node"
+  },
+  "homepage": "https://github.com/popipo-ai/holtfs#readme",
+  "bugs": "https://github.com/popipo-ai/holtfs/issues",
+  "type": "commonjs",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "holtfs-sdk-node.*.node",
+    "README.md",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=20.18.1"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "scripts": {
+    "build:native": "napi build --platform --release --strip --target x86_64-unknown-linux-gnu --cross-compile --manifest-path ../crates/sdk-node/Cargo.toml --output-dir . --no-js && strip --strip-unneeded holtfs-sdk-node.linux-x64-gnu.node",
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "npm run build:native && npm run build:ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.js"
+  },
+  "napi": {
+    "binaryName": "holtfs-sdk-node",
+    "targets": [
+      "x86_64-unknown-linux-gnu"
+    ]
+  },
+  "dependencies": {
+    "just-bash": "3.4.1"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "3.8.6",
+    "@types/node": "26.2.0",
+    "typescript": "7.0.2"
+  }
+}
