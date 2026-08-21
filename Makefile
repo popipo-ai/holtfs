@@ -80,7 +80,7 @@ $(SDK_GO_BINDGEN):
 	@# CI 冷装曾在 release 编译期反复被 SIGTERM；该工具是一次性代码生成器，
 	@# debug 构建大幅缩短编译时间并降低峰值内存，生成结果完全相同。
 	@# git-fetch-with-cli：绕开 libgit2 内联克隆 uniffi-rs 大仓库的问题。
-	@# 安装结果由 CI 的 actions/cache 按 revision 持久化，只需成功一次。
+	@# 本地按 file target 幂等；CI 在 Dockerfile.glibc-test 容器内执行本规则。
 	@CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_BUILD_JOBS=2 \
 		cargo install --locked --debug --root "$(SDK_GO_TOOL_ROOT)" \
 		--git https://github.com/NordSecurity/uniffi-bindgen-go.git \
@@ -128,6 +128,10 @@ sdk-go-native-dev:
 test-sdk-go: sdk-go-generate sdk-go-native-dev
 	@cd sdk-golang && go vet ./...
 	@cd sdk-golang && go test -race ./...
+
+test-sdk-go-docker:
+	@docker build --file sdk-golang/Dockerfile.glibc-test \
+		--tag holtfs-sdk-go-glibc-test:local .
 
 test-sdk-go-musl:
 	@docker build --file sdk-golang/Dockerfile.musl-test --target smoke \
@@ -414,4 +418,4 @@ test-package-sdk: package-sdk
 		 /tmp/venv/bin/pip install --no-index --find-links=/packages holtfs==$(SDK_VERSION) >/dev/null && \
 		 /tmp/venv/bin/python /package_smoke.py'
 
-.PHONY: build check test test-contract fmt fmt-check clippy clippy-strict doc audit deny typos run changelog prepare-release release sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev test-sdk-go test-sdk-go-musl test-sdk-go-contract sdk-node-install sdk-node-build test-sdk-node sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk sdk-version-check sdk-package-reset package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk sdk-artifact-audit test-package-sdk
+.PHONY: build check test test-contract fmt fmt-check clippy clippy-strict doc audit deny typos run changelog prepare-release release sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev test-sdk-go test-sdk-go-docker test-sdk-go-musl test-sdk-go-contract sdk-node-install sdk-node-build test-sdk-node sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk sdk-version-check sdk-package-reset package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk sdk-artifact-audit test-package-sdk

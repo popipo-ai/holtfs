@@ -105,26 +105,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
-        with:
-          toolchain: 1.95.0
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
-        with:
-          go-version-file: sdk-golang/go.mod
-          cache-dependency-path: sdk-golang/go.mod
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-      # rust-cache 只在默认分支保存，PR run 永远冷装 uniffi-bindgen-go（约 10-12
-      # 分钟），是本 job 的主要时长来源；按锁定的 generator revision 单独缓存。
-      - name: Resolve pinned generator revision
-        id: go-gen
-        run: echo "rev=$(sed -n 's/^UNIFFI_GO_REV := //p' Makefile)" >> "$GITHUB_OUTPUT"
-      - name: Cache uniffi-bindgen-go install
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/sdk-tools
-          save-always: true
-          key: uniffi-bindgen-go-${{ steps.go-gen.outputs.rev }}
-      - run: make sdk-go-check-generated test-sdk-go
+      # 宿主 runner 上冷装 uniffi-bindgen-go 反复被 SIGTERM（4 次尝试：
+      # release/debug × 有界并发 × git-fetch-with-cli 均在 10-14 分钟被杀）；
+      # 与 musl/contract 两个稳定 job 一样移入 Docker 执行。
+      - run: make test-sdk-go-docker
 
   sdk-go-musl:
     name: Go SDK (musl static scratch)
