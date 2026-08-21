@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holtfs_core::{
-    DbAdapter, DbReadCtx, ErrorCode, NewRevision, NewUpload, NodeKind,
-    ObjectLease, OpFilter, OpKind, RevisionContent, RevisionStatus, StagedOp, StagingStatus, UploadStatus,
+    DbAdapter, DbReadCtx, ErrorCode, NewRevision, NewUpload, NodeKind, ObjectLease, OpFilter,
+    OpKind, RevisionContent, RevisionStatus, StagedOp, StagingStatus, UploadStatus,
 };
 use uuid::Uuid;
 
@@ -29,7 +29,11 @@ pub(crate) fn managed_external_revision(
     )
 }
 
-pub(crate) async fn create_managed_reference(db: &dyn DbAdapter, workspace: Uuid, hash: &str) -> Result<()> {
+pub(crate) async fn create_managed_reference(
+    db: &dyn DbAdapter,
+    workspace: Uuid,
+    hash: &str,
+) -> Result<()> {
     db.create_node(
         workspace,
         None,
@@ -84,7 +88,10 @@ pub(crate) async fn append_staged_lifecycle(db: &dyn DbAdapter, session: Uuid) -
     Ok(())
 }
 
-pub(crate) async fn append_idempotent_staged_mkdir(db: &dyn DbAdapter, session_id: Uuid) -> Result<()> {
+pub(crate) async fn append_idempotent_staged_mkdir(
+    db: &dyn DbAdapter,
+    session_id: Uuid,
+) -> Result<()> {
     let mkdir_id = Uuid::new_v4();
     let mkdir = StagedOp::Mkdir {
         path: path("/staged")?,

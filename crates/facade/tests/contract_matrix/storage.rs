@@ -7,9 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
 use futures::TryStreamExt as _;
-use holtfs_core::{
-    ErrorCode, StorageAdapter,
-};
+use holtfs_core::{ErrorCode, StorageAdapter};
 use uuid::Uuid;
 
 use crate::support::*;

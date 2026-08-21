@@ -1,9 +1,6 @@
 //! L1 P1 inline/version/external/search contracts and orchestrator.
 
-use std::{
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
@@ -12,10 +9,7 @@ use holtfs_core::{
 };
 use uuid::Uuid;
 
-use crate::support::*;
-
-use crate::l1_limits::l1_limits_contract;
-use crate::l1_p2::l1_p2_contract;
+use crate::{l1_limits::l1_limits_contract, l1_p2::l1_p2_contract, support::*};
 
 pub(crate) async fn l1_inline_contract(fs: &WorkspaceFs, label: &str) -> Result<Uuid> {
     fs.mkdir(&path("/notes")?, false)
@@ -70,7 +64,11 @@ pub(crate) async fn l1_inline_contract(fs: &WorkspaceFs, label: &str) -> Result<
     Ok(first_revision)
 }
 
-pub(crate) async fn l1_version_contract(fs: &WorkspaceFs, label: &str, first_revision: Uuid) -> Result<()> {
+pub(crate) async fn l1_version_contract(
+    fs: &WorkspaceFs,
+    label: &str,
+    first_revision: Uuid,
+) -> Result<()> {
     fs.write(
         &path("/notes/inline.md")?,
         Bytes::from_static(b"changed matrix"),
@@ -217,7 +215,6 @@ pub(crate) async fn l1_error_contract(fs: &WorkspaceFs, label: &str) -> Result<(
     );
     Ok(())
 }
-
 
 pub(crate) async fn l1_contract(
     db: Arc<dyn DbAdapter>,

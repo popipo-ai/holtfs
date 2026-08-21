@@ -28,7 +28,11 @@ pub(crate) async fn shell_success(shell: &Shell, source: &str, label: &str) -> R
     Ok(execution.stdout)
 }
 
-pub(crate) async fn shell_read_contract(shell: &Shell, fs: &WorkspaceFs, label: &str) -> Result<Uuid> {
+pub(crate) async fn shell_read_contract(
+    shell: &Shell,
+    fs: &WorkspaceFs,
+    label: &str,
+) -> Result<Uuid> {
     shell_success(shell, "mkdir -p -- /shell/sub", label).await?;
     shell_success(shell, "echo alpha > /shell/a.txt", label).await?;
     let initial_revision = fs

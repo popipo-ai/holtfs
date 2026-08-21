@@ -1,20 +1,16 @@
 //! P1 database namespace, revision, search, move, and concurrency contracts.
 
-use std::{
-    num::NonZeroU64,
-    str::FromStr as _,
-};
+use std::{num::NonZeroU64, str::FromStr as _};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holtfs_core::{
-    ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, IntegrityStatus, NewRevision, NodeKind, OpFilter, RevisionContent, RevisionStatus,
+    ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, IntegrityStatus, NewRevision, NodeKind,
+    OpFilter, RevisionContent, RevisionStatus,
 };
 use sqlx::ConnectOptions as _;
 use uuid::Uuid;
 
-use crate::support::*;
-
-use crate::db_v2::db_v2_state_machine_contract;
+use crate::{db_v2::db_v2_state_machine_contract, support::*};
 
 #[derive(Debug)]
 pub(crate) struct DbFixture {
@@ -348,7 +344,10 @@ pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture
     Ok(())
 }
 
-pub(crate) async fn db_search_and_log_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> Result<()> {
+pub(crate) async fn db_search_and_log_contract(
+    db: &dyn DbAdapter,
+    fixture: &DbFixture,
+) -> Result<()> {
     let found = db
         .find(
             fixture.workspace,
@@ -432,7 +431,10 @@ pub(crate) async fn db_search_and_log_contract(db: &dyn DbAdapter, fixture: &DbF
 
 // move/delete/restore 的状态转换共用一个 fixture，顺序本身就是被测契约。
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn db_move_and_delete_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> Result<()> {
+pub(crate) async fn db_move_and_delete_contract(
+    db: &dyn DbAdapter,
+    fixture: &DbFixture,
+) -> Result<()> {
     let archive = db
         .create_node(
             fixture.workspace,
