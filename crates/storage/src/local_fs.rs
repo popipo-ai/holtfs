@@ -21,6 +21,16 @@ use crate::{bounded_read_range, validate_mime_type, validate_object_key, validat
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
+/// 错误消息中的路径渲染为「相对内容根目录的逻辑路径」，绝不把宿主绝对路径
+/// 写进 agent 面向的错误文本。
+fn logical_display(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(relative) if !relative.as_os_str().is_empty() => relative.display().to_string(),
+        Ok(_) => ".".to_string(),
+        Err(_) => "<outside local root>".to_string(),
+    }
+}
+
 struct LocalListState {
     root: PathBuf,
     prefix: String,
@@ -49,7 +59,7 @@ async fn reject_symlink_path(root: &Path, path: &Path) -> Result<(), FsError> {
                     ErrorCode::InvalidPath,
                     format!(
                         "symbolic links are not allowed in local object paths: {}",
-                        current.display()
+                        logical_display(root, &current)
                     ),
                 ));
             }
@@ -58,7 +68,7 @@ async fn reject_symlink_path(root: &Path, path: &Path) -> Result<(), FsError> {
             Err(error) => {
                 return Err(FsError::new(
                     ErrorCode::Backend,
-                    format!("inspect {}: {error}", current.display()),
+                    format!("inspect {}: {error}", logical_display(root, &current)),
                 ));
             }
         }
@@ -82,7 +92,10 @@ async fn local_info_from_entry(
     let metadata = tokio::fs::symlink_metadata(&path).await.map_err(|error| {
         FsError::new(
             ErrorCode::Backend,
-            format!("inspect local object {}: {error}", path.display()),
+            format!(
+                "inspect local object {}: {error}",
+                logical_display(&state.root, &path)
+            ),
         )
     })?;
     if metadata.file_type().is_symlink() {
@@ -90,7 +103,7 @@ async fn local_info_from_entry(
             ErrorCode::InvalidPath,
             format!(
                 "symbolic links are not allowed in local object paths: {}",
-                path.display()
+                logical_display(&state.root, &path)
             ),
         ));
     }
@@ -125,7 +138,10 @@ async fn local_info_from_entry(
         .map_err(|error| {
             FsError::new(
                 ErrorCode::Backend,
-                format!("read last-modified for {}: {error}", path.display()),
+                format!(
+                    "read last-modified for {}: {error}",
+                    logical_display(&state.root, &path)
+                ),
             )
         })?;
     Ok(Some(ObjectInfo::new(
@@ -175,12 +191,10 @@ async fn next_local_object(
             Ok(read_dir) => state.current_dir = Some(read_dir),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
+                let display = logical_display(&state.root, &directory);
                 return Some(finish_local_list_with_error(
                     state,
-                    FsError::new(
-                        ErrorCode::Backend,
-                        format!("read_dir {}: {error}", directory.display()),
-                    ),
+                    FsError::new(ErrorCode::Backend, format!("read_dir {display}: {error}")),
                 ));
             }
         }
@@ -229,7 +243,7 @@ impl StorageAdapter for LocalFsAdapter {
         }
         tokio::fs::write(&path, &data)
             .await
-            .map_err(|e| FsError::new(ErrorCode::Backend, format!("write {}: {e}", path.display())))
+            .map_err(|e| FsError::new(ErrorCode::Backend, format!("write {key}: {e}")))
     }
 
     async fn get(
@@ -245,19 +259,17 @@ impl StorageAdapter for LocalFsAdapter {
             if e.kind() == std::io::ErrorKind::NotFound {
                 FsError::not_found(format!("object {key}"))
             } else {
-                FsError::new(ErrorCode::Backend, format!("open {}: {e}", path.display()))
+                FsError::new(ErrorCode::Backend, format!("open {key}: {e}"))
             }
         })?;
-        let metadata = file.metadata().await.map_err(|error| {
-            FsError::new(
-                ErrorCode::Backend,
-                format!("inspect {}: {error}", path.display()),
-            )
-        })?;
+        let metadata = file
+            .metadata()
+            .await
+            .map_err(|error| FsError::new(ErrorCode::Backend, format!("inspect {key}: {error}")))?;
         if !metadata.is_file() {
             return Err(FsError::new(
                 ErrorCode::WrongKind,
-                format!("local object {} is not a regular file", path.display()),
+                format!("local object {key} is not a regular file"),
             ));
         }
         let selected = bounded_read_range(metadata.len(), range, max_bytes)?;
@@ -270,19 +282,11 @@ impl StorageAdapter for LocalFsAdapter {
         })?;
         file.seek(SeekFrom::Start(selected.start))
             .await
-            .map_err(|error| {
-                FsError::new(
-                    ErrorCode::Backend,
-                    format!("seek {}: {error}", path.display()),
-                )
-            })?;
+            .map_err(|error| FsError::new(ErrorCode::Backend, format!("seek {key}: {error}")))?;
         let mut data = vec![0; selected_size];
-        file.read_exact(&mut data).await.map_err(|error| {
-            FsError::new(
-                ErrorCode::Backend,
-                format!("read {}: {error}", path.display()),
-            )
-        })?;
+        file.read_exact(&mut data)
+            .await
+            .map_err(|error| FsError::new(ErrorCode::Backend, format!("read {key}: {error}")))?;
         Ok(Bytes::from(data))
     }
 
@@ -294,16 +298,13 @@ impl StorageAdapter for LocalFsAdapter {
             if error.kind() == std::io::ErrorKind::NotFound {
                 FsError::not_found(format!("object {key}"))
             } else {
-                FsError::new(
-                    ErrorCode::Backend,
-                    format!("inspect {}: {error}", path.display()),
-                )
+                FsError::new(ErrorCode::Backend, format!("inspect {key}: {error}"))
             }
         })?;
         if !metadata.is_file() {
             return Err(FsError::new(
                 ErrorCode::WrongKind,
-                format!("local object {} is not a regular file", path.display()),
+                format!("local object {key} is not a regular file"),
             ));
         }
         let last_modified = metadata
@@ -312,7 +313,7 @@ impl StorageAdapter for LocalFsAdapter {
             .map_err(|error| {
                 FsError::new(
                     ErrorCode::Backend,
-                    format!("read last-modified for {}: {error}", path.display()),
+                    format!("read last-modified for {key}: {error}"),
                 )
             })?;
         Ok(ObjectInfo::new(
@@ -331,22 +332,17 @@ impl StorageAdapter for LocalFsAdapter {
             if error.kind() == std::io::ErrorKind::NotFound {
                 FsError::not_found(format!("object {key}"))
             } else {
-                FsError::new(
-                    ErrorCode::Backend,
-                    format!("open {}: {error}", path.display()),
-                )
+                FsError::new(ErrorCode::Backend, format!("open {key}: {error}"))
             }
         })?;
-        let metadata = file.metadata().await.map_err(|error| {
-            FsError::new(
-                ErrorCode::Backend,
-                format!("inspect {}: {error}", path.display()),
-            )
-        })?;
+        let metadata = file
+            .metadata()
+            .await
+            .map_err(|error| FsError::new(ErrorCode::Backend, format!("inspect {key}: {error}")))?;
         if !metadata.is_file() {
             return Err(FsError::new(
                 ErrorCode::WrongKind,
-                format!("local object {} is not a regular file", path.display()),
+                format!("local object {key} is not a regular file"),
             ));
         }
         let stream_key = key.to_string();
@@ -411,14 +407,7 @@ impl StorageAdapter for LocalFsAdapter {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     FsError::not_found(format!("object {from}"))
                 } else {
-                    FsError::new(
-                        ErrorCode::Backend,
-                        format!(
-                            "copy {} to {}: {error}",
-                            source.display(),
-                            destination.display()
-                        ),
-                    )
+                    FsError::new(ErrorCode::Backend, format!("copy {from} to {to}: {error}"))
                 }
             })
     }
@@ -448,7 +437,7 @@ impl StorageAdapter for LocalFsAdapter {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(FsError::new(
                 ErrorCode::Backend,
-                format!("delete {}: {e}", path.display()),
+                format!("delete {key}: {e}"),
             )),
         }
     }
