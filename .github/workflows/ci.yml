@@ -105,9 +105,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # 宿主 runner 上冷装 uniffi-bindgen-go 反复被 SIGTERM（4 次尝试：
-      # release/debug × 有界并发 × git-fetch-with-cli 均在 10-14 分钟被杀）；
-      # 与 musl/contract 两个稳定 job 一样移入 Docker 执行。
+      # 宿主 runner 上冷装 uniffi-bindgen-go 反复被 SIGTERM（10-14 分钟被杀，
+      # 与编译配置无关），与 musl/contract 两个稳定 job 一样移入 Docker 执行。
+      - name: Runner diagnostics
+        run: |
+          nproc
+          free -h
+          df -h /
       - run: make test-sdk-go-docker
 
   sdk-go-musl:
