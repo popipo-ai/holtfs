@@ -81,7 +81,9 @@ $(SDK_GO_BINDGEN):
 	@# debug 构建大幅缩短编译时间并降低峰值内存，生成结果完全相同。
 	@# git-fetch-with-cli：绕开 libgit2 内联克隆 uniffi-rs 大仓库的问题。
 	@# 本地按 file target 幂等；CI 在 Dockerfile.glibc-test 容器内执行本规则。
+	@# 关闭 debuginfo：全量调试符号的 debug 链接在受限 runner 上同样会触发 OOM。
 	@CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_BUILD_JOBS=2 \
+		CARGO_PROFILE_DEBUG_DEBUG=0 CARGO_PROFILE_DEBUG_STRIP=debuginfo \
 		cargo install --locked --debug --root "$(SDK_GO_TOOL_ROOT)" \
 		--git https://github.com/NordSecurity/uniffi-bindgen-go.git \
 		--rev "$(UNIFFI_GO_REV)" uniffi-bindgen-go
