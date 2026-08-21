@@ -192,6 +192,8 @@ async fn collect_storage_bytes(stream: ByteStream) -> Result<Bytes> {
 struct DbHandle {
     adapter: Arc<dyn DbAdapter>,
     url: String,
+    /// PostgreSQL 的合同 schema 名；SQLite 固定为约定前缀 `"holtfs"`。
+    schema: String,
 }
 
 fn migration_checksum(sql: &str) -> String {
@@ -350,6 +352,7 @@ async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle> {
             Ok(DbHandle {
                 adapter: Arc::new(adapter),
                 url,
+                schema: "holtfs".to_string(),
             })
         }
         DbKind::Postgres => {
@@ -373,6 +376,7 @@ async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle> {
             Ok(DbHandle {
                 adapter: Arc::new(adapter),
                 url: postgres_url.to_string(),
+                schema,
             })
         }
     }
@@ -1144,6 +1148,176 @@ async fn db_concurrency_contract(db: &dyn DbAdapter) -> Result<()> {
     Ok(())
 }
 
+/// 契约 §3.2–§3.4 的 CHECK 约束是应用层验证之下的最后防线（P1 exit gate 1.1 的
+/// 行为断言）。这里绕过全部应用层验证，直接用原始 SQL 断言双方言都拒绝非法行；
+/// 合法行作为正对照必须被接受。
+#[allow(clippy::too_many_lines)] // 每个 CHECK 用例显式展示完整 SQL，便于对照契约逐条审计
+async fn db_check_constraints_contract(kind: DbKind, db: &DbHandle) -> Result<()> {
+    const OK_HASH: &str = "c49fea7425fa7f8699897a97c159c6690267d9003bb78c53cd781c530af100e1";
+    // SQLite 的时间列是无默认值 TEXT NOT NULL；PG 侧字符串字面量可隐式转为 TIMESTAMPTZ。
+    const TS: &str = "'2026-01-01T00:00:00Z'";
+    sqlx::any::install_default_drivers();
+    let mut connection = sqlx::any::AnyConnectOptions::from_str(&db.url)
+        .context("parse contract database URL")?
+        .connect()
+        .await
+        .context("connect for CHECK constraint assertions")?;
+    let (nodes, revisions, op_log) = match kind {
+        DbKind::Sqlite => (
+            "holtfs_nodes".to_string(),
+            "holtfs_revisions".to_string(),
+            "holtfs_op_log".to_string(),
+        ),
+        DbKind::Postgres => (
+            format!("{}.nodes", db.schema),
+            format!("{}.revisions", db.schema),
+            format!("{}.op_log", db.schema),
+        ),
+    };
+    let render_id = |id: Uuid| match kind {
+        DbKind::Sqlite => format!("'{id}'"),
+        DbKind::Postgres => format!("'{id}'::uuid"),
+    };
+    let workspace = Uuid::new_v4();
+    let node = Uuid::new_v4();
+    sqlx::query(&format!(
+        "INSERT INTO {nodes} (id,workspace_id,name,kind,created_at,modified_at) VALUES \
+         ({},{},'ok.txt','file',{TS},{TS})",
+        render_id(node),
+        render_id(workspace),
+    ))
+    .execute(&mut connection)
+    .await
+    .context("insert valid node for CHECK assertions")?;
+    // 正对照：合法 revision 与 op_log 行必须被接受
+    sqlx::query(&format!(
+        "INSERT INTO {revisions} \
+         (id,node_id,storage,content_text,content_hash,size_bytes,mime_type,created_at) VALUES \
+         ({},{},'inline','ok','{OK_HASH}',2,'text/plain',{TS})",
+        render_id(Uuid::new_v4()),
+        render_id(node),
+    ))
+    .execute(&mut connection)
+    .await
+    .context("insert valid revision for CHECK assertions")?;
+    sqlx::query(&format!(
+        "INSERT INTO {op_log} (log_id,workspace_id,op,created_at) VALUES ({},{},'mkdir',{TS})",
+        render_id(Uuid::new_v4()),
+        render_id(workspace),
+    ))
+    .execute(&mut connection)
+    .await
+    .context("insert valid op log row for CHECK assertions")?;
+
+    let overlong = "x".repeat(256);
+    let insert_node = |name_sql: String| {
+        format!(
+            "INSERT INTO {nodes} (id,workspace_id,name,kind,created_at,modified_at) VALUES \
+             ({},{},{name_sql},'file',{TS},{TS})",
+            render_id(Uuid::new_v4()),
+            render_id(workspace),
+        )
+    };
+    let insert_revision = |storage: &str, content_text: &str, content_key: &str, size: &str| {
+        format!(
+            "INSERT INTO {revisions} \
+             (id,node_id,storage,content_text,content_key,content_hash,size_bytes,mime_type,\
+             created_at) VALUES \
+             ({},{},'{storage}',{content_text},{content_key},'{OK_HASH}',{size},'text/plain',{TS})",
+            render_id(Uuid::new_v4()),
+            render_id(node),
+        )
+    };
+    let cases: Vec<(String, String)> = vec![
+        (
+            "name containing slash".to_string(),
+            insert_node("'a/b'".to_string()),
+        ),
+        ("empty name".to_string(), insert_node("''".to_string())),
+        ("dot name".to_string(), insert_node("'.'".to_string())),
+        ("dot-dot name".to_string(), insert_node("'..'".to_string())),
+        (
+            "name over 255 bytes".to_string(),
+            insert_node(format!("'{overlong}'")),
+        ),
+        ("invalid kind".to_string(), {
+            format!(
+                "INSERT INTO {nodes} (id,workspace_id,name,kind,created_at,modified_at) VALUES \
+                 ({},{},'kind.txt','blob',{TS},{TS})",
+                render_id(Uuid::new_v4()),
+                render_id(workspace),
+            )
+        }),
+        (
+            "inline revision without content_text".to_string(),
+            insert_revision("inline", "NULL", "NULL", "1"),
+        ),
+        (
+            "inline revision carrying content_key".to_string(),
+            insert_revision("inline", "'x'", "'content/ab'", "1"),
+        ),
+        (
+            "external revision without content_key".to_string(),
+            insert_revision("external", "NULL", "NULL", "1"),
+        ),
+        (
+            "negative size_bytes".to_string(),
+            insert_revision("inline", "'x'", "NULL", "-1"),
+        ),
+        ("invalid revision status".to_string(), {
+            format!(
+                "INSERT INTO {revisions} \
+                 (id,node_id,storage,content_text,content_hash,size_bytes,mime_type,status,\
+                 created_at) VALUES ({},{},'inline','x','{OK_HASH}',1,'text/plain','bogus',{TS})",
+                render_id(Uuid::new_v4()),
+                render_id(node),
+            )
+        }),
+        ("invalid op_log op".to_string(), {
+            format!(
+                "INSERT INTO {op_log} (log_id,workspace_id,op,created_at) VALUES \
+                 ({},{},'frobnicate',{TS})",
+                render_id(Uuid::new_v4()),
+                render_id(workspace),
+            )
+        }),
+    ];
+    for (label, statement) in cases {
+        let result = sqlx::query(&statement).execute(&mut connection).await;
+        let Err(error) = result else {
+            bail!("{kind} accepted a row violating CHECK: {label}");
+        };
+        ensure!(
+            error.to_string().to_lowercase().contains("check"),
+            "{kind} rejected {label} for an unexpected reason: {error}"
+        );
+    }
+
+    // name 内 NUL：SQLite 由 CHECK（instr(name, char(0))=0）拒绝；PG 的 TEXT 类型
+    // 在协议层就不接受 0x00——两侧都必须失败，但失败层次不同，故只断言 is_err。
+    let nul_statement = match kind {
+        DbKind::Sqlite => format!(
+            "INSERT INTO {nodes} (id,workspace_id,name,kind,created_at,modified_at) VALUES \
+             (?,?,?,'file',{TS},{TS})"
+        ),
+        DbKind::Postgres => format!(
+            "INSERT INTO {nodes} (id,workspace_id,name,kind,created_at,modified_at) VALUES \
+             ($1::uuid,$2::uuid,$3,{TS},{TS})"
+        ),
+    };
+    let result = sqlx::query(&nul_statement)
+        .bind(Uuid::new_v4().to_string())
+        .bind(workspace.to_string())
+        .bind("bad\0name")
+        .execute(&mut connection)
+        .await;
+    ensure!(
+        result.is_err(),
+        "{kind} accepted a node name containing NUL"
+    );
+    Ok(())
+}
+
 async fn db_contract(db: &dyn DbAdapter) -> Result<()> {
     let fixture = provision_db_fixture(db).await?;
     db_namespace_contract(db, &fixture).await?;
@@ -1907,6 +2081,12 @@ async fn db_v2_reference_contract(db: &dyn DbAdapter) -> Result<()> {
 }
 
 async fn db_v2_reference_batch_contract(db: &dyn DbAdapter) -> Result<()> {
+    // 空批直接返回空结果（不触库也是合法实现——契约只约束结果形状）
+    let empty = db
+        .referenced_object_keys(&[], chrono::Utc::now(), DbReadCtx::autonomous())
+        .await
+        .context("query empty object-reference batch")?;
+    ensure!(empty.is_empty(), "empty batch returned {empty:?}");
     let oversized = (0..=256)
         .map(|index| format!("content/{index:064x}"))
         .collect::<Vec<_>>();
@@ -3494,6 +3674,9 @@ async fn run_case(
     db_contract(&*db.adapter)
         .await
         .with_context(|| format!("{label}: DB contract"))?;
+    db_check_constraints_contract(db_kind, &db)
+        .await
+        .with_context(|| format!("{label}: DB CHECK constraint contract"))?;
     storage_contract(&*storage.adapter, &label)
         .await
         .with_context(|| format!("{label}: storage contract"))?;
