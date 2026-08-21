@@ -1,0 +1,22 @@
+# Go SDK 宿主侧（glibc）门禁镜像：生成可复现校验 + go vet + race 套件。
+#
+# 与 ci.yml 的 sdk-go job 等价，但全部构建在 Docker 内完成——GitHub runner 上
+# 直接冷装 uniffi-bindgen-go 反复被 SIGTERM（资源回收），容器内构建稳定。
+# 镜像与工具链全部摘要/版本锁定，和 Dockerfile.musl-test 的供应链约束一致。
+
+FROM golang:1.23-bookworm@sha256:167053a2bb901972bf2c1611f8f52c44d5fe7e762e5cab213708d82c421614db AS go
+
+FROM rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
+
+COPY --from=go /usr/local/go /usr/local/go
+ENV PATH="/usr/local/go/bin:${PATH}"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends file make pkgconf \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /source
+COPY . .
+
+# 与 CI step 完全相同的门禁：生成可复现（零 diff）+ native dev 构建 + vet + race。
+RUN make sdk-go-check-generated test-sdk-go
