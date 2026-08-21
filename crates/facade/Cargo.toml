@@ -44,3 +44,8 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 testcontainers-modules.workspace = true
+
+[[test]]
+name = "contract_matrix"
+path = "tests/contract_matrix/main.rs"
+
