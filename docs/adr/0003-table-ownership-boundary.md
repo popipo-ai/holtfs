@@ -29,7 +29,7 @@ HoltFS 住在宿主自己的业务库里（这正是 §1 差异化第 1 条「�
 
 ### Benefits
 
-- **DB 权限最小化成为可能（最大红利）**：因为 HoltFS **承诺**只读写 `holtfs` schema，宿主可以给它一个仅授予该 schema 权限、对业务表零授权的数据库角色。这把「让 agent 碰生产库」从信任问题降级为权限问题——即便 L2 shell 被 prompt injection 攻破，可触及边界也被数据库权限系统钉死在 workspace 文件树内。安全模型文档须给出该角色的 SQL 模板，`doctor` 应能检出被授予超额权限的连接并告警（anchor spec §10）。
+- **DB 权限最小化成为可能（最大红利）**：因为 HoltFS **承诺**只读写 `holtfs` schema，宿主可以给它一个仅授予该 schema 权限、对业务表零授权的数据库角色。这把「让 agent 碰生产库」从信任问题降级为权限问题——即便 L2 shell 被 prompt injection 攻破，可触及边界也被数据库权限系统钉死在 workspace 文件树内。安全模型文档须给出该角色的 SQL 模板。`holtfs doctor` 在 **PostgreSQL** 上检出被授予超额表权限的连接并告警；**SQLite** 无 schema/role 模型，隔离靠 DB 文件权限与进程边界（见 `docs/sdk.md`），doctor 不模拟 PG 角色探测。
 - **职责边界清晰**：HoltFS 永远不需要理解宿主的数据模型，schema 契约（§5）得以保持小而稳定。
 - **与 BYO-schema、schema 命名空间可配（`DbConfig.schema`）自洽**：「跑在别人的库上」成为可真实交付的承诺。
 
@@ -48,4 +48,4 @@ HoltFS 住在宿主自己的业务库里（这正是 §1 差异化第 1 条「�
 
 ## Amendments
 
-（后补，逐条带日期）
+- **2026-08-21**：明确 doctor 越权探测为 PostgreSQL 专用；SQLite 依赖文件级隔离，不要求等价角色扫描。

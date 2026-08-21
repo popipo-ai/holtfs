@@ -489,10 +489,14 @@ fn warn(name: &'static str, message: &str) -> DoctorCheck {
 }
 
 fn failure(name: &'static str, stage: &str, error: &FsError) -> DoctorCheck {
+    let detail = match error.constraint.as_deref() {
+        Some(constraint) => format!("{stage} failed ({}, {constraint})", error.code),
+        None => format!("{stage} failed ({})", error.code),
+    };
     DoctorCheck {
         name,
         status: CheckStatus::Fail,
-        message: format!("{stage} failed ({})", error.code),
+        message: detail,
     }
 }
 

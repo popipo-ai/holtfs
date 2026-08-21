@@ -55,6 +55,8 @@ Status: Done · Owner: holtfs 团队 · Date: 2026-08-15 · Outcome: **PASS**
 
 **ADR-0004 两个前置 spike 至此全部 GO/PASS**：可转 `Accepted`（brush-parser 侧 GO：37 变体浅模式匹配、~150 行；just-bash 侧 PASS：契约 10/10 + e2e 9/9）。ADR 文本中「跑通官方 `runIFileSystemConformanceTests`」一句需修订为「移植官方契约套件全部用例」（该导出不存在）。
 
+> **2026-08-21 生产定案（不改写本 spike 历史结论）**：sdk-node 适配层对越根 `..` 最终选择 **拒绝**（`invalid_path`），而非本 spike 验证过的 clamp。理由是 AGENTS.md「reject, don't sanitize」优先；详见 [ADR-0004](../adr/0004-shell-layer-reuse-strategy.md) 2026-08-21 amendment。null-byte 拒绝仍保留。
+
 ## Risks identified
 
 1. ⚠️ just-bash 行为随版本演进（当前 3.3.0）；固化的契约测试套件是防漂移的唯一手段，P4 接入 CI 后每次升级 just-bash 依赖必跑。

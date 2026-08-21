@@ -16,7 +16,7 @@ Go public API → internal UniFFI ┘
 
 生成代码、napi/PyO3/UniFFI DTO 与 native handle 都是私有机制，不得进入公开签名。三种 SDK 均不能接收宿主 DB transaction/client 或 storage client；它们使用自己的最小权限 DB URL 与 S3-compatible 配置，跨宿主业务表的流程继续使用 staging/saga。
 
-Node L2 受 [ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md) 约束：实现 just-bash 的 async `IFileSystem`，不跨 FFI 暴露 Rust L2。根据 [VFS provider spike](../../docs/research/spike-platformatic-vfs-provider.md)，v1 不实现 `@platformatic/vfs` provider，也不提供同步 `node:fs`、fd、随机/部分写或 mount 形态。
+Node L2 受 [ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md) 约束：实现 just-bash 的 async `IFileSystem` 作为主要集成面；另提供 `Client.exec()` 经 FFI 调用 Rust L2，仅用于跨 SDK parity fixture（与 Python/Go 对齐）。根据 [VFS provider spike](../../docs/research/spike-platformatic-vfs-provider.md)，v1 不实现 `@platformatic/vfs` provider，也不提供同步 `node:fs`、fd、随机/部分写或 mount 形态。
 
 ## 1. Toolchain and dependency pins
 

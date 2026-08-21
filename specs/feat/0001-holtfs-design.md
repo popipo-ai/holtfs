@@ -108,7 +108,7 @@ P4 全量实现前先做真实 facade 竖切：SQLite + memory 的 `open → mkd
 
 P4 的规定性任务分解与验证矩阵分别见 [`0007-p4-sdk-release-impl-plan`](./0007-p4-sdk-release-impl-plan.md) 和 [`0008-p4-sdk-release-verification-plan`](./0008-p4-sdk-release-verification-plan.md)。Go/Node/Python 共用 `open → mkdir → write/read → structured error → close` parity contract，扩全后覆盖完整 L1；生成 DTO、native handle 与 bridge 类型永不进入公开 API。
 
-Node 使用 napi-rs 的异步 facade 与 just-bash `3.4.1` `IFileSystem` adapter，Rust L2 不跨 FFI。根据 [`spike-platformatic-vfs-provider`](../../docs/research/spike-platformatic-vfs-provider.md)，v1 不实现 `@platformatic/vfs` provider：其 sync/fd/随机写契约与 adapter 全异步、受限写语义冲突。Python 使用 PyO3 + asyncio bridge，只发布 async client，不用隐藏 `block_on` 提供同步 convenience API。三语言都必须无损映射 `FsError` 六字段、支持显式取消与幂等 close，并在释放 native handle 前等待 active future 收敛。
+Node 使用 napi-rs 的异步 facade，并提供**双 shell 表面**：(1) just-bash `3.4.1` `IFileSystem` adapter（主要集成面）；(2) `Client.exec()` 经 FFI 调用 Rust L2，供跨 SDK parity fixture 对齐（见 [ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md)）。根据 [`spike-platformatic-vfs-provider`](../../docs/research/spike-platformatic-vfs-provider.md)，v1 不实现 `@platformatic/vfs` provider：其 sync/fd/随机写契约与 adapter 全异步、受限写语义冲突。Python 使用 PyO3 + asyncio bridge，只发布 async client，不用隐藏 `block_on` 提供同步 convenience API。各语言都必须映射 `FsError` 六字段（backend/internal 的 `message` 可脱敏，但稳定公开 `constraint` 白名单须保留）、支持显式取消与幂等 close，并在释放 native handle 前等待 active future 收敛。
 
 ## 5. Schema 契约与迁移分层
 
@@ -426,7 +426,7 @@ impl StagingSession {
 `WriteOpts { base_revision_id: Option<Uuid>, mime_type: Option<String>, idempotency_key: Option<String> }`；actor 在构造 `WorkspaceFs` 时绑定。
 `NodeStat` 对文件同时返回当前 revision id、size、MIME、`integrity_status` 与 `content_ownership`，使调用方能区分 adopt 的 `verified|declared` 与 `borrowed`；目录的 revision/provenance 字段为 `None`。
 
-`ScopedFs` 是「同事务域」（§1 差异化第 1 条）在单 op API 上的门面：`dyn Any` 是 adapter 层的实现细节，**不上浮到 L1/L2 用户面**。它覆盖 read/write/edit/mkdir/move/remove/restore/list/find/grep/stat/log/undo；staging、浏览器上传、adopt 与 GC 是跨多个 DB/object-store 步骤的持久协调器，只由 `WorkspaceFs` 提供，不持有或跨 await 延长宿主事务。
+`ScopedFs` 是「同事务域」（§1 差异化第 1 条）在单 op API 上的门面：`dyn Any` 是 adapter 层的实现细节，**不上浮到 L1/L2 用户面**。它覆盖 read/`read_url`/write/edit/mkdir/move/remove/restore/list/find/grep/stat/log/undo（`read_url` 经 `DbReadCtx` 解析节点后向 storage 取 presign，不延长宿主写事务）；staging、浏览器上传、adopt 与 GC 是跨多个 DB/object-store 步骤的持久协调器，只由 `WorkspaceFs` 提供，不持有或跨 await 延长宿主事务。对象字节本身不在 DB 事务内（见 [ADR-0007](../../docs/adr/0007-db-authority-external-bytes.md)）。
 
 ### L2 shell（`holtfs-shell`，「抽象命令层」本体）
 
@@ -435,7 +435,7 @@ impl StagingSession {
 - **语义与 Unix 对齐但受限**：写只经 `>`（整体覆写）/`>>`（append，inline 限定）；无部分写；`rm` 即软删除。
 - 管道：内存流式连接；**下推规则**：`grep pattern path` 单命令整条下推为 SQL；含管道的序列第一段下推、后续内存处理。
 - 输出：与 coreutils 对齐（`ls -l` 列格式、`grep -n` 前缀）；**stderr 通道输出单行 JSON 结构化错误**（`{"code":"not_found","hint":"...","path":"..."}`），agent 可机器解析自纠正——TigerFS 的错误只到 errno，这是差异化要点。
-- 解析器**复用 `brush-parser`**（MIT）只做解析、自研受限执行器（对不支持的 AST 节点显式拒绝并产出结构化错误），不再自研词法——[ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md)（`Accepted`，证据：spike-brush-parser-ast-rejection）。Node 侧不跨 FFI 暴露 L2，而是实现 just-bash 的 `IFileSystem` 把 shell 外包。
+- 解析器**复用 `brush-parser`**（MIT）只做解析、自研受限执行器（对不支持的 AST 节点显式拒绝并产出结构化错误），不再自研词法——[ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md)（`Accepted`）。Node 侧以 just-bash `IFileSystem` 为主要集成面，并另提供 `Client.exec()` 经 FFI 调用同一套 Rust L2（跨 SDK parity）；两套 shell 行为允许漂移，golden 对齐 defer 到附录 A。
 - **SKILL.md** 延后至 v1.1（见附录 A）；v1 期 agent 集成方自行编写 prompt 约定。
 
 三层 API 在 Rust/Node/Python/Go 四个 SDK 中全部暴露（shell 以 `fs.shell.exec("ls -la /notes")` 形式；Node 侧仍按上条实现 `IFileSystem`）。
@@ -460,7 +460,7 @@ impl StagingSession {
 
 facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`；它只读检查 schema v2 后按 URL 方言与 storage kind 构造 adapter。需要便捷 provision 的调用方显式使用 migrate feature 下的 `open_with_migration(config, workspace, actor)`。
 
-**DB 权限最小化**（§2 硬约束 6 的直接红利）：HoltFS 承诺只读写 `holtfs` schema，因此宿主可以给它一个**仅授予该 schema 权限**的 DB 角色，对业务表零授权。这把「让 agent 碰生产库」从信任问题降级为权限问题——即便 L2 shell 被 prompt injection 攻破，可触及的边界也止于 workspace 文件树。安全模型文档必须给出该角色的 SQL 模板，`doctor` 应能检出被授予了超额权限的连接并告警。
+**DB 权限最小化**（§2 硬约束 6 的直接红利）：HoltFS 承诺只读写 `holtfs` schema，因此宿主可以给它一个**仅授予该 schema 权限**的 DB 角色，对业务表零授权。这把「让 agent 碰生产库」从信任问题降级为权限问题——即便 L2 shell 被 prompt injection 攻破，可触及的边界也止于 workspace 文件树。安全模型文档必须给出该角色的 SQL 模板；`holtfs doctor` 在 PostgreSQL 上检出超额表权限，SQLite 依赖文件级隔离（无等价角色探测）。
 
 **文档**：仓库内版本化文档（quickstart、三层 API、shell 命令、安全模型、SDK/发布指南与 ADR 集）是 0.1 的发布源；静态站与公共 package registry 上线是 release-channel 运维动作，不作为代码实现完成的前提，也不得在渠道真正可用前写成已发布。
 

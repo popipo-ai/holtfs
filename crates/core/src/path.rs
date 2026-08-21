@@ -2,8 +2,8 @@
 //!
 //! `WorkspacePath` 是验证型 newtype：**解析即验证**——构造时拒绝一切非法形态
 //! （相对路径、空段、`.`、`..`、NUL、斜杠后缀、超长段），构造成功的值天然合法，
-//! 之后所有层无需再检查。这与 just-bash `IFileSystem` 契约的 clamp 语义不冲突：
-//! clamp 是 sdk-node 适配层（P4）在调用 core **之前**做的规整，core 自身永远拒绝。
+//! 之后所有层无需再检查。sdk-node 的 just-bash `IFileSystem` 适配层对越根 `..`
+//! 同样**拒绝**（不 clamp），与 core 语义一致；不得在调用 core 前把越界路径规整掉。
 
 use std::{fmt, str::FromStr};
 

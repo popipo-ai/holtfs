@@ -270,6 +270,10 @@ async fn verify_storage_integrity_detection(config: &FsConfig) -> Result<()> {
         round_trip.status == holtfs_cli::doctor::CheckStatus::Fail,
         "corrupted reads were not detected by the storage probe: {round_trip:?}"
     );
+    ensure!(
+        round_trip.message.contains("storage_integrity"),
+        "integrity failures must surface the public constraint token: {round_trip:?}"
+    );
     Ok(())
 }
 

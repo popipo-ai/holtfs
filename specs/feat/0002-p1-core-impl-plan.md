@@ -33,7 +33,7 @@ P1 开工前无阻塞项。明确不在 P1：shell 层（P3）、SDK（P4）、`
 | 1.0.3 | `WorkspacePath` 验证型 newtype（见下「路径边界」） | `holtfs-core/src/path.rs` | 1d |
 | 1.0.4 | `FsConfig`/`DbConfig`/`StorageConfig`/`Limits`（配额结构先行，字段按设计文档 §10） | `holtfs-core/src/config.rs` | 0.5d |
 
-**路径边界（评审修订后定案）**：core 的解析边界是**拒绝**而非 clamp——`WorkspacePath::new()` 拒绝空段、`.`、`..`、NUL、绝对路径之外的相对形态，以及契约 §3.2 的全部 name 约束；通过验证的值才让类型系统放行（解析即验证，AGENTS.md「reject, don't sanitize」）。**clamp（`..` 越根截断）不是 core 的行为**——它是 just-bash `IFileSystem` 契约要求的语义，只在 sdk-node 的适配层实现（P4），适配层 clamp 之后交给 core 的永远是已规整路径。两层语义不混淆。
+**路径边界（评审修订后定案）**：core 的解析边界是**拒绝**而非 clamp——`WorkspacePath::new()` 拒绝空段、`.`、`..`、NUL、绝对路径之外的相对形态，以及契约 §3.2 的全部 name 约束；通过验证的值才让类型系统放行（解析即验证，AGENTS.md「reject, don't sanitize」）。sdk-node just-bash 适配层对越根 `..` **同样拒绝**（不追随上游 InMemoryFs 的 clamp 契约），避免在进入 core 前把路径错误静默规整掉。两层语义一致。
 
 **Exit gate**：`cargo test -p holtfs-core` 覆盖路径边界的拒绝用例（`..` 任意位置拒绝、null byte 拒绝、斜杠/`.`/`..`/空段拒绝、255 长度上限、合法路径放行）；`FsError` 单行 JSON 序列化形状钉死（serde_json 快照测试）；`Arc<dyn DbAdapter>`/`Arc<dyn StorageAdapter>` 编译期断言（AGENTS.md 规则 8）。
 

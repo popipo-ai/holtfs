@@ -298,7 +298,9 @@ impl From<FsError> for FfiError {
                     .retryable
                     .then(|| "retry after checking backend availability".to_string()),
                 path: error.path,
-                constraint: None,
+                // Keep only stable, non-sensitive public constraint tokens so agents can
+                // branch on integrity / quota failures without seeing driver text.
+                constraint: public_backend_constraint(error.constraint.as_deref()),
                 retryable: error.retryable,
             };
         }
@@ -310,6 +312,29 @@ impl From<FsError> for FfiError {
             constraint: error.constraint,
             retryable: error.retryable,
         }
+    }
+}
+
+/// Constraint names that are safe to cross the FFI for `backend` / `internal` errors.
+///
+/// Raw database constraint names (table/column identifiers) are excluded.
+fn public_backend_constraint(constraint: Option<&str>) -> Option<String> {
+    match constraint {
+        Some(
+            name @ ("storage_integrity"
+            | "expected_size"
+            | "expected_sha256"
+            | "adopt_size"
+            | "max_file_size"
+            | "storage_get_max_bytes"
+            | "storage_list_limit"
+            | "staging_ttl"
+            | "upload_ttl"
+            | "orphan_grace"
+            | "gc_batch_size"
+            | "operation_cancelled"),
+        ) => Some(name.to_string()),
+        _ => None,
     }
 }
 
@@ -1638,6 +1663,26 @@ mod tests {
         }
         if public.code != ErrorCode::Backend.as_str() || !public.retryable {
             return Err(format!("FFI backend classification changed: {public:?}").into());
+        }
+        if public.constraint.is_some() {
+            return Err("private DB constraint names must not cross the FFI".into());
+        }
+
+        let integrity = FfiError::from(
+            FsError::new(
+                ErrorCode::Backend,
+                "storage probe content hash or size mismatch",
+            )
+            .with_constraint("storage_integrity"),
+        );
+        if integrity.constraint.as_deref() != Some("storage_integrity") {
+            return Err("public storage_integrity constraint must survive FFI redaction".into());
+        }
+        if integrity
+            .message
+            .contains("storage probe content hash or size mismatch")
+        {
+            return Err("backend message body must stay redacted".into());
         }
         Ok(())
     }
