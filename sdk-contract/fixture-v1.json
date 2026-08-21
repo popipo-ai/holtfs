@@ -4,6 +4,7 @@
   "actor": "agent:sdk/parity",
   "directory": "/notes",
   "file": "/notes/payload.bin",
+  "empty_file": "/empty.bin",
   "missing_path": "/notes/missing",
   "invalid_paths": ["relative", "/notes/../escape", "/notes/nul\u0000byte", "/notes/trailing/"],
   "content_bytes": [0, 104, 105, 255, 10],

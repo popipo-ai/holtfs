@@ -18,6 +18,7 @@ struct ContractFixture {
     actor: String,
     directory: String,
     file: String,
+    empty_file: String,
     missing_path: String,
     invalid_paths: Vec<String>,
     content_bytes: Vec<u8>,
@@ -88,6 +89,22 @@ async fn shared_sdk_facade_contract() {
         .expect("read fixture content");
     assert_eq!(&content.data[..], fixture.content_bytes);
     assert_eq!(content.mime_type, fixture.mime_type);
+
+    // FFI-01：空 buffer 的无损 round trip
+    filesystem
+        .write(
+            &path(&fixture.empty_file),
+            Bytes::new(),
+            WriteOpts::new().with_mime_type(&fixture.mime_type),
+        )
+        .await
+        .expect("write empty fixture content");
+    let empty = filesystem
+        .read(&path(&fixture.empty_file))
+        .await
+        .expect("read empty fixture content");
+    assert!(empty.data.is_empty());
+    assert_eq!(empty.mime_type, fixture.mime_type);
 
     let missing = filesystem
         .read(&path(&fixture.missing_path))
