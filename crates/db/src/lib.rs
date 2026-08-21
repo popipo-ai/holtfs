@@ -14,6 +14,7 @@
 
 pub mod error;
 pub mod postgres;
+mod shared;
 pub mod sqlite;
 mod staging;
 
