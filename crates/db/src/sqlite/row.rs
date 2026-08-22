@@ -230,7 +230,8 @@ pub(crate) fn row_to_staging_session(
     session.actor = row
         .try_get::<Option<String>, _>("actor")
         .map_err(|error| map_db_err("read staging actor", &error))?
-        .map(Actor::raw);
+        .map(Actor::raw)
+        .transpose()?;
     session.idempotency_key = row
         .try_get("idempotency_key")
         .map_err(|error| map_db_err("read staging idempotency key", &error))?;
@@ -354,7 +355,8 @@ pub(crate) fn row_to_upload_request(
     request.actor = row
         .try_get::<Option<String>, _>("actor")
         .map_err(|error| map_db_err("read upload actor", &error))?
-        .map(Actor::raw);
+        .map(Actor::raw)
+        .transpose()?;
     request.idempotency_key = row
         .try_get("idempotency_key")
         .map_err(|error| map_db_err("read upload idempotency key", &error))?;

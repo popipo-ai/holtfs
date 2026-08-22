@@ -21,7 +21,10 @@ pub use staging::{
 };
 use uuid::Uuid;
 
-use crate::path::WorkspacePath;
+use crate::{
+    error::{ErrorCode, FsError},
+    path::WorkspacePath,
+};
 
 /// 节点种类（契约 `nodes.kind`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -785,7 +788,12 @@ impl OpFilter {
 /// 操作者身份（写入 `revisions.actor` / `op_log.actor`）。
 ///
 /// 文本形式：`agent:<session>/<turn>`、`user:<id>`、`system`。
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// 验证型 newtype（与 [`crate::WorkspacePath`] 同构）：构造即验证，拒绝空文本与
+/// Unicode `Cc` 控制字符。该校验承载 INV-1b（`specs/feat/0009` §4.1）——actor 由
+/// 宿主传入且会被 `log` 渲染成 TSV 字段，含 `\n` / `\t` 的 actor 能伪造出 agent
+/// 会误信的假审计行。
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[non_exhaustive]
 pub struct Actor {
     /// 序列化后的身份字符串。
@@ -794,22 +802,23 @@ pub struct Actor {
 
 impl Actor {
     /// agent 身份（session/turn 级溯源）。
-    #[must_use]
-    pub fn agent(session: &str, turn: &str) -> Self {
-        Self {
+    pub fn agent(session: &str, turn: &str) -> Result<Self, FsError> {
+        validate_actor_component(session, "session")?;
+        validate_actor_component(turn, "turn")?;
+        Ok(Self {
             id: format!("agent:{session}/{turn}"),
-        }
+        })
     }
 
     /// 人类用户身份。
-    #[must_use]
-    pub fn user(id: &str) -> Self {
-        Self {
+    pub fn user(id: &str) -> Result<Self, FsError> {
+        validate_actor_component(id, "user id")?;
+        Ok(Self {
             id: format!("user:{id}"),
-        }
+        })
     }
 
-    /// 系统进程身份。
+    /// 系统进程身份。常量文本，不可能非法，故保持中缀。
     #[must_use]
     pub fn system() -> Self {
         Self {
@@ -817,16 +826,51 @@ impl Actor {
         }
     }
 
-    /// 从已格式化的字符串构造（信任调用方格式）。
-    #[must_use]
-    pub fn raw(id: impl Into<String>) -> Self {
-        Self { id: id.into() }
+    /// 从已格式化的字符串构造（不解释格式，但仍校验字符集）。
+    ///
+    /// 这是 SDK 与 DB 行解码共用的入口：调用方自带格式约定，HoltFS 只保证
+    /// 渲染安全性。
+    pub fn raw(id: impl Into<String>) -> Result<Self, FsError> {
+        let id = id.into();
+        validate_actor_component(&id, "actor")?;
+        Ok(Self { id })
     }
 
     /// 文本形式。
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.id
+    }
+}
+
+/// actor 文本片段的共享校验：非空且无控制字符。
+fn validate_actor_component(value: &str, field: &str) -> Result<(), FsError> {
+    if value.is_empty() {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            format!("actor {field} must not be empty"),
+        )
+        .with_constraint("actor"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            format!("actor {field} must not contain control characters"),
+        )
+        .with_hint("control characters are rejected, not escaped; remove them from the actor")
+        .with_constraint("actor"));
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for Actor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            id: String,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Self::raw(raw.id).map_err(serde::de::Error::custom)
     }
 }
 
@@ -1042,10 +1086,37 @@ mod tests {
 
     #[test]
     fn actor_formats() {
-        assert_eq!(Actor::agent("s1", "t2").as_str(), "agent:s1/t2");
-        assert_eq!(Actor::user("u42").as_str(), "user:u42");
+        assert_eq!(Actor::agent("s1", "t2").unwrap().as_str(), "agent:s1/t2");
+        assert_eq!(Actor::user("u42").unwrap().as_str(), "user:u42");
         assert_eq!(Actor::system().as_str(), "system");
-        assert_eq!(Actor::agent("s1", "t2").to_string(), "agent:s1/t2");
+        assert_eq!(Actor::agent("s1", "t2").unwrap().to_string(), "agent:s1/t2");
+        assert_eq!(Actor::raw("custom:id").unwrap().as_str(), "custom:id");
+    }
+
+    // INV-1b：actor 由宿主传入且被 `log` 渲染成 TSV 字段，控制字符能伪造审计行。
+    #[test]
+    fn actor_rejects_control_characters_and_empty() {
+        for (session, turn) in [("s\n1", "t"), ("s", "t\t2"), ("", "t"), ("s", "")] {
+            let error = Actor::agent(session, turn).expect_err("must reject");
+            assert_eq!(error.code, ErrorCode::InvalidInput);
+            assert_eq!(error.constraint.as_deref(), Some("actor"));
+        }
+        for id in ["u\n42", "u\u{7f}", ""] {
+            assert!(Actor::user(id).is_err(), "user id {id:?} must be rejected");
+            assert!(Actor::raw(id).is_err(), "raw actor {id:?} must be rejected");
+        }
+    }
+
+    // 反序列化是第二条构造路径，必须与构造器同样严格，否则 newtype 不变量可绕过。
+    #[test]
+    fn actor_deserialization_validates() {
+        let clean = serde_json::to_string(&Actor::system()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Actor>(&clean).unwrap(),
+            Actor::system()
+        );
+        assert!(serde_json::from_str::<Actor>(r#"{"id":"agent:a\nb/c"}"#).is_err());
+        assert!(serde_json::from_str::<Actor>(r#"{"id":""}"#).is_err());
     }
 
     #[test]

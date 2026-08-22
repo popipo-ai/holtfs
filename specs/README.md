@@ -26,6 +26,9 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | [feat/0006-p3-shell-verification-plan](./feat/0006-p3-shell-verification-plan.md) | Verification-plan | Implemented | P3 验证矩阵：parser 安全边界、registry/pipeline、命令行为、CLI/PTY 与六组合可用性 |
 | [feat/0007-p4-sdk-release-impl-plan](./feat/0007-p4-sdk-release-impl-plan.md) | Impl-plan | Implemented | P4 实施计划：Go UniFFI vertical gate → 完整 Go API → Node napi/just-bash → Python PyO3 → 多语言发布制品 |
 | [feat/0008-p4-sdk-release-verification-plan](./feat/0008-p4-sdk-release-verification-plan.md) | Verification-plan | Implemented | P4 验证矩阵：跨语言 parity、FFI 内存/取消/close、Go glibc/musl、Node/Python 包与供应链 |
+| [feat/0009-agent-output-integrity-design](./feat/0009-agent-output-integrity-design.md) | Design | Implemented | agent 结论可信性契约：元数据完整性（INV-1）、有界结果诚实性（INV-2）、退化参数拒绝（INV-3）；数据/元数据通道分离 |
+| [feat/0010-agent-output-integrity-impl-plan](./feat/0010-agent-output-integrity-impl-plan.md) | Impl-plan | Implemented | 0009 的落地顺序：core 校验边界 → 有界检索 → shell 表面 → schema 契约 v3 → SDK/文档收口 |
+| [feat/0011-agent-output-integrity-verification-plan](./feat/0011-agent-output-integrity-verification-plan.md) | Verification-plan | Implemented | INV-1/2/3 的不变量→证据映射、跨方言一致性验证方式、被改写旧断言的回归防护清单 |
 
 ### schema/
 
@@ -33,6 +36,7 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 |------|------|--------|-------------|
 | [schema/0001-contract](./schema/0001-contract.md) | Design | Implemented | Schema 契约 v1：双方言（PG/SQLite）文件树、revision、op log 与迁移记账 |
 | [schema/0002-staging-contract](./schema/0002-staging-contract.md) | Design | Implemented | Schema 契约 v2：staging session/op、直传授权、对象 lease、revision 完整性与所有权 metadata |
+| [schema/0003-name-integrity-contract](./schema/0003-name-integrity-contract.md) | Design | Implemented | Schema 契约 v3：`nodes.name` 禁控制字符（PG CHECK；SQLite 由应用边界承担，不对称已论证） |
 
 ## Reading Order
 
@@ -46,4 +50,8 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 8. `feat/0006-p3-shell-verification-plan.md` — P3 验证矩阵
 9. `feat/0007-p4-sdk-release-impl-plan.md` — P4 三语言 SDK 与发布实施计划
 10. `feat/0008-p4-sdk-release-verification-plan.md` — P4 parity、生命周期与发布验证矩阵
-11. 后续 impl-plan / verification-plan 按序号阅读
+11. `feat/0009-agent-output-integrity-design.md` — agent 结论可信性契约（INV-1/2/3）
+12. `schema/0003-name-integrity-contract.md` — DB 契约 v3（节点名完整性与方言不对称）
+13. `feat/0010-agent-output-integrity-impl-plan.md` — 0009 的分阶段落地
+14. `feat/0011-agent-output-integrity-verification-plan.md` — INV-1/2/3 的验证矩阵
+15. 后续 impl-plan / verification-plan 按序号阅读

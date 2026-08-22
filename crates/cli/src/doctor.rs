@@ -181,11 +181,65 @@ async fn check_database(config: &FsConfig, checks: &mut Vec<DoctorCheck>) -> boo
             }
         };
 
+    check_name_integrity(&mut connection, dialect, &config.db.schema, checks).await;
+
     if dialect == Dialect::Postgres {
         check_postgres_acceleration(&mut connection, &config.db.schema, checks).await;
         check_table_permissions(&mut connection, &config.db.schema, checks).await;
     }
     schema_ready
+}
+
+/// 契约 v3 迁移前置检查：报告 `nodes.name` 中含控制字符的存量行。
+///
+/// PG 的 v3 `ALTER TABLE … ADD CONSTRAINT` 会全表校验并因这些行失败（契约 v3 §3，
+/// 这是设计意图而非缺陷）；本检查让运维在迁移前就能定位它们。
+///
+/// **不回显 name 本身**——它含控制字符，打印会污染 doctor 自己的输出行，正是
+/// INV-1 要消灭的形态。只报数量与 `node_id` / `workspace_id`。
+async fn check_name_integrity(
+    connection: &mut sqlx::AnyConnection,
+    dialect: Dialect,
+    schema: &str,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let query = match dialect {
+        Dialect::Postgres => {
+            format!("SELECT id::text AS id FROM {schema}.nodes WHERE name ~ '[\\x01-\\x1F\\x7F]'")
+        }
+        // SQLite 无正则；GLOB 字符类表达同一集合（C0 范围 + DEL）。
+        Dialect::Sqlite => "SELECT id AS id FROM holtfs_nodes WHERE name GLOB '*[' || char(1) || \
+                            '-' || char(31) || char(127) || ']*'"
+            .to_string(),
+    };
+    let rows = sqlx::query(&query).fetch_all(connection).await;
+    match rows {
+        Ok(rows) if rows.is_empty() => checks.push(pass(
+            "node_name_integrity",
+            "no node name contains control characters",
+        )),
+        Ok(rows) => {
+            let sample: Vec<String> = rows
+                .iter()
+                .take(5)
+                .filter_map(|row| row.try_get::<String, _>("id").ok())
+                .collect();
+            checks.push(DoctorCheck {
+                name: "node_name_integrity",
+                status: CheckStatus::Fail,
+                message: format!(
+                    "{} node name(s) contain control characters and block the contract v3 \
+                     migration; rename or soft-delete these node ids: {}",
+                    rows.len(),
+                    sample.join(", ")
+                ),
+            });
+        }
+        Err(_) => checks.push(warn(
+            "node_name_integrity",
+            "node name integrity could not be checked",
+        )),
+    }
 }
 
 async fn check_postgres_version(

@@ -31,7 +31,7 @@ pub(crate) async fn l1_concurrent_node_limit_contract(
         db,
         storage,
         Uuid::new_v4(),
-        Actor::agent("matrix-concurrent-node-limit", label),
+        Actor::agent("matrix-concurrent-node-limit", label)?,
         RuntimeOptions::new(32, Limits::builder().max_nodes_per_workspace(1).build())?,
     )?;
     let left_path = path("/left")?;
@@ -75,7 +75,7 @@ pub(crate) async fn l1_file_and_direct_node_limits(
         db.clone(),
         storage.clone(),
         Uuid::new_v4(),
-        Actor::agent("matrix-limits", label),
+        Actor::agent("matrix-limits", label)?,
         RuntimeOptions::new(32, file_limits)?,
     )?;
     let oversized = Bytes::from_static(b"four");
@@ -162,7 +162,7 @@ pub(crate) async fn l1_staged_node_limit(
         db.clone(),
         storage.clone(),
         Uuid::new_v4(),
-        Actor::agent("matrix-staged-limit", label),
+        Actor::agent("matrix-staged-limit", label)?,
         RuntimeOptions::new(32, Limits::builder().max_nodes_per_workspace(1).build())?,
     )?;
     let staged = staged_limited.stage(Duration::from_mins(5), None).await?;
@@ -197,10 +197,10 @@ pub(crate) async fn l1_search_limits(
         .max_grep_results(1)
         .build();
     let search = WorkspaceFs::new(
-        db,
-        storage,
+        Arc::clone(&db),
+        Arc::clone(&storage),
         search_workspace,
-        Actor::agent("matrix-search-limit", label),
+        Actor::agent("matrix-search-limit", label)?,
         RuntimeOptions::new(64 * 1024, search_limits)?,
     )?;
     for name in ["/a.txt", "/b.txt"] {
@@ -212,17 +212,53 @@ pub(crate) async fn l1_search_limits(
             )
             .await?;
     }
+    // INV-2：两个方言都必须在超限时返回 quota_exceeded，且不交出部分结果。
+    // 此处此前断言 `len() == 1`，把静默截断固化成了正确行为。
+    let find_error = search
+        .find(&WorkspacePath::root(), "*.txt")
+        .await
+        .expect_err("find overflow must fail instead of truncating");
     ensure!(
-        search.find(&WorkspacePath::root(), "*.txt").await?.len() == 1,
-        "{label}: find SQL limit was not enforced"
+        find_error.code == ErrorCode::QuotaExceeded,
+        "{label}: find overflow must report quota_exceeded, got {:?}",
+        find_error.code
     );
     ensure!(
-        search
-            .grep(&WorkspacePath::root(), "needle", false)
-            .await?
-            .len()
-            == 1,
-        "{label}: grep result limit was not enforced"
+        find_error.constraint.as_deref() == Some("max_find_results"),
+        "{label}: find overflow must carry the max_find_results constraint"
+    );
+
+    let grep_error = search
+        .grep(&WorkspacePath::root(), "needle", false)
+        .await
+        .expect_err("grep overflow must fail instead of truncating");
+    ensure!(
+        grep_error.code == ErrorCode::QuotaExceeded,
+        "{label}: grep overflow must report quota_exceeded, got {:?}",
+        grep_error.code
+    );
+    ensure!(
+        grep_error.constraint.as_deref() == Some("max_grep_results"),
+        "{label}: grep overflow must carry the max_grep_results constraint"
+    );
+
+    // 恰好命中上限仍须成功：溢出探测多取一行，不得把边界值误判为超限。
+    let at_limit = WorkspaceFs::new(
+        db,
+        storage,
+        search_workspace,
+        Actor::agent("matrix-search-at-limit", label)?,
+        RuntimeOptions::new(
+            64 * 1024,
+            Limits::builder()
+                .max_find_results(2)
+                .max_grep_results(2)
+                .build(),
+        )?,
+    )?;
+    ensure!(
+        at_limit.find(&WorkspacePath::root(), "*.txt").await?.len() == 2,
+        "{label}: find at exactly the limit must succeed"
     );
 
     Ok(())

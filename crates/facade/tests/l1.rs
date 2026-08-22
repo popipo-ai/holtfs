@@ -33,7 +33,7 @@ async fn fresh_fixture(inline_threshold: u64) -> (WorkspaceFs, String, Arc<Memor
             Arc::new(db),
             storage.clone(),
             uuid::Uuid::new_v4(),
-            Actor::agent("l1-test", "turn-1"),
+            Actor::agent("l1-test", "turn-1").expect("valid actor"),
             RuntimeOptions::new(inline_threshold, Limits::default())
                 .expect("valid test runtime options"),
         )

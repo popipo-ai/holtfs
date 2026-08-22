@@ -152,7 +152,7 @@ pub(crate) fn path(value: &str) -> Result<WorkspacePath> {
 }
 
 pub(crate) fn op_ctx() -> OpCtx<'static> {
-    OpCtx::autonomous(Actor::agent("contract-session", "contract-turn"))
+    OpCtx::autonomous(Actor::agent("contract-session", "contract-turn").expect("valid actor"))
 }
 
 pub(crate) fn idempotent_ctx(key: &str) -> OpCtx<'static> {
@@ -289,9 +289,9 @@ pub(crate) async fn verify_postgres_v1_upgrade(postgres_url: &str) -> Result<()>
     );
     let applied = holtfs_schema::migrate(&mut connection, holtfs_core::Dialect::Postgres, &schema)
         .await
-        .context("upgrade PostgreSQL fixture from v1 to v2")?;
+        .context("upgrade PostgreSQL fixture from v1 to the current contract")?;
     ensure!(
-        applied == [2],
+        applied == [2, 3],
         "unexpected PostgreSQL upgrade plan: {applied:?}"
     );
     let row = sqlx::query(&format!(
@@ -311,6 +311,52 @@ pub(crate) async fn verify_postgres_v1_upgrade(postgres_url: &str) -> Result<()>
         .await
         .context("verify upgraded PostgreSQL schema")?;
     ensure!(drifts.is_empty(), "upgraded PostgreSQL drift: {drifts:?}");
+
+    verify_postgres_name_integrity_constraint(&mut connection, &schema).await
+}
+
+/// 契约 v3：PG 侧的 `nodes_name_no_control_chars` 必须在 DB 层不可绕过，且被
+/// `verify()` 核对（D3-3）——否则手工 DROP 后 doctor 不报 drift，纵深防御落空。
+async fn verify_postgres_name_integrity_constraint(
+    connection: &mut sqlx::AnyConnection,
+    schema: &str,
+) -> Result<()> {
+    let insert = format!(
+        "INSERT INTO {schema}.nodes (id, workspace_id, parent_id, name, kind) VALUES \
+         (gen_random_uuid(), gen_random_uuid(), NULL, $1, 'directory')"
+    );
+    for name in ["a\nb", "a\tb", "a\u{7f}b", "a\u{1b}[31mb"] {
+        let rejected = sqlx::query(&insert)
+            .bind(name)
+            .execute(&mut *connection)
+            .await;
+        ensure!(
+            rejected.is_err(),
+            "PostgreSQL must reject raw-SQL name {name:?} under contract v3"
+        );
+    }
+    // 合法名仍必须写得进去——CHECK 不得过度收紧。
+    sqlx::query(&insert)
+        .bind("ordinary-name")
+        .execute(&mut *connection)
+        .await
+        .context("contract v3 CHECK must still admit ordinary names")?;
+
+    sqlx::query(&format!(
+        "ALTER TABLE {schema}.nodes DROP CONSTRAINT nodes_name_no_control_chars"
+    ))
+    .execute(&mut *connection)
+    .await
+    .context("drop the v3 constraint to prove verify() detects its absence")?;
+    let drifts = holtfs_schema::verify(connection, holtfs_core::Dialect::Postgres, schema)
+        .await
+        .context("verify after dropping the v3 constraint")?;
+    ensure!(
+        drifts
+            .iter()
+            .any(|drift| drift.contains("nodes_name_no_control_chars")),
+        "verify() must report the dropped v3 constraint as drift, got: {drifts:?}"
+    );
     Ok(())
 }
 

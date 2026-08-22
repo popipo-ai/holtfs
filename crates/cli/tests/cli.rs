@@ -112,7 +112,10 @@ async fn sqlite_migrate_status_and_doctor_pass() {
         .expect("parse migration");
     let result = execute(&up).await.expect("migrate SQLite");
     assert_eq!(result.exit_code(), 0);
-    assert!(rendered(&result, true).contains("\"current_version\":2"));
+    assert!(rendered(&result, true).contains(&format!(
+        "\"current_version\":{}",
+        holtfs_schema::SCHEMA_VERSION
+    )));
 
     let status = Cli::try_parse_from([
         "holtfs",

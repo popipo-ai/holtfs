@@ -163,7 +163,7 @@ pub(crate) async fn shell_contract(
         db,
         storage.clone(),
         Uuid::new_v4(),
-        Actor::agent("matrix-shell", label),
+        Actor::agent("matrix-shell", label)?,
         RuntimeOptions::new(32, Limits::default())?,
     )?;
     let shell = Shell::new(fs.clone());

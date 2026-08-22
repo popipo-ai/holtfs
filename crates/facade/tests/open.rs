@@ -33,8 +33,10 @@ async fn open_rejects_v1_without_mutating_it_then_migration_opens() {
     holtfs_schema::migrate(&mut connection, holtfs::Dialect::Sqlite, "holtfs")
         .await
         .expect("migrate fixture");
+    // 版本门禁按 max(version) 判定，故降级到 v1 必须删掉 v1 之上的全部记账行，
+    // 否则新增契约版本时该 fixture 会静默退化成「已是最新」。
     connection
-        .execute("DELETE FROM holtfs_schema_migrations WHERE version=2")
+        .execute("DELETE FROM holtfs_schema_migrations WHERE version>1")
         .await
         .expect("mark fixture as v1");
     drop(connection);
@@ -42,7 +44,7 @@ async fn open_rejects_v1_without_mutating_it_then_migration_opens() {
     let error = open(
         sqlite_config(url.clone()),
         Uuid::new_v4(),
-        Actor::agent("facade-open", "readonly"),
+        Actor::agent("facade-open", "readonly").expect("valid actor"),
     )
     .await
     .expect_err("read-only open must reject v1");
@@ -63,7 +65,7 @@ async fn open_rejects_v1_without_mutating_it_then_migration_opens() {
     let filesystem = open_with_migration(
         sqlite_config(url),
         Uuid::new_v4(),
-        Actor::agent("facade-open", "migrate"),
+        Actor::agent("facade-open", "migrate").expect("valid actor"),
     )
     .await
     .expect("migration convenience should open v2");
@@ -79,7 +81,7 @@ async fn open_reports_missing_schema_without_provisioning() {
     let error = open(
         sqlite_config(file_url(&file)),
         Uuid::new_v4(),
-        Actor::agent("facade-open", "missing"),
+        Actor::agent("facade-open", "missing").expect("valid actor"),
     )
     .await
     .expect_err("empty database must not be provisioned by open");
@@ -91,7 +93,7 @@ async fn open_rejects_isolated_memory_url_with_actionable_hint() {
     let error = open_with_migration(
         sqlite_config("sqlite::memory:".to_string()),
         Uuid::new_v4(),
-        Actor::agent("facade-open", "memory"),
+        Actor::agent("facade-open", "memory").expect("valid actor"),
     )
     .await
     .expect_err("isolated memory database cannot cross facade connections");

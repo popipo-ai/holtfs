@@ -204,6 +204,80 @@ async fn command_errors_binary_data_and_flag_boundaries_are_stable() {
     assert_eq!(stderr_error(&redirect).code, ErrorCode::UnsupportedSyntax);
 }
 
+/// INV-1d + `grep -r` 方案 A：元数据渲染的行数守恒，且路径前缀由「结果可能来自
+/// 多个文件」而非 flag 决定。
+#[tokio::test]
+async fn metadata_output_is_line_conserving_and_grep_prefixes_by_target_kind() {
+    let (filesystem, shell) = fixture(Limits::default()).await;
+    assert_eq!(shell.exec("mkdir -p -- /d/sub").await.status, 0);
+    for (path_text, body) in [("/d/a.txt", "needle\n"), ("/d/sub/b.txt", "needle\n")] {
+        filesystem
+            .write(
+                &path(path_text),
+                Bytes::from(body.as_bytes().to_vec()),
+                WriteOpts::new().with_mime_type("text/plain"),
+            )
+            .await
+            .expect("seed file");
+    }
+
+    // 目录目标：恒带路径前缀，多文件命中可归属——`-r` 在此为 no-op。
+    let directory_grep = shell.exec("grep needle /d").await;
+    assert_eq!(directory_grep.status, 0, "{}", directory_grep.stderr);
+    assert_eq!(
+        &directory_grep.stdout[..],
+        b"/d/a.txt:needle\n/d/sub/b.txt:needle\n"
+    );
+    assert_eq!(
+        shell.exec("grep -r needle /d").await.stdout,
+        directory_grep.stdout,
+        "-r must not change directory-target output"
+    );
+
+    // 单文件目标：输出裸行；`-n` 只加行号，不加路径（GNU 行为）。
+    assert_eq!(
+        &shell.exec("grep needle /d/a.txt").await.stdout[..],
+        b"needle\n"
+    );
+    assert_eq!(
+        &shell.exec("grep -n needle /d/a.txt").await.stdout[..],
+        b"1:needle\n"
+    );
+
+    // 上限计的是检索命中数而非打印行数：`find /d` 把 `/d` 自身算作一个命中
+    // （GNU find 同样打印起点目录），`-type f` 是检索之后的客户端过滤。
+    // 因此 2 个文件 + 目录自身 = 3 个命中，上限 3 通过、上限 2 失败。
+    let (_, bounded) = fixture(Limits::builder().max_find_results(3).build()).await;
+    assert_eq!(bounded.exec("mkdir -p -- /d/sub").await.status, 0);
+    assert_eq!(bounded.exec("echo x > /d/a.txt").await.status, 0);
+    let within = bounded.exec("find /d").await;
+    assert_eq!(within.status, 0, "{}", within.stderr);
+    assert_eq!(&within.stdout[..], b"/d\n/d/a.txt\n/d/sub\n");
+
+    let (_, tight) = fixture(Limits::builder().max_find_results(2).build()).await;
+    assert_eq!(tight.exec("mkdir -p -- /d/sub").await.status, 0);
+    assert_eq!(tight.exec("echo x > /d/a.txt").await.status, 0);
+    let over = tight.exec("find /d -type f").await;
+    assert_ne!(over.status, 0, "the search root counts toward the limit");
+    assert_eq!(stderr_error(&over).code, ErrorCode::QuotaExceeded);
+
+    // 行数守恒：渲染行数 == 条目数，任何名字都不能多造出一行。
+    for (source, expected_lines) in [
+        ("ls -l -- /d", 2), // a.txt + sub
+        ("find /d -type f", 2),
+        ("tree -- /d", 4), // 根行 + a.txt + sub + sub/b.txt
+        ("log --last 3", 3),
+    ] {
+        let execution = shell.exec(source).await;
+        assert_eq!(execution.status, 0, "{source}: {}", execution.stderr);
+        let lines = execution
+            .stdout
+            .split_inclusive(|byte| *byte == b'\n')
+            .count();
+        assert_eq!(lines, expected_lines, "line count for `{source}`");
+    }
+}
+
 #[tokio::test]
 async fn every_builtin_has_a_structured_error_path() {
     let (_, shell) = fixture(Limits::default()).await;
@@ -226,6 +300,14 @@ async fn every_builtin_has_a_structured_error_path() {
         ("head", ErrorCode::InvalidInput),
         ("tail", ErrorCode::InvalidInput),
         ("wc", ErrorCode::InvalidInput),
+        // INV-3：退化参数在边界拒绝，不静默接受。
+        ("head -n 0 -- /notes/a.txt", ErrorCode::InvalidInput),
+        ("tail -n 0 -- /notes/a.txt", ErrorCode::InvalidInput),
+        ("grep '' /notes", ErrorCode::InvalidInput),
+        ("echo text | grep ''", ErrorCode::InvalidInput),
+        // INV-1：控制字符在路径边界被拒绝，而非转义后放行。
+        ("cat -- '/a\nb'", ErrorCode::InvalidPath),
+        ("mkdir -- '/a\tb'", ErrorCode::InvalidPath),
     ];
     for (source, expected) in cases {
         let execution = shell.exec(source).await;
@@ -272,8 +354,25 @@ async fn output_and_append_limits_fail_without_partial_file_writes() {
         .expect("read unchanged file");
     assert_eq!(&content.data[..], b"1234\n");
 
+    // INV-2：超过 max_grep_results 必须结构化失败，而非交出截断结果。
+    // 此断言此前固化的是相反行为（status 0 + 只输出第一个命中），
+    // 那正是 agent 得出「全部匹配就这些」假结论的成因。
     let (_, shell) = fixture(Limits::builder().max_grep_results(1).build()).await;
     let bounded_grep = shell.exec("echo 'hit\nhit' | grep hit").await;
-    assert_eq!(bounded_grep.status, 0);
-    assert_eq!(&bounded_grep.stdout[..], b"hit\n");
+    assert_ne!(bounded_grep.status, 0, "truncation must not report success");
+    assert!(
+        bounded_grep.stdout.is_empty(),
+        "no partial results may be emitted on overflow"
+    );
+    let bounded_error = stderr_error(&bounded_grep);
+    assert_eq!(bounded_error.code, ErrorCode::QuotaExceeded);
+    assert_eq!(
+        bounded_error.constraint.as_deref(),
+        Some("max_grep_results")
+    );
+
+    // 恰好命中上限仍是成功路径——溢出探测不得把边界值误判为超限。
+    let at_limit = shell.exec("echo 'hit\nmiss' | grep hit").await;
+    assert_eq!(at_limit.status, 0);
+    assert_eq!(&at_limit.stdout[..], b"hit\n");
 }

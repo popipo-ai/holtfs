@@ -658,6 +658,9 @@ pub async fn list(
 }
 
 /// 子树 glob 检索。
+///
+/// 超过 `limit` 时返回 `quota_exceeded` 而非截断结果（INV-2，`specs/feat/0009`
+/// §4.2）：agent 不能从一次成功响应里得出「全 workspace 只有这 N 个匹配」的假结论。
 pub async fn find(
     db: &dyn DbAdapter,
     ws: Uuid,
@@ -671,10 +674,29 @@ pub async fn find(
     } else {
         Some(db.resolve_path(ws, path, read_ctx.reborrow()).await?.id)
     };
-    db.find(ws, under, glob, limit, read_ctx).await
+    let found = db
+        .find(
+            ws,
+            under,
+            glob,
+            probe_limit(limit, "max_find_results")?,
+            read_ctx,
+        )
+        .await?;
+    ensure_within_result_limit(
+        found,
+        limit,
+        "find",
+        "entries",
+        "max_find_results",
+        "narrow the search: pass a more specific path or -name pattern",
+    )
 }
 
 /// 内容检索。
+///
+/// 超限语义同 [`find`]；pattern 的退化形态（空、含控制字符）在任何 DB 往返之前
+/// 拒绝（INV-3，`specs/feat/0009` §4.3）。
 pub async fn grep(
     db: &dyn DbAdapter,
     ws: Uuid,
@@ -684,13 +706,90 @@ pub async fn grep(
     limit: NonZeroU64,
     mut read_ctx: DbReadCtx<'_>,
 ) -> Result<Vec<GrepHit>, FsError> {
+    validate_grep_pattern(pattern)?;
     let under = if path.is_root() {
         None
     } else {
         Some(db.resolve_path(ws, path, read_ctx.reborrow()).await?.id)
     };
-    db.grep(ws, under, pattern, ignore_case, limit, read_ctx)
-        .await
+    let hits = db
+        .grep(
+            ws,
+            under,
+            pattern,
+            ignore_case,
+            probe_limit(limit, "max_grep_results")?,
+            read_ctx,
+        )
+        .await?;
+    ensure_within_result_limit(
+        hits,
+        limit,
+        "grep",
+        "matches",
+        "max_grep_results",
+        "narrow the search: pass a more specific path or a longer pattern",
+    )
+}
+
+/// 校验 grep pattern：非空且无控制字符。
+///
+/// 空 pattern 匹配一切（退化为「返回全部内容」），含 `\n` 的 pattern 在行导向
+/// 匹配下永不命中——两者都会让 agent 误读结果，故在边界拒绝。
+fn validate_grep_pattern(pattern: &str) -> Result<(), FsError> {
+    if pattern.is_empty() {
+        return Err(
+            FsError::new(ErrorCode::InvalidInput, "grep pattern must not be empty")
+                .with_hint("pass a non-empty substring to search for")
+                .with_constraint("grep_pattern"),
+        );
+    }
+    if pattern.chars().any(char::is_control) {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            "grep pattern must not contain control characters",
+        )
+        .with_hint(
+            "grep matches within a single line; a pattern with control characters can never match",
+        )
+        .with_constraint("grep_pattern"));
+    }
+    Ok(())
+}
+
+/// 有界检索的探测上限：多取一行，用来判定实际结果是否溢出配置上限。
+///
+/// 判定放在 core 而非 adapter（`specs/feat/0009` D4）：port trait 签名不变，且
+/// 截断语义只有一处实现，双方言不可能分歧。
+fn probe_limit(limit: NonZeroU64, constraint: &'static str) -> Result<NonZeroU64, FsError> {
+    limit.checked_add(1).ok_or_else(|| {
+        FsError::new(
+            ErrorCode::Internal,
+            "configured result limit leaves no room for the overflow probe",
+        )
+        .with_constraint(constraint)
+    })
+}
+
+/// 探测行命中即判超限：返回结构化失败，绝不交出部分结果。
+fn ensure_within_result_limit<T>(
+    results: Vec<T>,
+    limit: NonZeroU64,
+    operation: &'static str,
+    noun: &'static str,
+    constraint: &'static str,
+    hint: &'static str,
+) -> Result<Vec<T>, FsError> {
+    let found = u64::try_from(results.len()).unwrap_or(u64::MAX);
+    if found > limit.get() {
+        return Err(FsError::new(
+            ErrorCode::QuotaExceeded,
+            format!("{operation} matched more than {} {noun}", limit.get()),
+        )
+        .with_hint(hint)
+        .with_constraint(constraint));
+    }
+    Ok(results)
 }
 
 /// 节点元信息。

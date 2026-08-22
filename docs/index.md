@@ -5,6 +5,7 @@
 ## Guides
 
 - [SDK 与发布指南](./sdk.md) — 平台兼容、安装、最小权限、事务边界、adopt/GC 与升级
+- [Agent 信任边界](./agent-trust-boundary.md) — 元数据可信 / 内容不可信的通道分离、有界检索的失败语义、错误契约
 
 ## ADR（Architecture Decision Records）
 

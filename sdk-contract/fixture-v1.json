@@ -6,7 +6,7 @@
   "file": "/notes/payload.bin",
   "empty_file": "/empty.bin",
   "missing_path": "/notes/missing",
-  "invalid_paths": ["relative", "/notes/../escape", "/notes/nul\u0000byte", "/notes/trailing/"],
+  "invalid_paths": ["relative", "/notes/../escape", "/notes/nul\u0000byte", "/notes/trailing/", "/notes/line\nbreak", "/notes/tab\tfield", "/notes/del\u007f", "/notes/esc\u001b[31m"],
   "content_bytes": [0, 104, 105, 255, 10],
   "mime_type": "application/octet-stream",
   "shell_source": "cat -- /notes/payload.bin",
