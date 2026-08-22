@@ -11,6 +11,12 @@ HoltFS 的安全现状是「**防护存在且经过验证，但散落**」：路
 2. **脱敏契约**：agent 面向错误的脱敏规则从「点状补丁 + review 人盯」升级为成文规则 + 机械门禁；
 3. **门禁矩阵**：每条安全规则标注「在哪强制 + 哪个测试/扫描钉死」，新防线（G1/G2）把脱敏从人肉 review 变成 CI 自动拦截。
 
+**严格度哲学（本 spec 的最高指导原则）**：HoltFS 是 for agent 的 **fs**，不是合规框架。安全边界必须**薄而硬**——只守「接受了就破坏产品承诺」的少数红线，其余一切交给 agent 判断。为此所有约束分三层：
+
+- **Tier 0 · 红线（硬拒绝，不可配置，不可关闭）**：接受了就会出安全/完整性事故的值——workspace 逃逸、NUL、用户代码执行、业务表访问、部分写/随机写、伪造能力。特征：agent 的正常文件操作**永远碰不到**它们；被拒绝的输入只可能来自攻击或 bug。
+- **Tier 1 · 策略拒绝（拒绝，但必须教会）**：agent 可能无意撞上的策略边界（限额、能力缺失、退化参数）。拒绝时错误必须**自描述**——code 能区分「你的输入问题 / 撞了哪个限额 / 后端不支持 / 状态冲突重试」，`hint` 必须给出可执行的纠正动作（撞了哪个限额、调哪个配置、正确写法是什么）。**策略拒绝永远不允许显得像「误报」**——它必须指名被违反的规则与补救路径。
+- **Tier 2 · 宽容区（接受并做合理的事）**：有唯一合理语义、拒绝纯属学究的输入。典型如 vacuous 成功（GNU 语义）。哪些行为属于本层由 spec 显式登记（见 §3.1），不允许实现里静默新增。
+
 **明确不做**：不新增运行时功能；不引入鉴权（§3「不接管授权判定」不变）；不评估网络面（HTTP server 已按 [spike-http-server-evaluation](../../docs/research/spike-http-server-evaluation.md) 推迟，本 spec 只在 THREAT_MODEL 留占位节）；不重复造轮子——已存在且有测试的防线只登记证据，不改实现。
 
 ## 2. 威胁模型
@@ -67,7 +73,7 @@ PostgreSQL/SQLite · S3/local/memory
 以下条款是**规范性的**（normative）；每条在 §4 有强制点与证据。编号稳定，后续 spec 引用编号。
 
 - **R1 错误脱敏**：agent 面向的错误（`FsError` 六字段及其全部下游：shell stderr JSON、CLI 输出、三语言 SDK 异常）**永不包含**连接串 userinfo、S3 secret、endpoint/bucket、宿主绝对路径、SQL 原文、驱动原始报错体。完整 cause 只允许出现在宿主侧日志通道。
-- **R2 输入拒绝**：一切跨信任边界的值（路径、glob、pattern、name、actor、配置）在解析期拒绝非法形态，不清洗、不截断、不规整后继续。
+- **R2 输入分层处理**：Tier 0 值（逃逸、NUL 等）在解析期硬拒绝，不清洗、不截断、不规整后继续，且不可配置；Tier 1 策略边界拒绝时必须满足 R10 的教学要求；Tier 2 输入接受并按登记的合理语义执行。任何行为不得在未修订本 spec 的情况下跨层迁移。
 - **R3 受限写**：写路径恒为整体覆写/追加/软删除/移动；不存在部分写、随机写、文件锁的任何入口（含 FFI 与 shell）。
 - **R4 不执行**：不 fork、不执行用户代码、不读宿主 PATH、不 patch 宿主运行时；shell 只分发注册表内命令。
 - **R5 表所有权**：只读写可配 `holtfs` schema 内的自有表；无跨 schema 读写、无访问业务表的 API、无裸 SQL 逃生舱（含 SDK）。
@@ -75,6 +81,23 @@ PostgreSQL/SQLite · S3/local/memory
 - **R7 输出完整**：agent 不得从成功响应得出假结论——元数据不携带控制字符（INV-1）、有界结果不静默截断（INV-2）、退化参数显式拒绝（INV-3）。引用 0009，不重复定义。
 - **R8 有界执行**：文件/节点/检索/输出/超时/生命周期限额全部非零可配，`orphan_grace > operation_timeout`；超限恒为结构化 `quota_exceeded`/`timeout`。
 - **R9 内存与并发安全**：`#![forbid(unsafe_code)]`（sdk-node 按 ADR-0009 为 `deny`）；无 `block_on`；生产路径无 `unwrap`/`expect`/可及 panic；外部值参与运算一律 checked。
+- **R10 错误可辨识**：每个 agent/集成商面向的拒绝必须自证身份——是真实故障还是策略拒绝，一看便知：
+  1. `code` 语义稳定可分类：`invalid_input`/`invalid_path`（输入问题）、`quota_exceeded`/`timeout`（限额/预算）、`unsupported`/`unsupported_syntax`（能力）、`conflict`/`idempotency_conflict`/`already_exists`（状态，可重试）、`not_found`/`wrong_kind` 等（命名空间事实）；
+  2. 策略类拒绝（Tier 1）**必须携带 `hint`**，且 hint 必须指名被违反的具体规则与纠正动作（哪个限额、哪个配置项、正确写法），不允许只有事实陈述；
+  3. 公开文档维护一张 code →「真错误/策略拒绝 + 怎么办」对照表（docs/errors 参考，shell `errors.md` 素材的 v1.1 前身）；
+  4. 「这条拒绝是故意的」永远不需要靠猜测或读源码确认。
+
+### 3.1 Tier 2 宽容区登记与灰区复审
+
+首批灰区行为已经 owner 复审拍板（2026-08-22）：
+
+| 行为 | 层归属 | 语义 | 落地路径 |
+|---|---|---|---|
+| `head`/`tail -n 0` | **Tier 2（放宽）** | GNU 语义：空输出、退出 0（vacuous 成功） | 修订 0009 INV-3 相应条款后实施 |
+| 空 grep pattern | **Tier 1（保持拒绝）** | `invalid_input` + hint 教学：「GNU 空 pattern 匹配所有行；HoltFS 视为可能的插值 bug——传非空 pattern」 | hint 质量由 G5 门禁覆盖 |
+| 路径尾部斜杠 `/notes/` | **Tier 2（v1.1 放宽）** | 目录语义明确时规范化为 `/notes` 接受 | 需修订 0001/0009 的 `WorkspacePath` 边界与四 SDK parity fixture，单独实施项 |
+
+后续行为跨层迁移一律先修订本表与相关 spec，不允许实现里静默漂移。
 
 ## 4. 强制点与证据矩阵
 
@@ -91,6 +114,7 @@ PostgreSQL/SQLite · S3/local/memory
 | R7 | core/fs、shell 输出 | 0011 验证矩阵（INV-1/2/3 不变量→证据映射） | 无 |
 | R8 | `Limits::validate`、core/fs 超时层、adapter 配额检查 | 配置验证单测、六组合限额契约用例（`l1_file_and_direct_node_limits` 等）、并发节点上限竞态用例 | 无 |
 | R9 | crate 根 lint、`sdk-native-safety` 门禁 | forbid/deny 扫描、无 `block_on`/生产 `unwrap` 扫描（review 批次固化）、clippy-strict（`unwrap_used`/`expect_used`/`indexing_slicing`/`panic` 升级 deny） | 无 |
+| R10 | 错误构造点 + 文档 | 现有 hint 覆盖为惯例但无契约 | **G5**（hint 质量门禁 + code 对照表） |
 
 ## 5. 新增工作（本 spec 的实现面）
 
@@ -114,10 +138,15 @@ CI 增加静态扫描（Makefile target，纳入 `make deny` 同级）：禁止�
 
 `THREAT_MODEL.md` 加入 CLI/Go/npm/Python 各打包目标的许可文件同级（与 LICENSE 并列）；`sdk-artifact-audit` 增加「制品包含 THREAT_MODEL.md」断言。
 
+### G5 · 错误可辨识门禁（R10 的机械保障）
+
+- **hint 质量测试**：core 增加覆盖全部策略类 `ErrorCode`（`invalid_input`/`invalid_path`/`quota_exceeded`/`unsupported`/`unsupported_syntax`/`conflict`/`idempotency_conflict`/`already_exists`）的断言——每个面向 agent 的构造点产出必须携带非空 `hint`，且 hint 不含「联系管理员」式空话（最小长度 + 必含规则名或动作动词的轻量启发式）；
+- **code 对照表**：docs 新增错误参考页（每 code 一行：含义 / 是真错误还是策略拒绝 / 怎么办），shell/CLI/SDK 文档链接它；CI 加「`ErrorCode::as_str()` 全集 ⊆ 对照表」的一致性测试，新增 code 不加文档即编译期/测试期失败。
+
 ## 6. Interface deltas
 
 - 无公开 API 变更、无 schema 变更、无配置项新增。
-- 新增：`THREAT_MODEL.md`（文档）、`error_redaction_contract`（契约矩阵用例）、脱敏源码门禁（Makefile + CI job）、发布物内容 +1 文件。
+- 新增：`THREAT_MODEL.md`（文档）、`error_redaction_contract`（契约矩阵用例）、脱敏源码门禁（Makefile + CI job）、发布物内容 +1 文件、docs 错误参考页（code 对照表）。
 - 文档接线：README 增加 Security 一节（链接 THREAT_MODEL 与 docs/sdk.md 最小权限模板）；docs/index.md 登记。
 
 ## 7. Exit gate
@@ -126,7 +155,8 @@ CI 增加静态扫描（Makefile target，纳入 `make deny` 同级）：禁止�
 2. G2 门禁在 CI 绿，且对一次人工植入的 `{e}` 泄漏必须拦截（提交验证后回滚）；
 3. `THREAT_MODEL.md` 与本 spec §2/§3/§4 逐节对应，证据矩阵中每条引用真实存在；
 4. G4 打包断言通过（`make test-package-sdk`）；
-5. README/docs 索引同步；本 spec 转 Implemented。
+5. G5：策略类 code 的 hint 断言与 code 对照表一致性测试绿；抽查任一策略拒绝，仅读错误即可判断「真错误还是策略拒绝 + 怎么办」；
+6. README/docs 索引同步；本 spec 转 Implemented。
 
 ## 8. 决策记录
 
@@ -134,6 +164,7 @@ CI 增加静态扫描（Makefile target，纳入 `make deny` 同级）：禁止�
 - **D2 · 脱敏用「注入测试 + 源码 lint」双层而非类型层**：曾评估用 newtype 把「已脱敏消息」编码进类型系统（`SanitizedMessage`），结论是不做——`FsError::new` 的调用点遍布六个 crate，类型改造收益小于侵入；注入测试（G1）直接验证行为，lint（G2）覆盖增量代码路径。
 - **D3 · 不定义网络面威胁**：HTTP server 已 DEFER（spike-http-server-evaluation）；THREAT_MODEL 只留占位节，届时按该 memo 的 GO 触发条件重启评估。
 - **D4 · 不做形式化/外部审计承诺**：本体系是自证契约 + 机械门禁；第三方安全审计是发布渠道成熟后的运维动作，不写进代码承诺。
+- **D5 · 严格度三层哲学（owner 复审 2026-08-22 已拍板）**：安全边界「薄而硬」——Tier 0 红线硬拒绝且 agent 正常工作永不触碰；Tier 1 策略拒绝必须满足 R10 教学要求；Tier 2 宽容区登记制。灰区复审结论：`head/tail -n 0` 与路径尾部斜杠放宽入 Tier 2（前者修订 0009 INV-3、后者修订 0001/0009 路径边界与 parity fixture，均为独立实施项）；空 grep pattern 保持 Tier 1 拒绝但 hint 必须教学（GNU 语义对照 + 纠正动作）。本 spec 不回写历史 spec 结论，只登记决定与落地路径。
 
 ## 9. Cross-references
 
