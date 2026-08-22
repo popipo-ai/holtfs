@@ -86,9 +86,14 @@ v1.1 只支持**全 workspace** 的水位回滚。「只撤销某个 actor 的�
 
 `WorkspaceFs` 增加 `savepoint()` / `undo_to()`（§2.1/§2.2 签名）；`Savepoint`/`UndoOpts`/`UndoReport` 均为 `#[non_exhaustive]` + serde。L2 shell 增加 `undo --since <savepoint-token>`?——**不做**：shell 的 undo 保持单文件；会话级 undo 走 L1/SDK（L2 暴露待真实需求，避免 speculative surface）。SDK 四语言在 P5 实施时同步 parity fixture 增加 savepoint/undo_to 用例。
 
-### 3.3 与 staging 的关系
+### 3.3 与 staging 的关系（并立的两种写保护模式）
 
-两者正交：staging 是「提交前不可见」，savepoint-undo 是「提交后可倒回」。文档必须写清二选一的使用场景（staging=评审前；undo=已生效后）。
+staging（事前评审）与 savepoint-undo（事后回滚）是 HoltFS **并立支持、地位相等的两种写保护模式**，不是彼此的替代品，也不存在「二选一」的规劝：
+
+- **staging**：提交前不可见——适用于评审流、沙箱回写（sandbox writeback）；
+- **undo**：生效后可倒回——适用于直写流（含 shell 直通，agent「写了马上读回」的原生工作方式）。
+
+宿主按产品形态自由选择：单用其一、按操作混用（默认直写 + 敏感操作评审）、或全量叠加（直写兜底 + 评审拦截敏感面）——实现上两种模式完整支持、互不排他。HoltFS 不替宿主做偏好预设；文档只如实写明各自覆盖的相位（事前/事后）与代价（staging 需全程走 session 且暂存内容读不回；undo 需处理冲突报告），评审漏网时 undo 也是 staging 流的兜底。
 
 ## 4. 验证要点（verification-plan 另出）
 
