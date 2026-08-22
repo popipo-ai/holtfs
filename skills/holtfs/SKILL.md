@@ -1,0 +1,36 @@
+---
+name: holtfs
+description: Versioned, auditable workspace filesystem for agents — file tree in the host's database, bytes in object storage, restricted shell on top. Use when the agent needs to read/write/search files in a HoltFS workspace.
+---
+
+# HoltFS
+
+You have a workspace filesystem. Files live in a database (with full version history and an audit log); large/binary content lives in object storage. Everything you do is recorded with your actor identity.
+
+## How to use it — pick one
+
+| Situation | Use |
+|---|---|
+| Your host gives you a single shell-style tool (e.g. `workspace_shell("ls -la /notes")`) | **Shell pass-through** — write commands from [commands.md](commands.md) |
+| Your host maps individual tools (`read`/`write`/`grep`/`move`…) | **Semantic tools** — same semantics, one call per operation |
+
+Both forms execute the same restricted operation set; neither can escape the workspace.
+
+## Hard rules (never negotiable)
+
+1. **Only four writes exist**: full overwrite, append, soft-delete (recoverable), move. There is no partial/random write, no chmod/symlink, no external command execution.
+2. **Paths never leave the workspace**: absolute workspace paths only; `..`, `.` segments, NUL, and control characters are rejected.
+3. **Errors are structured JSON, not prose**: `{"code","message","hint","path","constraint","retryable"}`. Read `code` first, follow `hint`, then consult [errors.md](errors.md) for the recovery play.
+
+## Files in this skill
+
+- [commands.md](commands.md) — the 18 shell commands, flags, pipeline rules, rejected syntax
+- [errors.md](errors.md) — every error code and how to recover from it
+- [recipes.md](recipes.md) — copy-paste workflows: save context, produce artifacts, stage a reviewed change set, undo mistakes
+
+## Conventions that will save you turns
+
+- `rm` is a **soft delete**: removed entries come back with `restore` — it is safe to use.
+- Every write is audited; `log -- path` shows the operation history and `undo -- path <revision-id>` rolls a file back to an earlier revision.
+- Search prefers `grep`/`find` over reading whole directories: single-command `grep pattern /path` is pushed down to the database.
+- Limits exist (file size, result counts, output bytes). Hitting one returns `quota_exceeded` with the limit name in `constraint` — narrow your operation instead of retrying.

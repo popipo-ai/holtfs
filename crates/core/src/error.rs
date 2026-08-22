@@ -365,6 +365,7 @@ mod tests {
     #[test]
     fn docs_table_covers_all_error_codes() {
         const DOCS: &str = include_str!("../../../docs/errors.md");
+        const SKILL: &str = include_str!("../../../skills/holtfs/errors.md");
         for code in ALL_CODES {
             let anchor = format!("`{}`", code.as_str());
             assert!(
@@ -372,16 +373,23 @@ mod tests {
                 "docs/errors.md is missing a row for `{}`",
                 code.as_str()
             );
+            assert!(
+                SKILL.contains(&anchor),
+                "skills/holtfs/errors.md is missing a play for `{}`",
+                code.as_str()
+            );
         }
         // 反向：表中的每个 code 必须能反序列化为真实 variant（防文档写了不存在的 code）
-        for line in DOCS.lines().filter(|line| line.starts_with("| `")) {
-            let token = line
-                .split('`')
-                .nth(1)
-                .expect("table row must start with a backticked code");
-            let json = format!("\"{token}\"");
-            serde_json::from_str::<ErrorCode>(&json)
-                .unwrap_or_else(|_| panic!("docs/errors.md lists unknown code `{token}`"));
+        for doc in [DOCS, SKILL] {
+            for line in doc.lines().filter(|line| line.starts_with("| `")) {
+                let token = line
+                    .split('`')
+                    .nth(1)
+                    .expect("table row must start with a backticked code");
+                let json = format!("\"{token}\"");
+                serde_json::from_str::<ErrorCode>(&json)
+                    .unwrap_or_else(|_| panic!("error table lists unknown code `{token}`"));
+            }
         }
     }
 
