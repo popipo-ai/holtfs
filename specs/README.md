@@ -29,7 +29,9 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | [feat/0009-agent-output-integrity-design](./feat/0009-agent-output-integrity-design.md) | Design | Implemented | agent 结论可信性契约：元数据完整性（INV-1）、有界结果诚实性（INV-2）、退化参数拒绝（INV-3）；数据/元数据通道分离 |
 | [feat/0010-agent-output-integrity-impl-plan](./feat/0010-agent-output-integrity-impl-plan.md) | Impl-plan | Implemented | 0009 的落地顺序：core 校验边界 → 有界检索 → shell 表面 → schema 契约 v3 → SDK/文档收口 |
 | [feat/0011-agent-output-integrity-verification-plan](./feat/0011-agent-output-integrity-verification-plan.md) | Verification-plan | Implemented | INV-1/2/3 的不变量→证据映射、跨方言一致性验证方式、被改写旧断言的回归防护清单 |
-| [feat/0012-security-policy-design](./feat/0012-security-policy-design.md) | Design | Draft | 安全策略体系：威胁模型、R1..R9 安全契约、脱敏金丝雀注入测试（G1）与源码门禁（G2）、THREAT_MODEL.md 成文与发布物接线 |
+| [feat/0012-security-policy-design](./feat/0012-security-policy-design.md) | Design | Draft | 安全策略体系：威胁模型、R1..R10 安全契约、脱敏金丝雀注入测试（G1）与源码门禁（G2）、THREAT_MODEL.md 成文与发布物接线 |
+| [feat/0013-savepoint-session-undo-design](./feat/0013-savepoint-session-undo-design.md) | Design | Draft | P5：savepoint（op_log 水位）与会话级 undo（前滚补偿 + 冲突报告）；op_log detail 增补 from_parent/from_name |
+| [feat/0014-approval-events-design](./feat/0014-approval-events-design.md) | Design | Draft | P5：审批事件接口（EventSink/DomainEvent）；事件≠门、提交后发射、best-effort 可丢弃 + op_log 轮询对账 |
 
 ### schema/
 
