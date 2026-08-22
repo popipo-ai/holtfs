@@ -435,6 +435,7 @@ impl StagingSession {
 - **语义与 Unix 对齐但受限**：写只经 `>`（整体覆写）/`>>`（append，inline 限定）；无部分写；`rm` 即软删除。
 - 管道：内存流式连接；**下推规则**：`grep pattern path` 单命令整条下推为 SQL；含管道的序列第一段下推、后续内存处理。
 - 输出：与 coreutils 对齐（`ls -l` 列格式、`grep -n` 前缀）；**stderr 通道输出单行 JSON 结构化错误**（`{"code":"not_found","hint":"...","path":"..."}`），agent 可机器解析自纠正——TigerFS 的错误只到 errno，这是差异化要点。
+- **有界结果必须显式失败**：`find` / `grep` 超过配置上限时返回 `quota_exceeded` 结构化错误，**不返回截断结果**。一个可机器解析的通道，其价值建立在「解析结果为真」之上；静默截断会让 agent 从一次成功响应里得出「匹配就这些」的假结论。契约与决策见 [`0009-agent-output-integrity-design`](./0009-agent-output-integrity-design.md)（§4.2 INV-2、D1），同族的元数据完整性（INV-1）与退化参数拒绝（INV-3）同处该 spec。
 - 解析器**复用 `brush-parser`**（MIT）只做解析、自研受限执行器（对不支持的 AST 节点显式拒绝并产出结构化错误），不再自研词法——[ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md)（`Accepted`）。Node 侧以 just-bash `IFileSystem` 为主要集成面，并另提供 `Client.exec()` 经 FFI 调用同一套 Rust L2（跨 SDK parity）；两套 shell 行为允许漂移，golden 对齐 defer 到附录 A。
 - **SKILL.md** 延后至 v1.1（见附录 A）；v1 期 agent 集成方自行编写 prompt 约定。
 
@@ -508,10 +509,10 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 以下来自 just-bash / TigerFS 调研的可借鉴设计，v1 不实现，在此留档备查：
 
 **安全策略体系**（just-bash THREAT_MODEL.md 模式）
-- `THREAT_MODEL.md`：威胁行为者（不可信脚本/恶意数据/被攻陷的协作 agent）、信任边界图、攻击面清单
-- agent 面向错误脱敏（结构化错误不含连接串/bucket/SQL 原文，完整 cause 只进服务端日志）
-- 文件名 flag 注入防护（shell 层对文件参数统一 `--` 分隔）
-- ReDoS 防护（grep 正则限线性语法或复杂度上限）
+- `THREAT_MODEL.md`：威胁行为者（不可信脚本/恶意数据/被攻陷的协作 agent）、信任边界图、攻击面清单——仍留 v1.1；其中 agent 侧的通道分离已由 [`docs/agent-trust-boundary.md`](../../docs/agent-trust-boundary.md) 先行交付
+- ~~agent 面向错误脱敏~~（已落地：结构化错误不含连接串/bucket/SQL 原文，完整 cause 只进服务端日志）
+- ~~文件名 flag 注入防护~~（已落地：shell 层对文件参数统一 `--` 分隔；文件名本身的控制字符注入由 [`0009`](./0009-agent-output-integrity-design.md) INV-1 提前到 v1 解决，理由见该 spec D6）
+- ~~ReDoS 防护~~（不适用：grep 是子串匹配语义，无正则）
 
 **skill 文件**（TigerFS skills/ 模式）
 - skills/holtfs/ 模块化布局：SKILL.md（入口+决策表）/ commands.md（shell 子集参考）/ errors.md（错误 JSON schema+自纠正提示）/ recipes.md（场景食谱：存上下文、产出 artifact、staging 提交、undo）

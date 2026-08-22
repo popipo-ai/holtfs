@@ -537,6 +537,15 @@ func uniffiCheckChecksums() {
 	}
 	{
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_recorded_close_outcome()
+		})
+		if checksum != 61871 {
+			// If this happens try cleaning and rebuilding your project
+			panic("holtfs_sdk_ffi: uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_recorded_close_outcome: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_remove()
 		})
 		if checksum != 42240 {
@@ -584,7 +593,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_staging_commit()
 		})
-		if checksum != 46634 {
+		if checksum != 29894 {
 			// If this happens try cleaning and rebuilding your project
 			panic("holtfs_sdk_ffi: uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_staging_commit: UniFFI API checksum mismatch")
 		}
@@ -999,6 +1008,8 @@ type HoltFsBridgeInterface interface {
 	Read(operationId uint64, path string) FfiReadOutcome
 	// Return a presigned URL for external content.
 	ReadUrl(operationId uint64, path string, ttlNanos uint64) FfiStringOutcome
+	// 重放已完成的 close 结果：成功就是成功，失败必须继续报同一个失败。
+	RecordedCloseOutcome() FfiVoidOutcome
 	// Soft-delete a node or subtree.
 	Remove(operationId uint64, path string, recursive bool) FfiU64Outcome
 	// Request a presigned browser-upload ticket.
@@ -1010,6 +1021,9 @@ type HoltFsBridgeInterface interface {
 	// Abort a staging session.
 	StagingAbort(operationId uint64, sessionId string) FfiVoidOutcome
 	// Atomically publish a staging session.
+	//
+	// The bridge-side handle is dropped once the session reaches its terminal state; the
+	// session itself remains readable through the database, so nothing is lost by evicting it.
 	StagingCommit(operationId uint64, sessionId string) FfiJsonOutcome
 	// Stage an unambiguous text replacement.
 	StagingEdit(operationId uint64, sessionId string, path string, old string, new string, options FfiWriteOptions) FfiJsonOutcome
@@ -1557,6 +1571,18 @@ func (_self *HoltFsBridge) ReadUrl(operationId uint64, path string, ttlNanos uin
 	return res
 }
 
+// 重放已完成的 close 结果：成功就是成功，失败必须继续报同一个失败。
+func (_self *HoltFsBridge) RecordedCloseOutcome() FfiVoidOutcome {
+	_pointer := _self.ffiObject.incrementPointer("*HoltFsBridge")
+	defer _self.ffiObject.decrementPointer()
+	return FfiConverterFfiVoidOutcomeINSTANCE.Lift(rustCall(func(_uniffiStatus *C.RustCallStatus) RustBufferI {
+		return GoRustBuffer{
+			inner: C.uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_recorded_close_outcome(
+				_pointer, _uniffiStatus),
+		}
+	}))
+}
+
 // Soft-delete a node or subtree.
 func (_self *HoltFsBridge) Remove(operationId uint64, path string, recursive bool) FfiU64Outcome {
 	_pointer := _self.ffiObject.incrementPointer("*HoltFsBridge")
@@ -1718,6 +1744,9 @@ func (_self *HoltFsBridge) StagingAbort(operationId uint64, sessionId string) Ff
 }
 
 // Atomically publish a staging session.
+//
+// The bridge-side handle is dropped once the session reaches its terminal state; the
+// session itself remains readable through the database, so nothing is lost by evicting it.
 func (_self *HoltFsBridge) StagingCommit(operationId uint64, sessionId string) FfiJsonOutcome {
 	_pointer := _self.ffiObject.incrementPointer("*HoltFsBridge")
 	defer _self.ffiObject.decrementPointer()

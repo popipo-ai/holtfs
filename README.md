@@ -86,7 +86,15 @@ All commands are resolved through `CommandRegistry`; HoltFS never looks at the h
 
 The grammar supports quoting, escaping, `;`, `&&`, `||`, `|`, and `echo`-only `>`/`>>`. It deliberately rejects command/parameter expansion, assignments, background jobs, compound syntax, arbitrary redirects, and every external command. Writes remain whole-file operations, `>>` is a checked read-concatenate-write, and `rm` is always a soft delete.
 
-`grep` matching is a substring match over whole-file content (no regex, no `LIKE` wildcards, so no ReDoS or escaping surprises), case-sensitive by default. `-i` folds case through the database's `LOWER()` on both sides: ASCII folding is byte-identical on PostgreSQL and SQLite, but Unicode case folding is **not** part of the contract — the database candidate gate folds ASCII only, while the per-line filter applies Unicode-aware folding, so a cross-case non-ASCII match surfaces only in files that also contain an ASCII-equivalent match of the pattern. Patterns are line-bound in the output: a pattern containing a newline may match a file's content yet yields no `path:line:text` hits, mirroring GNU grep's line-oriented semantics.
+`grep` matching is a substring match over whole-file content (no regex, no `LIKE` wildcards, so no ReDoS or escaping surprises), case-sensitive by default. `-i` folds case through the database's `LOWER()` on both sides: ASCII folding is byte-identical on PostgreSQL and SQLite, but Unicode case folding is **not** part of the contract — the database candidate gate folds ASCII only, while the per-line filter applies Unicode-aware folding, so a cross-case non-ASCII match surfaces only in files that also contain an ASCII-equivalent match of the pattern. Matching is line-oriented, so patterns containing control characters are rejected outright rather than silently never matching. Whether a hit carries a path prefix is decided by the target, not by a flag: a directory target always emits `path:…` so multi-file hits stay attributable, a single-file target emits bare lines, and `-r` is accepted for GNU familiarity without changing either (search is always subtree-wide).
+
+### Agent output integrity
+
+Three guarantees make shell output safe to parse — see [docs/agent-trust-boundary.md](docs/agent-trust-boundary.md):
+
+- **Metadata carries no control characters.** Path segments and actor text reject every Unicode `Cc` character at construction (and, on PostgreSQL, at the DB `CHECK`), so a file name can never forge an extra `ls -l` row or TSV field. Content bytes are still passed through verbatim — `cat` output must be treated as untrusted data.
+- **Bounded searches fail instead of truncating.** `find`/`grep` exceeding `max_find_results`/`max_grep_results` return `quota_exceeded` with a narrowing hint rather than a silently shortened list, so a successful result is always the complete result. `tree` and `ls -R` inherit this through `find`.
+- **Degenerate arguments are rejected.** An empty `grep` pattern and `head -n 0`/`tail -n 0` return `invalid_input`, so empty output always means "nothing there" rather than "you passed a no-op argument".
 
 ## When *not* to use HoltFS
 

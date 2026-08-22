@@ -341,6 +341,26 @@ impl WorkspaceFs {
         })
     }
 
+    /// Attach to an already persisted session, including one in a terminal state.
+    ///
+    /// The database is authoritative for session state, so a handle can always be rebuilt from
+    /// a session id. Callers that cache handles rely on this to keep replaying `commit` / `abort`
+    /// and reading `info` after dropping their cache entry.
+    pub async fn attach_staging(&self, session_id: Uuid) -> Result<StagingSession, FsError> {
+        let info = self
+            .db
+            .get_staging(session_id, DbReadCtx::autonomous())
+            .await?;
+        if info.workspace_id != self.ws {
+            return Err(FsError::not_found(format!("staging session {session_id}")));
+        }
+        Ok(StagingSession {
+            fs: self.clone(),
+            session_id: info.id,
+            expires_at: info.expires_at,
+        })
+    }
+
     /// Persist a browser-upload request and return its presigned PUT authorization.
     #[allow(clippy::too_many_arguments)]
     pub async fn request_upload(

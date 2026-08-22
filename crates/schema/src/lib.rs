@@ -18,7 +18,7 @@ use sqlx::{AnyConnection, Executor as _, Row};
 
 /// 当前 schema 契约版本（整数递增；runtime 要求 `max(schema_migrations.version) >=
 /// SCHEMA_VERSION`）。
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// One deterministic migration produced without contacting a database.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -50,11 +50,22 @@ pub const POSTGRES_0001: &str = include_str!("../migrations/postgres/0001_init.s
 /// PostgreSQL 方言的 v2 additive migration（与 staging 契约逐字一致）。
 pub const POSTGRES_0002: &str = include_str!("../migrations/postgres/0002_staging.sql");
 
+/// PostgreSQL 方言的 v3 收紧迁移（`nodes.name` 禁控制字符；契约 v3 §2）。
+pub const POSTGRES_0003: &str = include_str!("../migrations/postgres/0003_name_integrity.sql");
+
 /// SQLite 方言的内嵌迁移（与契约 v1 逐字一致）。
 pub const SQLITE_0001: &str = include_str!("../migrations/sqlite/0001_init.sql");
 
 /// SQLite 方言的 v2 additive migration（与 staging 契约逐字一致）。
 pub const SQLITE_0002: &str = include_str!("../migrations/sqlite/0002_staging.sql");
+
+/// SQLite 方言的 v3 记账迁移。
+///
+/// SQLite 不支持 `ALTER TABLE … ADD CONSTRAINT`，补 CHECK 需整表重建，而
+/// `migrate()` 逐条执行且无事务包裹——中途失败会破坏 `holtfs_nodes`。故该方言的
+/// 控制字符拒绝由应用边界（`WorkspacePath`）承担，本文件只写版本记账行，使双方言
+/// 契约版本号保持一致（契约 v3 D3-2）。
+pub const SQLITE_0003: &str = include_str!("../migrations/sqlite/0003_name_integrity.sql");
 
 /// 迁移记账表名（不含 schema 前缀；PG 侧由 search_path 限定）。
 const MIGRATIONS_TABLE: &str = "schema_migrations";
@@ -93,8 +104,10 @@ fn dialect_sql(dialect: Dialect, version: i32) -> Result<&'static str, FsError> 
     match (dialect, version) {
         (Dialect::Postgres, 1) => Ok(POSTGRES_0001),
         (Dialect::Postgres, 2) => Ok(POSTGRES_0002),
+        (Dialect::Postgres, 3) => Ok(POSTGRES_0003),
         (Dialect::Sqlite, 1) => Ok(SQLITE_0001),
         (Dialect::Sqlite, 2) => Ok(SQLITE_0002),
+        (Dialect::Sqlite, 3) => Ok(SQLITE_0003),
         (d, v) => Err(FsError::new(
             ErrorCode::Internal,
             format!("no migration for dialect {} version {v}", d.as_str()),
@@ -888,6 +901,10 @@ const SQLITE_REQUIRED_INDEXES: &[&str] = &[
     "revision_metadata_ownership_idx",
 ];
 
+/// PG 侧必须存在的具名约束（`verify()` 逐条核对；契约 v3 D3-3）。
+const POSTGRES_REQUIRED_CONSTRAINTS: &[&str] =
+    &["nodes_current_revision_fk", "nodes_name_no_control_chars"];
+
 const POSTGRES_REQUIRED_INDEXES: &[&str] = &[
     "nodes_uniq_idx",
     "nodes_children_idx",
@@ -1029,16 +1046,21 @@ async fn verify_postgres_shape(
         &indexes,
         POSTGRES_REQUIRED_INDEXES,
     );
-    let constraint_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace \
-         WHERE n.nspname=$1 AND c.conname='nodes_current_revision_fk')",
-    )
-    .bind(schema)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(|error| backend_err("verify postgres constraints", error))?;
-    if !constraint_exists {
-        drifts.push("constraint nodes_current_revision_fk is missing".to_string());
+    // 契约 v3 D3-3：CHECK 也必须被核对，否则手工 DROP CONSTRAINT 后 doctor 不报
+    // drift，「DB 层不可绕过」的承诺就落空。
+    for constraint in POSTGRES_REQUIRED_CONSTRAINTS {
+        let constraint_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_constraint c JOIN pg_namespace n ON \
+             n.oid=c.connamespace WHERE n.nspname=$1 AND c.conname=$2)",
+        )
+        .bind(schema)
+        .bind(constraint)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|error| backend_err("verify postgres constraints", error))?;
+        if !constraint_exists {
+            drifts.push(format!("constraint {constraint} is missing"));
+        }
     }
     if actual_columns
         .iter()
@@ -1172,7 +1194,7 @@ mod tests {
         let first = migrate(&mut conn, Dialect::Sqlite, "holtfs")
             .await
             .expect("migrate 1");
-        assert_eq!(first, vec![1, 2]);
+        assert_eq!(first, vec![1, 2, 3]);
         let second = migrate(&mut conn, Dialect::Sqlite, "holtfs")
             .await
             .expect("migrate 2");
@@ -1187,7 +1209,7 @@ mod tests {
         assert!(drifts.is_empty(), "no drift expected: {drifts:?}");
 
         let st = status(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
-        assert_eq!(st.current_version(), 2);
+        assert_eq!(st.current_version(), SCHEMA_VERSION);
         assert!(st.pending.is_empty());
         ensure_schema(&mut conn, Dialect::Sqlite, "holtfs")
             .await
@@ -1230,9 +1252,13 @@ mod tests {
 
         let error = ensure_schema(&mut conn, Dialect::Sqlite, "holtfs")
             .await
-            .expect_err("v1 must be rejected once the runtime requires v2");
+            .expect_err("v1 must be rejected once the runtime requires v3");
         assert_eq!(error.code, ErrorCode::SchemaVersionTooOld);
-        assert!(error.message.contains("required version 2"));
+        assert!(
+            error
+                .message
+                .contains(&format!("required version {SCHEMA_VERSION}"))
+        );
     }
 
     #[tokio::test]
@@ -1250,8 +1276,8 @@ mod tests {
 
         let applied = migrate(&mut conn, Dialect::Sqlite, "holtfs")
             .await
-            .expect("upgrade v1 to v2");
-        assert_eq!(applied, vec![2]);
+            .expect("upgrade v1 to the current contract");
+        assert_eq!(applied, vec![2, 3]);
         let row = conn
             .fetch_one(
                 "SELECT integrity_status, content_ownership FROM holtfs_revision_metadata WHERE \
@@ -1285,7 +1311,7 @@ mod tests {
         let applied = migrate(&mut conn, Dialect::Sqlite, "holtfs")
             .await
             .expect("resume v2 migration");
-        assert_eq!(applied, vec![2]);
+        assert_eq!(applied, vec![2, 3]);
         let drifts = verify(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
         assert!(drifts.is_empty(), "resumed schema drift: {drifts:?}");
     }
@@ -1392,12 +1418,91 @@ mod tests {
         assert!(live.is_err(), "live row must still block");
     }
 
+    /// 契约 v3 D3-2：SQLite 侧**没有** name CHECK，raw-SQL 直写控制字符名会成功。
+    ///
+    /// 这条断言把该方言不对称钉成「已知且有意」而非「未被发现」。等价保证由应用
+    /// 边界（`WorkspacePath`）承担——经 HoltFS API 不可能写入这样的名字。
+    #[tokio::test]
+    async fn sqlite_v3_leaves_name_check_to_the_application_boundary() {
+        let mut conn = sqlite_conn().await;
+        conn.execute("PRAGMA foreign_keys = ON").await.unwrap();
+        migrate(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
+
+        let inserted = sqlx::query(
+            "INSERT INTO holtfs_nodes \
+             (id,workspace_id,parent_id,name,kind,created_at,modified_at) VALUES \
+             (?,?,NULL,?,'directory','2026-08-21T00:00:00Z','2026-08-21T00:00:00Z')",
+        )
+        .bind("n1")
+        .bind("ws1")
+        .bind("a\nb")
+        .execute(&mut conn)
+        .await;
+        assert!(
+            inserted.is_ok(),
+            "SQLite has no name CHECK by design (contract v3 D3-2); the application boundary \
+             rejects these names instead"
+        );
+
+        // 契约 v1 的既有 CHECK 仍必须生效——v3 未削弱任何既有约束。
+        for bad in ["", "a/b", ".", ".."] {
+            let rejected = sqlx::query(
+                "INSERT INTO holtfs_nodes \
+                 (id,workspace_id,parent_id,name,kind,created_at,modified_at) VALUES \
+                 (?,?,NULL,?,'directory','2026-08-21T00:00:00Z','2026-08-21T00:00:00Z')",
+            )
+            .bind(format!("bad-{bad}"))
+            .bind("ws1")
+            .bind(bad)
+            .execute(&mut conn)
+            .await;
+            assert!(rejected.is_err(), "v1 CHECK must still reject name {bad:?}");
+        }
+    }
+
+    /// doctor 的 v3 前置检查依赖这条查询能定位违规行（契约 v3 §3）。
+    #[tokio::test]
+    async fn sqlite_control_character_names_are_locatable_for_migration_precheck() {
+        let mut conn = sqlite_conn().await;
+        conn.execute("PRAGMA foreign_keys = ON").await.unwrap();
+        migrate(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
+
+        let insert = "INSERT INTO holtfs_nodes \
+                      (id,workspace_id,parent_id,name,kind,created_at,modified_at) VALUES \
+                      (?,?,NULL,?,'directory','2026-08-21T00:00:00Z','2026-08-21T00:00:00Z')";
+        for (id, name) in [
+            ("clean", "ordinary"),
+            ("newline", "a\nb"),
+            ("tab", "a\tb"),
+            ("del", "a\u{7f}b"),
+        ] {
+            sqlx::query(insert)
+                .bind(id)
+                .bind("ws1")
+                .bind(name)
+                .execute(&mut conn)
+                .await
+                .expect("seed row");
+        }
+
+        let offenders: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM holtfs_nodes WHERE name GLOB '*[' || char(1) || '-' || char(31) || \
+             char(127) || ']*' ORDER BY id",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .expect("run the doctor precheck predicate");
+        assert_eq!(offenders, vec!["del", "newline", "tab"]);
+    }
+
     #[test]
     fn checksum_is_stable() {
         assert_eq!(checksum(POSTGRES_0001).len(), 64);
         assert_eq!(checksum(POSTGRES_0002).len(), 64);
+        assert_eq!(checksum(POSTGRES_0003).len(), 64);
         assert_ne!(checksum(POSTGRES_0001), checksum(SQLITE_0001));
         assert_ne!(checksum(POSTGRES_0002), checksum(SQLITE_0002));
+        assert_ne!(checksum(POSTGRES_0003), checksum(SQLITE_0003));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use holtfs_core::{FsError, GrepHit, WorkspacePath};
+use holtfs_core::{ErrorCode, FsError, GrepHit, NodeKind, WorkspacePath};
 
 use super::args::{argument_error, parse_u64, paths, unknown_option};
 use crate::{
@@ -105,6 +105,16 @@ impl LineOptions {
                     argument_error(command, format!("{command} -n requires a line count"))
                 })?;
                 count = parse_u64(command, "-n", value)?;
+                // INV-3：`-n 0` 的空输出与「文件本身为空」不可区分，与
+                // `log --last 0` / `url --ttl 0` 的既有处置对齐，一律拒绝。
+                if count == 0 {
+                    return Err(FsError::new(
+                        ErrorCode::InvalidInput,
+                        format!("{command} -n must be non-zero"),
+                    )
+                    .with_hint("pass a positive line count, or use `wc -l` to check emptiness")
+                    .with_constraint("line_count"));
+                }
             } else if options && argument.starts_with('-') {
                 return Err(unknown_option(command, argument));
             } else if path.is_some() {
@@ -276,6 +286,10 @@ impl CommandHandler for Grep {
             );
         }
         let path = options.path.clone().unwrap_or_else(WorkspacePath::root);
+        // 输出是否带路径前缀由「结果可能来自多个文件」决定，而非由 flag 决定
+        // （与 GNU grep 的多文件参数行为一致）。根目录无节点行，直接判定为目录。
+        let multi_file =
+            path.is_root() || context.fs.stat(&path).await?.node.kind == NodeKind::Directory;
         let mut hits = context
             .fs
             .grep(&path, &options.pattern, options.ignore_case)
@@ -285,7 +299,7 @@ impl CommandHandler for Grep {
                 .cmp(&right.path)
                 .then(left.line_number.cmp(&right.line_number))
         });
-        render_grep_hits(hits, &options, context.output_limit)
+        render_grep_hits(hits, &options, multi_file, context.output_limit)
     }
 }
 
@@ -293,14 +307,12 @@ impl CommandHandler for Grep {
 struct GrepOptions {
     pattern: String,
     path: Option<WorkspacePath>,
-    recursive: bool,
     numbers: bool,
     ignore_case: bool,
 }
 
 impl GrepOptions {
     fn parse(args: &[String]) -> Result<Self, FsError> {
-        let mut recursive = false;
         let mut numbers = false;
         let mut ignore_case = false;
         let mut positionals = Vec::new();
@@ -315,7 +327,9 @@ impl GrepOptions {
                 }
                 for flag in flags.chars() {
                     match flag {
-                        'r' => recursive = true,
+                        // 检索恒按子树进行（core 的 grep port 以子树为单位），
+                        // `-r` 接受但无语义作用，仅为 GNU 调用习惯兼容。
+                        'r' => {}
                         'n' => numbers = true,
                         'i' => ignore_case = true,
                         _ => return Err(unknown_option("grep", argument)),
@@ -335,10 +349,18 @@ impl GrepOptions {
                 ));
             }
         };
+        // INV-3：空 pattern 匹配一切，是「这个 pattern 匹配了全部内容」这一假结论
+        // 的成因。core 侧另有兜底校验，此处早失败以省去 DB 往返。
+        if pattern.is_empty() {
+            return Err(
+                FsError::new(ErrorCode::InvalidInput, "grep pattern must not be empty")
+                    .with_hint("pass a non-empty substring to search for")
+                    .with_constraint("grep_pattern"),
+            );
+        }
         Ok(Self {
             pattern,
             path,
-            recursive,
             numbers,
             ignore_case,
         })
@@ -348,6 +370,7 @@ impl GrepOptions {
 fn render_grep_hits(
     hits: Vec<GrepHit>,
     options: &GrepOptions,
+    multi_file: bool,
     limit: u64,
 ) -> Result<CommandOutput, FsError> {
     if hits.is_empty() {
@@ -355,15 +378,16 @@ fn render_grep_hits(
     }
     let mut output = BoundedOutput::new(limit);
     for hit in hits {
-        if options.numbers {
-            output.push_fmt(format_args!(
+        match (multi_file, options.numbers) {
+            (true, true) => output.push_fmt(format_args!(
                 "{}:{}:{}\n",
                 hit.path, hit.line_number, hit.line
-            ))?;
-        } else if options.recursive {
-            output.push_fmt(format_args!("{}:{}\n", hit.path, hit.line))?;
-        } else {
-            output.push_fmt(format_args!("{}\n", hit.line))?;
+            ))?,
+            (true, false) => output.push_fmt(format_args!("{}:{}\n", hit.path, hit.line))?,
+            (false, true) => {
+                output.push_fmt(format_args!("{}:{}\n", hit.line_number, hit.line))?;
+            }
+            (false, false) => output.push_fmt(format_args!("{}\n", hit.line))?,
         }
     }
     Ok(CommandOutput::success(output.finish()))
@@ -381,6 +405,16 @@ fn grep_stdin(
         let line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
         if bytes_contain(line, options.pattern.as_bytes(), options.ignore_case) {
             hits = hits.saturating_add(1);
+            // INV-2：超限即结构化失败，绝不交出截断结果——否则 agent 会把
+            // 「前 N 条」当成「全部」。
+            if hits > hit_limit {
+                return Err(FsError::new(
+                    ErrorCode::QuotaExceeded,
+                    format!("grep matched more than {hit_limit} matches"),
+                )
+                .with_hint("narrow the search: pass a longer pattern")
+                .with_constraint("max_grep_results"));
+            }
             if options.numbers {
                 let line_number = u64::try_from(index)
                     .ok()
@@ -390,18 +424,12 @@ fn grep_stdin(
             }
             output.push(line)?;
             output.push_str("\n")?;
-            if hits >= hit_limit {
-                break;
-            }
         }
     }
     Ok(CommandOutput::new(u8::from(hits == 0), output.finish()))
 }
 
 fn bytes_contain(haystack: &[u8], needle: &[u8], ignore_case: bool) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
     haystack.windows(needle.len()).any(|window| {
         window.iter().zip(needle).all(|(left, right)| {
             if ignore_case {

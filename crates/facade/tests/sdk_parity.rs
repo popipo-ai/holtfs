@@ -66,7 +66,7 @@ async fn shared_sdk_facade_contract() {
     let filesystem = open_with_migration(
         config,
         fixture.workspace_id,
-        Actor::agent(&fixture.actor, "fixture-v1"),
+        Actor::agent(&fixture.actor, "fixture-v1").expect("valid actor"),
     )
     .await
     .expect("open fixture workspace");
@@ -120,6 +120,23 @@ async fn shared_sdk_facade_contract() {
         assert_eq!(error.code.as_str(), fixture.invalid_path_code);
     }
 
+    // INV-3：退化的 grep pattern 在四端必须映射到同一 code + constraint。
+    for pattern in ["", "need\nle"] {
+        let error = filesystem
+            .grep(&WorkspacePath::root(), pattern, false)
+            .await
+            .expect_err("degenerate grep pattern must be rejected");
+        assert_eq!(error.code.as_str(), fixture.invalid_input_code);
+        assert_eq!(error.constraint.as_deref(), Some("grep_pattern"));
+        assert!(!error.retryable);
+    }
+
+    // INV-1b：actor 的控制字符拒绝与路径同源，四端共享同一结构化形状。
+    let actor_error = Actor::agent("session\nforged", "turn")
+        .expect_err("control characters in actor must be rejected");
+    assert_eq!(actor_error.code.as_str(), fixture.invalid_input_code);
+    assert_eq!(actor_error.constraint.as_deref(), Some("actor"));
+
     let execution = Shell::new(filesystem).exec(&fixture.shell_source).await;
     assert_eq!(execution.status, 0, "{}", execution.stderr);
     assert_eq!(&execution.stdout[..], fixture.content_bytes);
@@ -159,7 +176,7 @@ async fn shared_sdk_storage_lifecycle_contract() {
     let filesystem = open_with_migration(
         config,
         fixture.workspace_id,
-        Actor::agent(&fixture.actor, "fixture-v1-lifecycle"),
+        Actor::agent(&fixture.actor, "fixture-v1-lifecycle").expect("valid actor"),
     )
     .await
     .expect("open local lifecycle fixture");

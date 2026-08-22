@@ -54,7 +54,7 @@ pub(crate) async fn host_transaction_contract(
         handle.adapter.clone(),
         Arc::new(MemoryAdapter::new()),
         Uuid::new_v4(),
-        Actor::agent("matrix-host-tx", label),
+        Actor::agent("matrix-host-tx", label)?,
         RuntimeOptions::new(64 * 1024, Limits::default())?,
     )?;
     for name in ["/a.txt", "/b.txt"] {

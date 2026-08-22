@@ -41,8 +41,10 @@ ShellExecution {
 | 类别 | 命令与受支持 flags | L1 映射/输出 |
 |---|---|---|
 | 浏览 | `ls [-l] [-R] [--] [path]`、`tree [--] [path]`、`stat -- path` | list/find/stat；稳定排序；long 输出为 type/size/RFC3339/path 四列 |
-| 读取 | `cat -- path...`、`head [-n N] [--] [path]`、`tail [-n N] [--] [path]`、`wc [-c|-l|-w] [--] [path]`、`url [--ttl SEC] -- path` | read/read_url；head/tail/wc 有 pipeline stdin 时不再读 path |
-| 检索 | `find [path] [-name glob] [-type f|d]`、`grep [-rni] [--] pattern [path]` | 无 pipeline 时下推 find/grep；pipeline grep 在有界内存中处理；`grep -n` 输出 `path:line:text` |
+| 读取 | `cat -- path...`、`head [-n N] [--] [path]`、`tail [-n N] [--] [path]`、`wc [-c|-l|-w] [--] [path]`、`url [--ttl SEC] -- path` | read/read_url；head/tail/wc 有 pipeline stdin 时不再读 path；`-n 0` 拒绝（[`0009`](./0009-agent-output-integrity-design.md) INV-3） |
+| 检索 | `find [path] [-name glob] [-type f|d]`、`grep [-rni] [--] pattern [path]` | 无 pipeline 时下推 find/grep；pipeline grep 在有界内存中处理；空/含控制字符的 pattern 拒绝；超上限返回 `quota_exceeded` 而非截断（[`0009`](./0009-agent-output-integrity-design.md) INV-2/INV-3） |
+
+**`grep` 输出形态（[`0009`](./0009-agent-output-integrity-design.md) §3 方案 A）**：是否带路径前缀由**目标类型**决定，而非由 flag 决定——目标为目录（含根）时恒为 `path:text` / `path:line:text`，使多文件命中可归属；目标为单文件时为 `text` / `line:text`。`-r` 仍被接受（GNU 调用习惯兼容）但无语义作用：core 的 grep port 恒以子树为单位检索。
 | 写入 | `echo [--] text...`（可接 `>`/`>>`）、`mkdir [-p] -- path...`、`mv -- src dst`、`cp -- src dst`、`rm [-r] -- path...`、`restore -- path...` | write/mkdir/move/read+write/remove/restore；`rm` 恒为软删除 |
 | 历史 | `log [--last N] [--] [path]`、`undo -- path revision-id` | log/undo；稳定时间顺序与机器可读 UUID |
 

@@ -226,7 +226,7 @@ pub(crate) async fn l1_contract(
         db.clone(),
         storage.clone(),
         workspace_id,
-        Actor::agent("matrix-session", label),
+        Actor::agent("matrix-session", label)?,
         RuntimeOptions::new(32, Limits::default())?,
     )?;
     let first_revision = l1_inline_contract(&fs, label).await?;

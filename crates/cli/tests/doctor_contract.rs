@@ -116,7 +116,10 @@ async fn verify_postgres_cli_migration(database_url: &str, schema: &str) -> Resu
     .context("parse PostgreSQL migrate up")?;
     let up = execute(&up).await?;
     ensure!(up.exit_code() == 0);
-    ensure!(rendered(&up, true).contains("\"current_version\":2"));
+    ensure!(rendered(&up, true).contains(&format!(
+        "\"current_version\":{}",
+        holtfs_schema::SCHEMA_VERSION
+    )));
 
     let status = Cli::try_parse_from([
         "holtfs",

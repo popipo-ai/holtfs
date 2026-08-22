@@ -38,7 +38,7 @@ async fn fresh_with_url() -> (String, SqliteAdapter) {
 }
 
 fn ctx() -> OpCtx<'static> {
-    OpCtx::autonomous(Actor::agent("test-session", "test-turn"))
+    OpCtx::autonomous(Actor::agent("test-session", "test-turn").expect("valid actor"))
 }
 
 #[tokio::test]

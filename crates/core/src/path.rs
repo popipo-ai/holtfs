@@ -17,14 +17,16 @@ pub const MAX_SEGMENT_LEN: usize = 255;
 /// 校验 `find` 使用的 basename glob。
 ///
 /// P1 只支持 `find -name` 语义：pattern 匹配后代节点的单个 basename，`*` 与 `?`
-/// 为通配符，`/`、NUL 和空 pattern 拒绝。
+/// 为通配符，`/`、控制字符和空 pattern 拒绝。控制字符在 INV-1 下不可能出现在
+/// 任何 basename 中，接受它等于承诺一个永不命中的语义。
 pub fn validate_name_glob(glob: &str) -> Result<(), FsError> {
-    if glob.is_empty() || glob.contains('/') || glob.contains('\0') {
+    if glob.is_empty() || glob.contains('/') || glob.chars().any(char::is_control) {
         return Err(FsError::new(
             ErrorCode::InvalidInput,
             format!("invalid basename glob: {glob:?}"),
         )
-        .with_hint("use a non-empty find -name pattern without / or NUL"));
+        .with_hint("use a non-empty find -name pattern without / or control characters")
+        .with_constraint("name_glob"));
     }
     Ok(())
 }
@@ -33,9 +35,14 @@ pub fn validate_name_glob(glob: &str) -> Result<(), FsError> {
 ///
 /// 不变量（构造即保证）：
 /// - 以 `/` 开头（workspace 根为 `/`）
-/// - 无空段（无 `//`）、无 `.` 段、无 `..` 段、无 NUL
+/// - 无空段（无 `//`）、无 `.` 段、无 `..` 段
+/// - 无 Unicode `Cc` 控制字符（含 NUL、`\n`、`\t`、DEL、C1）
 /// - 不以 `/` 结尾（根 `/` 除外）
 /// - 每段 ≤ 255 个 Unicode 标量值，段内无 `/`
+///
+/// 控制字符的拒绝承载 INV-1（元数据完整性，`specs/feat/0009` §4.1）：路径会被
+/// 渲染进 `ls -l` / `stat` / `find` / `log` 的行与 TSV 字段，含 `\n` / `\t` 的名字
+/// 能在这些通道里伪造出 agent 会误信的假条目。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WorkspacePath(String);
 
@@ -56,11 +63,11 @@ impl WorkspacePath {
                 "paths must be workspace-absolute, starting with `/`",
             ));
         }
-        if input.contains('\0') {
+        if input.chars().any(char::is_control) {
             return Err(Self::reject(
                 input,
-                "path contains a NUL byte",
-                "remove NUL bytes",
+                "path contains a control character",
+                "control characters are rejected, not escaped; remove them from the name",
             ));
         }
         if input.len() > 1 && input.ends_with('/') {
@@ -161,7 +168,7 @@ impl WorkspacePath {
             || segment == "."
             || segment == ".."
             || segment.contains('/')
-            || segment.contains('\0')
+            || segment.chars().any(char::is_control)
             || segment.chars().count() > MAX_SEGMENT_LEN
         // 与契约 length(name) 对齐（字符数）
         {
@@ -170,7 +177,8 @@ impl WorkspacePath {
                 format!("invalid segment: {segment:?}"),
             )
             .with_hint(
-                "segments must be non-empty, contain no `/` or NUL, and not be `.` or `..`",
+                "segments must be non-empty, contain no `/` or control characters, and not be `.` \
+                 or `..`",
             ));
         }
         if self.is_root() {
@@ -262,9 +270,33 @@ mod tests {
         }
     }
 
+    // INV-1a：控制字符是元数据伪造的载体（`\n` 伪造 ls -l 的整行、`\t` 伪造 TSV
+    // 字段、`\x1b` 注入 ANSI 转义），一律拒绝而非转义。
     #[test]
-    fn rejects_nul() {
-        assert!(WorkspacePath::new("/a\0b").is_err());
+    fn rejects_control_characters() {
+        for p in [
+            "/a\0b",     // NUL
+            "/a\nb",     // 换行：伪造输出行
+            "/a\tb",     // 制表：伪造 TSV 字段
+            "/a\rb",     // 回车：终端视觉覆写
+            "/a\u{7f}b", // DEL
+            "/a\u{1b}[31mb",
+            "/a\u{85}b", // C1 NEL
+            "/\u{9f}",   // C1 APC
+        ] {
+            let err = WorkspacePath::new(p).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidPath, "path {p:?}");
+            assert!(err.hint.is_some(), "path {p:?} must carry a hint");
+        }
+    }
+
+    #[test]
+    fn join_rejects_control_characters() {
+        let p = WorkspacePath::new("/a").unwrap();
+        for bad in ["b\nc", "b\tc", "b\0c", "b\u{7f}c", "b\u{1b}[0mc"] {
+            let err = p.join(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidPath, "segment {bad:?}");
+        }
     }
 
     #[test]
@@ -355,7 +387,7 @@ mod proptests {
             prop_assert!(s.starts_with('/'));
             prop_assert!(!s.ends_with('/') || s == "/");
             prop_assert!(s.split('/').skip(1).all(|seg| !seg.is_empty() && seg != "." && seg != ".."));
-            prop_assert!(!s.contains('\0'));
+            prop_assert!(!s.chars().any(char::is_control));
             prop_assert!(s.split('/').skip(1).all(|seg| seg.chars().count() <= MAX_SEGMENT_LEN));
             // serde 往返保持值
             let json = serde_json::to_string(&p).unwrap();
@@ -375,6 +407,39 @@ mod proptests {
             segs.extend(after);
             let input = format!("/{}", segs.join("/"));
             prop_assert!(WorkspacePath::new(&input).is_err(), "must reject {input:?}");
+        }
+
+        /// INV-1a：控制字符注入到任意位置都必被拒绝——这是「元数据行/字段边界
+        /// 不可伪造」的载体证明，故用 proptest 而非枚举用例。
+        #[test]
+        fn control_characters_always_rejected(
+            prefix in "[a-z]{0,5}",
+            control in proptest::char::range('\u{0}', '\u{1f}'),
+            suffix in "[a-z]{0,5}",
+            leading_segments in proptest::collection::vec("[a-z]{1,5}", 0..3),
+        ) {
+            let mut segs = leading_segments;
+            segs.push(format!("{prefix}{control}{suffix}"));
+            let input = format!("/{}", segs.join("/"));
+            let error = WorkspacePath::new(&input)
+                .expect_err("control characters must be rejected");
+            prop_assert_eq!(error.code, ErrorCode::InvalidPath);
+        }
+
+        /// `join` 与 `new` 对控制字符的判定必须一致——两条构造路径不得有松紧差。
+        #[test]
+        fn join_and_new_agree_on_control_characters(
+            prefix in "[a-z]{0,4}",
+            control in proptest::char::range('\u{7f}', '\u{9f}'),
+            suffix in "[a-z]{0,4}",
+        ) {
+            let segment = format!("{prefix}{control}{suffix}");
+            let root = WorkspacePath::root();
+            prop_assert!(root.join(&segment).is_err(), "join must reject {segment:?}");
+            prop_assert!(
+                WorkspacePath::new(&format!("/{segment}")).is_err(),
+                "new must reject {segment:?}"
+            );
         }
     }
 }

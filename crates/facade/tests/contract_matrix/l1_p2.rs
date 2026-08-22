@@ -74,6 +74,35 @@ pub(crate) async fn l1_staging_contract(fs: &WorkspaceFs, label: &str) -> Result
         session.commit().await.context("L1 replay staging commit")? == committed,
         "{label}: L1 staging commit did not replay"
     );
+    // 终态 session 必须能只凭 id 从 DB 重新 attach：SDK 侧在终态后驱逐句柄缓存以限制
+    // 增长，commit/abort 重放与 info 读取都依赖这条路径，而非驻留的内存句柄。
+    let reattached = fs
+        .attach_staging(session.id())
+        .await
+        .context("L1 attach a committed staging session")?;
+    ensure!(
+        reattached
+            .commit()
+            .await
+            .context("L1 replay commit through a reattached handle")?
+            == committed,
+        "{label}: reattached staging handle did not replay the commit"
+    );
+    ensure!(
+        reattached
+            .info()
+            .await
+            .context("L1 read info through a reattached handle")?
+            .id
+            == session.id(),
+        "{label}: reattached staging handle reported a different session"
+    );
+    ensure!(
+        fs.attach_staging(Uuid::new_v4())
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: attaching an unknown staging session must be not_found"
+    );
     ensure!(
         fs.read(&path("/p2-atomic/data.bin")?)
             .await
@@ -284,7 +313,7 @@ pub(crate) async fn l1_successful_upload_contract(
         db,
         storage.clone(),
         Uuid::new_v4(),
-        Actor::agent("matrix-cross-workspace", label),
+        Actor::agent("matrix-cross-workspace", label)?,
         RuntimeOptions::new(32, Limits::default())?,
     )?;
     ensure!(
@@ -493,7 +522,7 @@ pub(crate) async fn l1_cleanup_failure_gc_contract(
         db.clone(),
         faulting_storage,
         workspace_id,
-        Actor::agent("matrix-cleanup-failure", label),
+        Actor::agent("matrix-cleanup-failure", label)?,
         RuntimeOptions::new(32, Limits::default())?,
     )?;
     let body = Bytes::from_static(b"cleanup failure upload");

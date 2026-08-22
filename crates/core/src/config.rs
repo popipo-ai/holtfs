@@ -302,14 +302,22 @@ impl Limits {
                 ),
             ));
         }
+        // 有界检索按 `limit + 1` 探测溢出（`specs/feat/0009` D4），故上限本身还要
+        // 留出探测位——`limit + 1` 必须仍落在 DB `LIMIT` 的合法范围内。
         for (name, value) in [
             ("max_find_results", self.max_find_results),
             ("max_grep_results", self.max_grep_results),
         ] {
-            if i64::try_from(value).is_err() {
+            let probe = value
+                .checked_add(1)
+                .filter(|probe| i64::try_from(*probe).is_ok());
+            if probe.is_none() {
                 return Err(config_error(
                     name,
-                    format!("{name} exceeds the database LIMIT range"),
+                    format!(
+                        "{name} must leave room for the overflow probe within the database LIMIT \
+                         range"
+                    ),
                 ));
             }
         }

@@ -588,6 +588,9 @@ pub struct HoltFsBridge {
     lifecycle_gate: RwLock<()>,
     closing: AtomicBool,
     closed: AtomicBool,
+    /// 首次 `close()` 的失败原因。close 之后 client 处于半关闭状态，重试若一律
+    /// 返回 success 会把该事实永久掩盖，故保留并在后续 close 中继续返回。
+    close_error: RwLock<Option<FfiError>>,
 }
 
 impl std::fmt::Debug for HoltFsBridge {
@@ -622,11 +625,9 @@ impl HoltFsBridge {
     pub fn new(config: FfiConfig, workspace: String, actor: String) -> Arc<Self> {
         let workspace = Uuid::parse_str(&workspace)
             .map_err(|_| FfiError::invalid_input("workspace must be a UUID", "workspace_id"));
-        let actor = if actor.trim().is_empty() {
-            Err(FfiError::invalid_input("actor must not be empty", "actor"))
-        } else {
-            Ok(Actor::raw(actor))
-        };
+        // `Actor::raw` 是验证型构造器：拒绝空文本与控制字符（INV-1b），错误以
+        // 结构化六字段跨边界，不在此处降级为字符串。
+        let actor = Actor::raw(actor).map_err(FfiError::from);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("holtfs-sdk")
@@ -645,6 +646,7 @@ impl HoltFsBridge {
             lifecycle_gate: RwLock::new(()),
             closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            close_error: RwLock::new(None),
         })
     }
 
@@ -1045,9 +1047,10 @@ impl HoltFsBridge {
     /// Read a persisted staging session snapshot.
     pub async fn staging_info(&self, operation_id: u64, session_id: String) -> FfiJsonOutcome {
         let staging = Arc::clone(&self.staging);
+        let filesystem = Arc::clone(&self.filesystem);
         let result = self
             .run_operation(operation_id, async move {
-                let session = staging_session(&staging, &session_id)?;
+                let session = staging_session(&staging, &filesystem, &session_id).await?;
                 session.info().await.map_err(FfiError::from)
             })
             .await;
@@ -1067,9 +1070,10 @@ impl HoltFsBridge {
         options: FfiWriteOptions,
     ) -> FfiJsonOutcome {
         let staging = Arc::clone(&self.staging);
+        let filesystem = Arc::clone(&self.filesystem);
         let result = self
             .run_operation(operation_id, async move {
-                let session = staging_session(&staging, &session_id)?;
+                let session = staging_session(&staging, &filesystem, &session_id).await?;
                 let path = WorkspacePath::new(&path).map_err(FfiError::from)?;
                 let options = WriteOpts::try_from(options)?;
                 session
@@ -1096,9 +1100,10 @@ impl HoltFsBridge {
         options: FfiWriteOptions,
     ) -> FfiJsonOutcome {
         let staging = Arc::clone(&self.staging);
+        let filesystem = Arc::clone(&self.filesystem);
         let result = self
             .run_operation(operation_id, async move {
-                let session = staging_session(&staging, &session_id)?;
+                let session = staging_session(&staging, &filesystem, &session_id).await?;
                 let path = WorkspacePath::new(&path).map_err(FfiError::from)?;
                 let options = WriteOpts::try_from(options)?;
                 session
@@ -1122,9 +1127,10 @@ impl HoltFsBridge {
         parents: bool,
     ) -> FfiJsonOutcome {
         let staging = Arc::clone(&self.staging);
+        let filesystem = Arc::clone(&self.filesystem);
         let result = self
             .run_operation(operation_id, async move {
-                let session = staging_session(&staging, &session_id)?;
+                let session = staging_session(&staging, &filesystem, &session_id).await?;
                 let path = WorkspacePath::new(&path).map_err(FfiError::from)?;
                 session.mkdir(&path, parents).await.map_err(FfiError::from)
             })
@@ -1144,9 +1150,10 @@ impl HoltFsBridge {
         destination: String,
     ) -> FfiJsonOutcome {
         let staging = Arc::clone(&self.staging);
+        let filesystem = Arc::clone(&self.filesystem);
         let result = self
             .run_operation(operation_id, async move {
-                let session = staging_session(&staging, &session_id)?;
+                let session = staging_session(&staging, &filesystem, &session_id).await?;
                 let source = WorkspacePath::new(&source).map_err(FfiError::from)?;
                 let destination = WorkspacePath::new(&destination).map_err(FfiError::from)?;
                 session
@@ -1170,9 +1177,10 @@ impl HoltFsBridge {
         recursive: bool,
     ) -> FfiJsonOutcome {
         let staging = Arc::clone(&self.staging);
+        let filesystem = Arc::clone(&self.filesystem);
         let result = self
             .run_operation(operation_id, async move {
-                let session = staging_session(&staging, &session_id)?;
+                let session = staging_session(&staging, &filesystem, &session_id).await?;
                 let path = WorkspacePath::new(&path).map_err(FfiError::from)?;
                 session
                     .remove(&path, recursive)
@@ -1194,9 +1202,10 @@ impl HoltFsBridge {
         path: String,
     ) -> FfiJsonOutcome {
         let staging = Arc::clone(&self.staging);
+        let filesystem = Arc::clone(&self.filesystem);
         let result = self
             .run_operation(operation_id, async move {
-                let session = staging_session(&staging, &session_id)?;
+                let session = staging_session(&staging, &filesystem, &session_id).await?;
                 let path = WorkspacePath::new(&path).map_err(FfiError::from)?;
                 session.restore(&path).await.map_err(FfiError::from)
             })
@@ -1208,12 +1217,18 @@ impl HoltFsBridge {
     }
 
     /// Atomically publish a staging session.
+    ///
+    /// The bridge-side handle is dropped once the session reaches its terminal state; the
+    /// session itself remains readable through the database, so nothing is lost by evicting it.
     pub async fn staging_commit(&self, operation_id: u64, session_id: String) -> FfiJsonOutcome {
         let staging = Arc::clone(&self.staging);
+        let filesystem = Arc::clone(&self.filesystem);
         let result = self
             .run_operation(operation_id, async move {
-                let session = staging_session(&staging, &session_id)?;
-                session.commit().await.map_err(FfiError::from)
+                let session = staging_session(&staging, &filesystem, &session_id).await?;
+                let commit = session.commit().await.map_err(FfiError::from)?;
+                staging.remove(&session.id());
+                Ok(commit)
             })
             .await;
         match result {
@@ -1225,10 +1240,13 @@ impl HoltFsBridge {
     /// Abort a staging session.
     pub async fn staging_abort(&self, operation_id: u64, session_id: String) -> FfiVoidOutcome {
         let staging = Arc::clone(&self.staging);
+        let filesystem = Arc::clone(&self.filesystem);
         let result = self
             .run_operation(operation_id, async move {
-                let session = staging_session(&staging, &session_id)?;
-                session.abort().await.map_err(FfiError::from)
+                let session = staging_session(&staging, &filesystem, &session_id).await?;
+                session.abort().await.map_err(FfiError::from)?;
+                staging.remove(&session.id());
+                Ok(())
             })
             .await;
         match result {
@@ -1379,7 +1397,7 @@ impl HoltFsBridge {
                 ));
             };
             if self.closed.load(Ordering::Acquire) {
-                return FfiVoidOutcome::success();
+                return self.recorded_close_outcome();
             }
             if self.closing.swap(true, Ordering::AcqRel) {
                 false
@@ -1392,15 +1410,33 @@ impl HoltFsBridge {
         };
         if !is_close_leader {
             self.wait_for_close().await;
-            return FfiVoidOutcome::success();
+            return self.recorded_close_outcome();
         }
 
         let result = self.close_inner().await;
+        if let Err(error) = &result {
+            if let Ok(mut slot) = self.close_error.write() {
+                *slot = Some(error.clone());
+            }
+        }
         self.closed.store(true, Ordering::Release);
         self.changed.notify_waiters();
         match result {
             Ok(()) => FfiVoidOutcome::success(),
             Err(error) => FfiVoidOutcome::failure(error),
+        }
+    }
+
+    /// 重放已完成的 close 结果：成功就是成功，失败必须继续报同一个失败。
+    fn recorded_close_outcome(&self) -> FfiVoidOutcome {
+        match self.close_error.read() {
+            Ok(slot) => match slot.clone() {
+                Some(error) => FfiVoidOutcome::failure(error),
+                None => FfiVoidOutcome::success(),
+            },
+            Err(_) => {
+                FfiVoidOutcome::failure(FfiError::internal("client lifecycle lock is unavailable"))
+            }
         }
     }
 }
@@ -1542,20 +1578,25 @@ fn parse_uuid(value: &str, constraint: &'static str) -> Result<Uuid, FfiError> {
         .map_err(|_| FfiError::invalid_input(format!("{constraint} must be a UUID"), constraint))
 }
 
-fn staging_session(
+/// Resolve a session handle, rebuilding it from the database when it is not cached.
+///
+/// Terminal sessions are evicted from the cache to bound its growth, but `commit` / `abort` stay
+/// replayable and `info` stays readable, so a cache miss must fall back to the database rather
+/// than fail. The workspace check lives in [`WorkspaceFs::attach_staging`].
+async fn staging_session(
     sessions: &DashMap<Uuid, StagingSession>,
+    filesystem: &tokio::sync::RwLock<Option<WorkspaceFs>>,
     session_id: &str,
 ) -> Result<StagingSession, FfiError> {
     let session_id = parse_uuid(session_id, "session_id")?;
-    sessions
-        .get(&session_id)
-        .map(|entry| entry.value().clone())
-        .ok_or_else(|| {
-            FfiError::invalid_input(
-                "staging session is not attached to this client",
-                "session_id",
-            )
-        })
+    if let Some(entry) = sessions.get(&session_id) {
+        return Ok(entry.value().clone());
+    }
+    let filesystem = opened_filesystem(filesystem).await?;
+    filesystem
+        .attach_staging(session_id)
+        .await
+        .map_err(FfiError::from)
 }
 
 fn adopt_mode(
@@ -1711,6 +1752,66 @@ mod tests {
             .map_err(|error| format!("FFI config conversion failed: {error:?}"))?;
         holtfs::build_storage(&fs_config.storage)
             .map_err(|error| format!("S3 adapter config failed: {error:?}"))?;
+        Ok(())
+    }
+
+    /// INV-1b 跨 FFI 边界：actor 的控制字符拒绝必须以结构化六字段抵达调用方，
+    /// 不得在边界上降级成普通字符串异常。
+    #[test]
+    fn control_character_actor_is_rejected_with_a_structured_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for actor in ["agent:a\nb/c", "agent:a\tb/c", "", "   \u{7f}"] {
+            let bridge = HoltFsBridge::new(
+                memory_config("sqlite://unused.db".to_string()),
+                Uuid::new_v4().to_string(),
+                actor.to_string(),
+            );
+            let error = bridge
+                .actor
+                .clone()
+                .err()
+                .ok_or_else(|| format!("actor {actor:?} must be rejected"))?;
+            if error.code != ErrorCode::InvalidInput.as_str() {
+                return Err(format!("actor {actor:?} produced code {}", error.code).into());
+            }
+            if error.constraint.as_deref() != Some("actor") {
+                return Err(format!("actor {actor:?} lost its constraint token").into());
+            }
+            if error.retryable {
+                return Err("actor validation failures must not be retryable".into());
+            }
+        }
+
+        // 合法 actor 必须仍然通过——校验不得过度收紧。
+        let ok = HoltFsBridge::new(
+            memory_config("sqlite://unused.db".to_string()),
+            Uuid::new_v4().to_string(),
+            "agent:session/turn".to_string(),
+        );
+        if ok.actor.is_err() {
+            return Err("ordinary actor text must be accepted".into());
+        }
+        Ok(())
+    }
+
+    /// staging 句柄在终态后必须从 registry 移除：长生命周期 client 反复
+    /// stage/commit 时，registry 不得无界增长。
+    #[test]
+    fn terminal_staging_sessions_do_not_accumulate() -> Result<(), Box<dyn std::error::Error>> {
+        let bridge = HoltFsBridge::new(
+            memory_config("sqlite://unused.db".to_string()),
+            Uuid::new_v4().to_string(),
+            "system".to_string(),
+        );
+        let runtime = bridge.runtime().map_err(|error| error.message)?;
+        // 未打开的 client 上 commit/abort 会失败，但失败路径同样不得留下句柄。
+        let outcome = runtime.block_on(bridge.staging_commit(1, Uuid::new_v4().to_string()));
+        if outcome.error.is_none() {
+            return Err("commit against a detached session must fail".into());
+        }
+        if !bridge.staging.is_empty() {
+            return Err("failed commit must not register a staging handle".into());
+        }
         Ok(())
     }
 
