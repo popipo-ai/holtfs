@@ -84,6 +84,81 @@ impl ErrorCode {
     pub fn default_retryable(&self) -> bool {
         matches!(self, Self::Backend | Self::Timeout)
     }
+
+    /// 每个 code 的默认教学 hint（R10/0012-G5）：指名规则 + 纠正动作。
+    /// `FsError::new` 自动携带；构造点可用 `with_hint` 覆盖为更具体的指引。
+    /// 文档对照表见 `docs/errors.md`（新增 code 必须同步，有一致性测试）。
+    #[must_use]
+    pub fn default_hint(&self) -> &'static str {
+        match self {
+            Self::NotFound => {
+                "check the path, or list the parent directory to discover available entries"
+            }
+            Self::AlreadyExists => {
+                "choose a different name, or remove/restore the existing entry first"
+            }
+            Self::Conflict => {
+                "the entry changed underneath you; re-read the current revision and retry with the \
+                 fresh base_revision_id"
+            }
+            Self::IdempotencyConflict => {
+                "this idempotency key was used for a different request; replay with the exact same \
+                 request or pick a fresh key"
+            }
+            Self::DialectMismatch => {
+                "the transaction handle belongs to a different database dialect; pass the \
+                 dereferenced host connection (`&mut *tx`) matching this adapter"
+            }
+            Self::Unsupported => {
+                "this backend does not advertise the capability; check capabilities() and pick a \
+                 supported backend or operation"
+            }
+            Self::UnsupportedSyntax => {
+                "this syntax is outside the supported shell subset; check the documented grammar \
+                 and simplify the command"
+            }
+            Self::InvalidPath => {
+                "paths must be absolute and canonical: no `.`/`..` segments, NUL, or control \
+                 characters"
+            }
+            Self::InvalidInput => {
+                "an argument is invalid; check the documented command/API shape and limits"
+            }
+            Self::WrongKind => {
+                "the operation targets the wrong entry kind (file vs directory); stat or list it \
+                 first"
+            }
+            Self::NotEmpty => {
+                "the directory is not empty; remove it recursively (rm -r / recursive=true)"
+            }
+            Self::IsDirectory => {
+                "the target is a directory; list it instead of reading it as a file"
+            }
+            Self::QuotaExceeded => {
+                "a configured limit was exceeded; the constraint field names which one—narrow the \
+                 operation or raise that limit"
+            }
+            Self::Timeout => {
+                "the operation exceeded its configured deadline; narrow the scope or raise the \
+                 timeout"
+            }
+            Self::Backend => {
+                "transient backend failure; safe to retry—if it persists, check DB/storage health \
+                 (e.g. holtfs doctor)"
+            }
+            Self::SchemaMissing => {
+                "the HoltFS schema is not provisioned; run `holtfs migrate up` or provision the \
+                 contract tables"
+            }
+            Self::SchemaVersionTooOld => {
+                "the schema is older than this runtime requires; run `holtfs migrate up`"
+            }
+            Self::Internal => {
+                "unexpected internal error; retry once, then report with the failing operation \
+                 context"
+            }
+        }
+    }
 }
 
 impl fmt::Display for ErrorCode {
@@ -129,7 +204,7 @@ impl FsError {
         Self {
             code,
             message: message.into(),
-            hint: None,
+            hint: Some(code.default_hint().to_string()),
             path: None,
             constraint: None,
             retryable: code.default_retryable(),
@@ -264,6 +339,74 @@ impl FsError {
 mod tests {
     use super::*;
 
+    /// 新增 `ErrorCode` variant 时必须同步两处：本数组与 `docs/errors.md` 对照表。
+    /// 下方两个一致性测试会拦截遗漏。
+    const ALL_CODES: [ErrorCode; 18] = [
+        ErrorCode::NotFound,
+        ErrorCode::AlreadyExists,
+        ErrorCode::Conflict,
+        ErrorCode::IdempotencyConflict,
+        ErrorCode::DialectMismatch,
+        ErrorCode::Unsupported,
+        ErrorCode::UnsupportedSyntax,
+        ErrorCode::InvalidPath,
+        ErrorCode::InvalidInput,
+        ErrorCode::WrongKind,
+        ErrorCode::NotEmpty,
+        ErrorCode::IsDirectory,
+        ErrorCode::QuotaExceeded,
+        ErrorCode::Timeout,
+        ErrorCode::Backend,
+        ErrorCode::SchemaMissing,
+        ErrorCode::SchemaVersionTooOld,
+        ErrorCode::Internal,
+    ];
+
+    #[test]
+    fn docs_table_covers_all_error_codes() {
+        const DOCS: &str = include_str!("../../../docs/errors.md");
+        for code in ALL_CODES {
+            let anchor = format!("`{}`", code.as_str());
+            assert!(
+                DOCS.contains(&anchor),
+                "docs/errors.md is missing a row for `{}`",
+                code.as_str()
+            );
+        }
+        // 反向：表中的每个 code 必须能反序列化为真实 variant（防文档写了不存在的 code）
+        for line in DOCS.lines().filter(|line| line.starts_with("| `")) {
+            let token = line
+                .split('`')
+                .nth(1)
+                .expect("table row must start with a backticked code");
+            let json = format!("\"{token}\"");
+            serde_json::from_str::<ErrorCode>(&json)
+                .unwrap_or_else(|_| panic!("docs/errors.md lists unknown code `{token}`"));
+        }
+    }
+
+    #[test]
+    fn every_code_carries_a_teaching_hint_by_default() {
+        for code in ALL_CODES {
+            let error = FsError::new(code, "probe message");
+            let hint = error
+                .hint
+                .as_deref()
+                .expect("default hint must exist for every code");
+            assert!(
+                hint.len() >= 20,
+                "hint for `{}` is too thin to teach: {hint}",
+                code.as_str()
+            );
+            let lower = hint.to_lowercase();
+            assert!(
+                !lower.contains("contact your administrator") && !lower.contains("contact admin"),
+                "hint for `{}` must name the rule and the remedy, not deflect",
+                code.as_str()
+            );
+        }
+    }
+
     #[test]
     fn json_line_is_single_line_and_roundtrips() {
         let err = FsError::not_found("/notes/missing.md");
@@ -294,12 +437,15 @@ mod tests {
 
     #[test]
     fn json_skips_absent_optionals() {
-        let err = FsError::new(ErrorCode::Unsupported, "no presign here");
+        // hint 由 default_hint 恒携带；path/constraint 缺省时不序列化
+        let err = FsError::new(ErrorCode::Backend, "storage probe failed");
         let line = err.to_json_line();
-        assert_eq!(
-            line,
-            "{\"code\":\"unsupported\",\"message\":\"no presign here\",\"retryable\":false}"
+        assert!(!line.contains("\"path\""), "absent path serialized: {line}");
+        assert!(
+            !line.contains("\"constraint\""),
+            "absent constraint serialized: {line}"
         );
+        assert!(line.contains("\"hint\""), "default hint missing: {line}");
     }
 
     #[test]
