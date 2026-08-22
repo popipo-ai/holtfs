@@ -106,6 +106,10 @@ We'd rather lose you here than in production:
 
 Current limits are intentional: memory and local storage do not issue browser-facing presigned URLs; direct browser upload requires S3-compatible storage. HoltFS does not mount a filesystem, execute user code, provide full POSIX semantics, or silently fall back to a host shell. External language SDKs do not share a transaction with a host-language database driver; use staging as the documented compensating workflow.
 
+## Security model
+
+HoltFS executes no code — it is a capability sandbox, not an execution sandbox. An agent can only perform four write operations (overwrite, append, soft-delete, move) inside one workspace, the database role needs rights to the `holtfs` schema only, and every rejection is a structured error that says what was refused and what to do instead. The full threat model — who can do damage, what they can do, and where each line of defense is enforced and tested — lives in [THREAT_MODEL.md](THREAT_MODEL.md).
+
 ## Status & docs
 
 - **Current milestone**: P0–P4 complete; Rust, Go, Node.js, and Python surfaces share the versioned SDK parity contract, and release packages pass clean-consumer tests

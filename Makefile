@@ -183,9 +183,10 @@ test-sdk-node: sdk-node-build
 	@cd sdk-node && npm test
 
 sdk-python-license-stage:
-	@cp LICENSE-APACHE LICENSE-MIT sdk-python/
+	@cp LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md sdk-python/
 	@cmp --silent LICENSE-APACHE sdk-python/LICENSE-APACHE
 	@cmp --silent LICENSE-MIT sdk-python/LICENSE-MIT
+	@cmp --silent THREAT_MODEL.md sdk-python/THREAT_MODEL.md
 
 sdk-python-sync: sdk-python-license-stage
 	@cd sdk-python && uv sync --locked --python 3.14
@@ -237,7 +238,7 @@ package-sdk-go: sdk-go-generate
 			"$$stage/sdk-contract"; \
 		tar -C sdk-golang --exclude='./internal/native' -cf - . | tar -C "$$stage" -xf -; \
 		cp sdk-contract/fixture-v1.json sdk-contract/README.md "$$stage/sdk-contract/"; \
-		cp LICENSE-APACHE LICENSE-MIT "$$stage/"; \
+		cp LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md "$$stage/"; \
 		cp "$(SDK_GO_RELEASE_LIBRARY)" \
 			"$$stage/internal/native/linux_amd64_glibc/libholtfs_sdk_ffi.a"; \
 		tar -C "$$package_root" -czf \
@@ -262,7 +263,7 @@ package-cli:
 		stage="$$package_root/holtfs-cli-$(SDK_VERSION)-linux-amd64-glibc"; \
 		mkdir -p "$$stage/bin"; \
 		cp "$(SDK_CLI_RELEASE)" "$$stage/bin/holtfs"; \
-		cp LICENSE-APACHE LICENSE-MIT README.md "$$stage/"; \
+		cp LICENSE-APACHE LICENSE-MIT README.md THREAT_MODEL.md "$$stage/"; \
 		tar -C "$$package_root" -czf \
 			"$(SDK_PACKAGE_OUT)/holtfs-cli-$(SDK_VERSION)-linux-amd64-glibc.tar.gz" \
 			"holtfs-cli-$(SDK_VERSION)-linux-amd64-glibc"
@@ -307,7 +308,7 @@ package-sdk: sdk-version-check package-cli package-sdk-go package-sdk-go-musl sd
 		mkdir -p "$$stage"; \
 		cp -R sdk-node/dist sdk-node/package.json sdk-node/README.md \
 			sdk-node/holtfs-sdk-node.linux-x64-gnu.node "$$stage/"; \
-		cp LICENSE-APACHE LICENSE-MIT "$$stage/"; \
+		cp LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md "$$stage/"; \
 		cd "$$stage"; \
 		npm pack --pack-destination "$(SDK_PACKAGE_OUT)"
 	@$(MAKE) --no-print-directory sdk-artifact-audit
@@ -343,10 +344,13 @@ sdk-artifact-audit:
 		tar -C "$$audit_root" -xzf "$(SDK_PACKAGE_OUT)/holtfs-sdk-$(SDK_VERSION).tgz"; \
 		test -f "$$audit_root/package/LICENSE-APACHE"; \
 		test -f "$$audit_root/package/LICENSE-MIT"; \
+		test -f "$$audit_root/package/THREAT_MODEL.md"; \
 		tar -tzf "$(SDK_PACKAGE_OUT)/holtfs-$(SDK_VERSION).tar.gz" | \
 			grep -qE '/LICENSE-APACHE$$'; \
 		tar -tzf "$(SDK_PACKAGE_OUT)/holtfs-$(SDK_VERSION).tar.gz" | \
 			grep -qE '/LICENSE-MIT$$'; \
+		tar -tzf "$(SDK_PACKAGE_OUT)/holtfs-$(SDK_VERSION).tar.gz" | \
+			grep -qE '/THREAT_MODEL.md$$'; \
 		node_addon=$$(find "$$audit_root" -type f -name '*.node' -print -quit); \
 		test -n "$$node_addon"; \
 		printf '%s\n' "$$node_addon" >> "$$native_manifest"; \
@@ -364,6 +368,7 @@ sdk-artifact-audit:
 			unzip -q "$$wheel" -d "$$wheel_root"; \
 			test -n "$$(find "$$wheel_root" -type f -path '*/licenses/LICENSE-APACHE' -print -quit)"; \
 			test -n "$$(find "$$wheel_root" -type f -path '*/licenses/LICENSE-MIT' -print -quit)"; \
+			test -n "$$(find "$$wheel_root" -type f -path '*/licenses/THREAT_MODEL.md' -print -quit)"; \
 			python_native=$$(find "$$wheel_root" -type f -name '_native*.so' -print -quit); \
 			test -n "$$python_native"; \
 			find "$$wheel_root" -type f \( -name '*.so' -o -name '*.so.*' \) \
@@ -381,6 +386,7 @@ sdk-artifact-audit:
 			printf '%s\n' "$$go_native" >> "$$native_manifest"; \
 			nm --defined-only "$$go_native" 2>/dev/null | awk '{ print $$3 }' | \
 				grep -qE '^uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_open$$'; \
+			test -f "$$go_root/holtfs-sdk-go-$(SDK_VERSION)/THREAT_MODEL.md"; \
 		done; \
 		leaks=""; \
 		while IFS= read -r native_file; do \
