@@ -5,11 +5,13 @@ Depends on: [0001-holtfs-design](./0001-holtfs-design.md)（anchor §10、附录
 
 ## 1. Purpose
 
-HoltFS 的安全现状是「**防护存在且经过验证，但散落**」：路径拒绝、参数化 SQL、受限写、shell AST 拒绝面、presign 门控、错误脱敏等机制分散在六个 crate 与数十个测试里，没有一份成文契约回答「防谁、防什么、凭什么防得住、哪条测试钉死哪道防线」。本 spec 把安全能力收敛为三个发布物：
+HoltFS 的安全现状是「**防护存在且经过验证，但散落**」：路径拒绝、参数化 SQL、受限写、shell AST 拒绝面、presign 门控、错误脱敏等机制分散在六个 crate 与数十个测试里，没有一份成文契约回答「防谁、防什么、凭什么防得住、哪条测试钉死哪道防线」。
+
+**框架第一天确立，实现随业务补足**——本 spec 自身的完成定义只到框架（见 §7）：框架落地即**对新代码有约束力**（新代码不得违反 R1..R10，无论对应门禁是否已建成），门禁/测试基建各自独立排期、渐进落地，不阻塞框架生效。三个发布物：
 
 1. **`THREAT_MODEL.md`**（仓库根目录，0.1 起随版本发布）：威胁行为者、信任边界、攻击面清单与每道防线的证据映射——第三方评估 HoltFS 时读这一份文件即可；
-2. **脱敏契约**：agent 面向错误的脱敏规则从「点状补丁 + review 人盯」升级为成文规则 + 机械门禁；
-3. **门禁矩阵**：每条安全规则标注「在哪强制 + 哪个测试/扫描钉死」，新防线（G1/G2）把脱敏从人肉 review 变成 CI 自动拦截。
+2. **安全契约**：R1..R10 规范条款 + 三层严格度哲学，成文即生效；
+3. **渐进实施路线图**（§5）：门禁矩阵与新增基建（G1/G2/G5 等）按优先级分期，各自有独立退出判据。
 
 **严格度哲学（本 spec 的最高指导原则）**：HoltFS 是 for agent 的 **fs**，不是合规框架。安全边界必须**薄而硬**——只守「接受了就破坏产品承诺」的少数红线，其余一切交给 agent 判断。为此所有约束分三层：
 
@@ -116,32 +118,34 @@ PostgreSQL/SQLite · S3/local/memory
 | R9 | crate 根 lint、`sdk-native-safety` 门禁 | forbid/deny 扫描、无 `block_on`/生产 `unwrap` 扫描（review 批次固化）、clippy-strict（`unwrap_used`/`expect_used`/`indexing_slicing`/`panic` 升级 deny） | 无 |
 | R10 | 错误构造点 + 文档 | 现有 hint 覆盖为惯例但无契约 | **G5**（hint 质量门禁 + code 对照表） |
 
-## 5. 新增工作（本 spec 的实现面）
+## 5. 渐进实施路线图
 
-### G1 · 脱敏金丝雀注入测试（核心缺口）
+框架（§1 的发布物一、之二）落地即生效；以下基建项**独立排期、各自收口**，顺序即优先级。每项有自己的退出判据，完成一项登记一项——不以全部完成作为框架生效的前提。
 
-在契约矩阵新增 `error_redaction_contract`（双方言 × 三存储后端各跑一遍）：用携带金丝雀秘密的故障后端驱动每个 agent 面向出口，断言泄漏为零。
+### Phase A · 框架落地（本 spec 的实施范围，随 0.1）
 
-- 金丝雀集：`postgres://user:CANARY_DB_PW@host/db`、`CANARY_S3_SECRET`、bucket 名 `canary-bucket-7f3`、endpoint `canary.example.internal`、宿主绝对路径片段、一段伪 SQL 原文；
-- 注入点：DB 连接失败/查询失败（错误文本含金丝雀）、storage 各操作失败、presign 失败、facade open 失败；
-- 出口断言：`FsError` 六字段、shell stderr 单行 JSON、CLI `--json` 顶层错误、三语言 SDK 异常消息（Rust/Go/Node/Python runner 各加一例）全部不含任何金丝雀。
+- **G3 · `THREAT_MODEL.md` 成文**：仓库根目录，结构按 §2/§3/§4 定稿（威胁行为者 → 信任边界图 → 攻击面清单 → R1..R10 契约 → 证据矩阵 → 明确的「不防」清单 → 网络面占位节 ← spike S4）。README「安全模型」一节链接它；docs/sdk.md 的最小权限 SQL 模板原地保留，THREAT_MODEL 引用不复制。
+- **G4 · 发布物接线（最小集）**：`THREAT_MODEL.md` 加入各打包目标（与 LICENSE 并列）；`sdk-artifact-audit` 增加对应断言。
 
-### G2 · 源码级脱敏门禁（cheap lint）
+**Phase A 退出判据**：THREAT_MODEL 与 §2/§3/§4 逐节对应、证据矩阵引用全部真实存在；打包断言通过；README/docs 索引同步。自此**新代码必须遵守 R1..R10**，review 以契约为据。
 
-CI 增加静态扫描（Makefile target，纳入 `make deny` 同级）：禁止把原始后端错误直接插值进 `FsError` 消息——匹配 `FsError::new(` 附近出现 `{e}`/`{error}`/`{err}` 且错误源为 `sqlx::Error`/`object_store::Error`/`reqwest::Error`/`std::io::Error` 的模式；合法路径（`map_db_err`、`s3_error_kind` 等归类映射器）显式豁免并注释理由。初版用 grep 级模式即可，误报走豁免清单；不做 AST 级分析（收益/成本不匹配）。
+### Phase B · 低成本防回归门禁（紧随 Phase A）
 
-### G3 · `THREAT_MODEL.md` 成文
+- **G2 · 源码级脱敏 lint**：禁止把原始后端错误直接插值进 `FsError` 消息——匹配 `FsError::new(` 附近出现 `{e}`/`{error}`/`{err}` 且错误源为 `sqlx::Error`/`object_store::Error`/`reqwest::Error`/`std::io::Error` 的模式；合法路径（`map_db_err`、`s3_error_kind` 等归类映射器）显式豁免并注释理由。grep 级模式即可，误报走豁免清单；不做 AST 级分析（收益/成本不匹配）。
+- **G5 · 错误可辨识门禁**（R10 的机械保障）：
+  - hint 质量测试：core 覆盖全部策略类 `ErrorCode` 的构造点，断言面向 agent 的产出携带非空、非空话的 `hint`；
+  - docs 错误参考页（每 code：含义 / 真错误还是策略拒绝 / 怎么办），CI 加「`ErrorCode::as_str()` 全集 ⊆ 对照表」一致性测试——新增 code 不写文档即失败。
 
-仓库根目录，结构按 §2/§3/§4 定稿（威胁行为者 → 信任边界图 → 攻击面清单 → R1..R9 契约 → 证据矩阵 → 明确的「不防」清单 → 网络面占位节 ← spike S4）。README「安全模型」一节链接它；docs/sdk.md 的最小权限 SQL 模板原地保留，THREAT_MODEL 引用不复制。
+**Phase B 退出判据**：lint 对一次人工植入的 `{e}` 泄漏必须拦截（验证后回滚）；hint 断言与对照表一致性测试绿。
 
-### G4 · 发布物接线
+### Phase C · 注入式验证（随业务演进排期，不阻塞发布）
 
-`THREAT_MODEL.md` 加入 CLI/Go/npm/Python 各打包目标的许可文件同级（与 LICENSE 并列）；`sdk-artifact-audit` 增加「制品包含 THREAT_MODEL.md」断言。
+- **G1 · 脱敏金丝雀注入测试**：契约矩阵新增 `error_redaction_contract`（双方言 × 三存储后端）：用携带金丝雀秘密（伪连接串密码/S3 secret/bucket/endpoint/宿主路径/伪 SQL 原文）的故障后端驱动每个 agent 面向出口（FsError 六字段、shell stderr JSON、CLI `--json`、四语言 runner 各加一例），断言金丝雀零泄漏。
+- **G4 完整化**（如 Phase A 只做了最小接线）：制品断言与发布检查单的完整接线。
 
-### G5 · 错误可辨识门禁（R10 的机械保障）
+**Phase C 退出判据**：G1 在六组合矩阵与四语言 runner 全绿，金丝雀出现在任一出口即失败。
 
-- **hint 质量测试**：core 增加覆盖全部策略类 `ErrorCode`（`invalid_input`/`invalid_path`/`quota_exceeded`/`unsupported`/`unsupported_syntax`/`conflict`/`idempotency_conflict`/`already_exists`）的断言——每个面向 agent 的构造点产出必须携带非空 `hint`，且 hint 不含「联系管理员」式空话（最小长度 + 必含规则名或动作动词的轻量启发式）；
-- **code 对照表**：docs 新增错误参考页（每 code 一行：含义 / 是真错误还是策略拒绝 / 怎么办），shell/CLI/SDK 文档链接它；CI 加「`ErrorCode::as_str()` 全集 ⊆ 对照表」的一致性测试，新增 code 不加文档即编译期/测试期失败。
+**降级规则**：若某项被证明成本超过收益（如 G1 的全矩阵注入在个别后端不可注入），允许缩减为「核心出口（Rust facade + shell + CLI）全覆盖、SDK 出口单例覆盖」——缩减必须修订本节并说明理由，不允许静默缩小范围。
 
 ## 6. Interface deltas
 
@@ -149,14 +153,12 @@ CI 增加静态扫描（Makefile target，纳入 `make deny` 同级）：禁止�
 - 新增：`THREAT_MODEL.md`（文档）、`error_redaction_contract`（契约矩阵用例）、脱敏源码门禁（Makefile + CI job）、发布物内容 +1 文件、docs 错误参考页（code 对照表）。
 - 文档接线：README 增加 Security 一节（链接 THREAT_MODEL 与 docs/sdk.md 最小权限模板）；docs/index.md 登记。
 
-## 7. Exit gate
+## 7. Exit gate（仅框架部分；基建项按 §5 各 Phase 判据各自收口）
 
-1. G1 在六组合矩阵与四语言 runner 全绿：金丝雀在任一 agent 面向出口出现即失败；
-2. G2 门禁在 CI 绿，且对一次人工植入的 `{e}` 泄漏必须拦截（提交验证后回滚）；
-3. `THREAT_MODEL.md` 与本 spec §2/§3/§4 逐节对应，证据矩阵中每条引用真实存在；
-4. G4 打包断言通过（`make test-package-sdk`）；
-5. G5：策略类 code 的 hint 断言与 code 对照表一致性测试绿；抽查任一策略拒绝，仅读错误即可判断「真错误还是策略拒绝 + 怎么办」；
-6. README/docs 索引同步；本 spec 转 Implemented。
+1. `THREAT_MODEL.md` 与本 spec §2/§3/§4 逐节对应，证据矩阵中每条引用真实存在；
+2. G4 最小接线完成（制品含 THREAT_MODEL.md 的断言通过）；
+3. README/docs 索引同步；
+4. 本 spec 转 Implemented，且自该时刻起新代码必须遵守 R1..R10——Phase B/C 的门禁未建成前由 review 强制，建成后由 CI 强制。
 
 ## 8. 决策记录
 
@@ -164,6 +166,7 @@ CI 增加静态扫描（Makefile target，纳入 `make deny` 同级）：禁止�
 - **D2 · 脱敏用「注入测试 + 源码 lint」双层而非类型层**：曾评估用 newtype 把「已脱敏消息」编码进类型系统（`SanitizedMessage`），结论是不做——`FsError::new` 的调用点遍布六个 crate，类型改造收益小于侵入；注入测试（G1）直接验证行为，lint（G2）覆盖增量代码路径。
 - **D3 · 不定义网络面威胁**：HTTP server 已 DEFER（spike-http-server-evaluation）；THREAT_MODEL 只留占位节，届时按该 memo 的 GO 触发条件重启评估。
 - **D4 · 不做形式化/外部审计承诺**：本体系是自证契约 + 机械门禁；第三方安全审计是发布渠道成熟后的运维动作，不写进代码承诺。
+- **D6 · 框架先行、实现渐进（owner 复审 2026-08-22）**：安全策略的框架（威胁模型 + R1..R10 + 分层哲学）必须在第一天成文并对新代码有约束力；门禁与测试基建按 §5 的 Phase 独立排期、随业务补足。本 spec 的完成定义只到框架——防止「等所有门禁建好才算有安全策略」的把框架无限后移。
 - **D5 · 严格度三层哲学（owner 复审 2026-08-22 已拍板）**：安全边界「薄而硬」——Tier 0 红线硬拒绝且 agent 正常工作永不触碰；Tier 1 策略拒绝必须满足 R10 教学要求；Tier 2 宽容区登记制。灰区复审结论：`head/tail -n 0` 与路径尾部斜杠放宽入 Tier 2（前者修订 0009 INV-3、后者修订 0001/0009 路径边界与 parity fixture，均为独立实施项）；空 grep pattern 保持 Tier 1 拒绝但 hint 必须教学（GNU 语义对照 + 纠正动作）。本 spec 不回写历史 spec 结论，只登记决定与落地路径。
 
 ## 9. Cross-references
