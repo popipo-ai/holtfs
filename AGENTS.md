@@ -47,6 +47,15 @@ For specs, explore `./specs` directory. Specs live at `specs/feat/{NNNN}-{featur
 
 For docs, explore `./docs` directory and update `./docs/index.md` accordingly. Research memos go to `./docs/research` (see the `research` skill); ADRs go to `./docs/adr` (see `./docs/adr/README.md`). If you generate documentation that wasn't explicitly requested, place it under `./docs` and follow the same rule.
 
+**Skill 同步（agent 面向契约，与代码同 PR）**：`skills/holtfs/` 是给 agent 的集成契约（入口 `SKILL.md` + `commands.md` / `errors.md` / `recipes.md`）。框架在 v1.1 第一天确立，内容随实现演进。以下变更**必须**在同一 PR 内更新对应文件，review 负责检查，一致性测试兜底：
+
+- shell 内建命令集、语法面、flags、输出格式变动 → `commands.md`（registry 一致性测试会拦截命令集漂移）；
+- `ErrorCode` 新增/语义变动 → `errors.md`（与 `docs/errors.md` 同一事实源，有一致性测试）；
+- L1/L2 行为或生命周期流程（staging/upload/adopt/GC/undo/restore 语义）变动 → `recipes.md` 相关配方；
+- 集成形态变动（facade 入口、SDK 公开面、shell 直通 vs 工具映射的取舍） → `SKILL.md` 决策表。
+
+反向同样成立：skill 文件里写了而实现没有的行为，视为 bug 处理——要么改实现，要么先改 spec 再改 skill，不允许文档先行于实现。
+
 ## Toolchain & Build
 
 - Always use Rust 2024 edition with the stable version pinned in `rust-toolchain.toml`.

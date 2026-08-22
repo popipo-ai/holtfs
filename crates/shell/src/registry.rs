@@ -120,4 +120,30 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn commands_doc_covers_the_registry() {
+        // AGENTS.md「Skill 同步」规则：命令集变动必须同 PR 更新 skills/holtfs/commands.md。
+        const DOCS: &str = include_str!("../../../skills/holtfs/commands.md");
+        let registry = CommandRegistry::builtins();
+        for name in registry.commands() {
+            let anchor = format!("`{name}`");
+            assert!(
+                DOCS.contains(&anchor),
+                "skills/holtfs/commands.md is missing `{name}`"
+            );
+        }
+        // 反向：文档命令表里的每个命令必须是注册表成员（防文档写了不存在的命令）。
+        // 只看每行第一列（命令列），flags 列里的反引号内容不参与。
+        for line in DOCS.lines().filter(|line| line.starts_with("| `")) {
+            let command_cell = line.split('|').nth(1).unwrap_or_default();
+            for token in command_cell.split('`').skip(1).step_by(2) {
+                let name = token.split_whitespace().next().unwrap_or(token);
+                assert!(
+                    registry.commands().contains(&name),
+                    "commands.md documents unregistered command `{name}`"
+                );
+            }
+        }
+    }
 }
