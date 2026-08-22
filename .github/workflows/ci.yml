@@ -33,7 +33,7 @@ jobs:
           toolchain: 1.95.0
           components: clippy
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-      - run: make clippy clippy-strict
+      - run: make clippy clippy-strict error-redaction-lint
 
   test:
     name: test (zero-dependency)

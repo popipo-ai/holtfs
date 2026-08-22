@@ -62,8 +62,47 @@ audit:
 deny:
 	@cargo deny check
 
-typos:
-	@typos
+# 允许「裸错误插值进 FsError 消息」的文件清单（每个都有明确理由，新增豁免需同步注释）：
+# - db/src/error.rs、storage/src/s3.rs、schema/src/lib.rs：错误归类映射器本体
+# - db/src/{sqlite,postgres}/row.rs：仅插值 uuid/chrono/serde 转换错误（类型描述串，无秘密）
+# - db/src/{sqlite,postgres}/adapter.rs、db/src/shared/fingerprint.rs：仅插值 serde_json/TryFrom 转换错误
+# - storage/src/local_fs.rs：仅插值 tokio::fs 的 std::io::Error（纯 OS 错误串，tokio 不附带路径）
+# - cli/src/doctor.rs：只命名 sqlx::Error 用于构造 Decode 包装，从不插值驱动原文
+REDACTION_LINT_ALLOW := \
+	crates/db/src/error.rs \
+	crates/storage/src/s3.rs \
+	crates/schema/src/lib.rs \
+	crates/db/src/sqlite/row.rs \
+	crates/db/src/postgres/row.rs \
+	crates/db/src/sqlite/adapter.rs \
+	crates/db/src/postgres/adapter.rs \
+	crates/db/src/shared/fingerprint.rs \
+	crates/storage/src/local_fs.rs
+
+error-redaction-lint:
+	@# 驱动原始错误类型不得出现在归类映射器之外（防止新代码路径直接持有/转述驱动报错）
+	@bad=$$(grep -rlnE 'sqlx::Error|object_store::Error|reqwest::Error' \
+		crates/*/src --include='*.rs' \
+		| grep -vF -e crates/db/src/error.rs -e crates/storage/src/s3.rs \
+			-e crates/schema/src/lib.rs -e crates/cli/src/doctor.rs || true); \
+	if [ -n "$$bad" ]; then \
+		echo 'raw driver error types outside mapper modules:' >&2; echo "$$bad" >&2; exit 1; \
+	fi
+	@# 裸错误插值（{e}/{error}/{err}/{source}/{msg}）进 FsError 只允许在豁免文件内
+	@bad=""; \
+	for f in $$(grep -rl 'FsError::new(' crates/*/src --include='*.rs'); do \
+		if grep -qE 'format!\("[^"]*\{(e|error|err|source|msg)\}' "$$f"; then \
+			skip=0; \
+			for allowed in $(REDACTION_LINT_ALLOW); do \
+				if [ "$$f" = "$$allowed" ]; then skip=1; fi; \
+			done; \
+			if [ "$$skip" = 0 ]; then bad="$$bad $$f"; fi; \
+		fi; \
+	done; \
+	if [ -n "$$bad" ]; then \
+		echo 'raw error interpolation into FsError outside the allowlist:' >&2; \
+		echo "$$bad" >&2; exit 1; \
+	fi
 
 run:
 	@cargo run -p holtfs-cli --bin holtfs
@@ -451,4 +490,4 @@ test-package-sdk: package-sdk
 		 /tmp/venv/bin/pip install --no-index --find-links=/packages holtfs==$(SDK_VERSION) >/dev/null && \
 		 /tmp/venv/bin/python /package_smoke.py'
 
-.PHONY: build check test test-contract fmt fmt-check clippy clippy-strict doc audit deny typos run changelog prepare-release release sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev test-sdk-go test-sdk-go-musl test-sdk-go-contract sdk-node-install sdk-node-build test-sdk-node sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk sdk-version-check sdk-package-reset package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk sdk-artifact-audit test-package-sdk
+.PHONY: build check test test-contract fmt fmt-check clippy clippy-strict doc audit deny typos error-redaction-lint run changelog prepare-release release sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev test-sdk-go test-sdk-go-musl test-sdk-go-contract sdk-node-install sdk-node-build test-sdk-node sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk sdk-version-check sdk-package-reset package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk sdk-artifact-audit test-package-sdk
