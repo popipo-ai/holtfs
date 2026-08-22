@@ -5,6 +5,7 @@
 ## Guides
 
 - [SDK 与发布指南](./sdk.md) — 平台兼容、安装、最小权限、事务边界、adopt/GC 与升级
+- [威胁模型](../THREAT_MODEL.md)（仓库根目录）— 谁能搞破坏、能干什么、在哪一步被拦住、哪条测试证明（spec 0012 产物）
 - [Agent 信任边界](./agent-trust-boundary.md) — 元数据可信 / 内容不可信的通道分离、有界检索的失败语义、错误契约
 
 ## ADR（Architecture Decision Records）

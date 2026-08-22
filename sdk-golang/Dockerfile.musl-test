@@ -59,7 +59,7 @@ RUN package_root="$(mktemp -d)" && \
       tar -C "$stage" -xf - && \
     mkdir -p "$stage/sdk-contract" && \
     cp sdk-contract/fixture-v1.json sdk-contract/README.md "$stage/sdk-contract/" && \
-    cp LICENSE-APACHE LICENSE-MIT "$stage/" && \
+    cp LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md "$stage/" && \
     tar -C "$package_root" -czf \
       /out/holtfs-sdk-go-0.1.0-linux-amd64-musl.tar.gz \
       holtfs-sdk-go-0.1.0
