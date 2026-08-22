@@ -15,6 +15,7 @@
 /sdk-python/holtfs/*.so
 /sdk-python/LICENSE-APACHE
 /sdk-python/LICENSE-MIT
+/sdk-python/THREAT_MODEL.md
 /sdk-golang/internal/native/
 *.tsbuildinfo
 
