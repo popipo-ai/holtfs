@@ -50,7 +50,7 @@ HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定 sch
 
 **v1 边界**：
 - IN：文件树 + revision 版本链、DB/存储多后端 adapter、三层 API（op/语义/shell，shell 含命令注册表）、op log + 幂等键 + CAS + 软删除 + staging 提交、单节点 undo、schema 契约与迁移分层、迁移 CLI、doctor、人用交互 shell、Rust/Node/Python/Go 四 SDK
-- OUT：通用 DB 表挂载（TigerFS 领域）、FUSE、MCP server、多 agent 框架适配（首个宿主先行）、HTTP server（留 v2 评估）、审批 webhook（只留事件接口）、savepoint/会话级 undo（v1.1）、SKILL.md（v1.1，见附录 A）、安全策略体系（v1.1，见附录 A）
+- OUT：通用 DB 表挂载（TigerFS 领域）、FUSE、MCP server、多 agent 框架适配（首个宿主先行）、HTTP server（留 v2 评估）、审批 webhook/独立事件接口（审批流由宿主经 staging + 轮询自实现）、savepoint/会话级 undo（v1.1）、SKILL.md（v1.1，见附录 A）、安全策略体系（v1.1，见附录 A）
 
 **写保护双模式（repo 级立场）**：HoltFS 并立支持两种写保护模式，地位相等、实现完整、互不排他——**staging（事前评审）**：改动提交前不可见，适用于评审流与沙箱回写；**undo（事后回滚）**：已生效改动可补偿倒回（v1 单节点、v1.1 起会话级 savepoint），适用于直写流与 shell 直通。宿主按产品形态单用、混用或叠加，HoltFS 不设偏好。
 
@@ -483,7 +483,7 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 | P2 ✅ | schema v2 + staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + facade/config + CLI migrate/doctor/demo | 可运维的 Rust API + 单二进制基础 |
 | P3 ✅ | shell L2（含命令注册表）+ 错误 JSON + `holtfs sh` + shell demo 场景 | shell 可用 |
 | P4 ✅ | sdk-node + sdk-python + **sdk-golang（§4.1：先竖切 gate，再扩全 API）** + 可验证发布制品 + SDK/安全文档；实施/验证 SSOT 为 0007/0008 | OSS 首发 |
-| P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、审批事件接口、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
+| P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
 
 ## 13. 验证方式
 

@@ -116,4 +116,3 @@ staging（事前评审）与 savepoint-undo（事后回滚）是 HoltFS **并立
 - ← [0001-holtfs-design](./0001-holtfs-design.md) §6（op_log/ revision 链）、§12（P5 出处）
 - ← [0009-agent-output-integrity-design](./0009-agent-output-integrity-design.md)（冲突报告的诚实性要求）
 - ← [schema/0001-contract](../schema/0001-contract.md) §3.4（detail 增补需同步此处）
-- ↔ [0014-approval-events-design](./0014-approval-events-design.md)（同批 P5 设计；undo_to 的补偿 op 也产生事件）
