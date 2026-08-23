@@ -8,7 +8,7 @@ Related: [ADR-0010](../../docs/adr/0010-logical-contract-physical-layout.md)、[
 
 对 `bound` 模式实现（62 文件，+8421/−1309）做安全与正确性评审。重点是 AGENTS.md 红线 7（表所有权字段级边界）与 ADR-0011 的 fail-closed 门禁——因为这个特性的全部价值就是一条安全边界，其正确性不能只靠声明。
 
-评审时该分支**零次 CI 运行**（`ci.yml` 有无过滤的 `pull_request:` 触发器、本地与远端 commit 一致、`gh run list` 为空），故所有验证在本地重跑取证，结论以实测为准而非以 PR 描述为准。
+评审时该分支**零次 CI 运行**（`ci.yml` 有无过滤的 `pull_request:` 触发器，本地与远端 commit 一致，`gh run list --branch` 为空），故所有验证在本地重跑取证，结论以实测为准而非以 PR 描述为准。根因见 §5。
 
 ## 1. 结论
 
@@ -114,9 +114,11 @@ doctor 的 `layout_privileges` 通过时输出 `runtime role holds exactly the p
 
 ## 5. R2 · CI 缺失
 
-这不是代码缺陷，但是本次评审最重要的过程结论：一条 8421 行、其全部价值在于安全边界的改动，合并前只有作者本地的一句声明作为证据。本次评审已在本地补齐取证（§2 末），但这**不能替代 CI**——整条三层 stack（#9 → #8 `spec/p5-savepoint-approval` → `docs/skill-framework`）都没跑过。
+这不是代码缺陷，但是本次评审最重要的过程结论：一条 8421 行、其全部价值在于安全边界的改动，合并前只有作者本地的一句声明作为证据。本次评审已在本地补齐取证（§2 末、§7），但这**不能替代 CI**——整条三层 stack（#9 → #8 `spec/p5-savepoint-approval` → `docs/skill-framework`）都没跑过。
 
-要求：合并前 CI 必须在该分支实际运行并全绿。若 Actions 因 stack 深度或配置原因未触发，需先修触发条件，而不是以本地绿替代。
+**根因：GitHub Actions 在仓库级被禁用**——`GET /repos/{owner}/{repo}/actions/permissions` 返回 `{"enabled": false}`。不是 workflow 触发条件的问题（`ci.yml` 的 `pull_request:` 无分支过滤，本该对每个 PR 生效）。旁证是 `gh run list` 里最后一批运行停在 2026-08-22 且状态**全为 `cancelled`**，这正是禁用 Actions 时对在跑与排队任务的处理方式；此后所有 push 都不再产生 run。
+
+要求：合并前重新启用 Actions（`PUT /repos/{owner}/{repo}/actions/permissions`，`enabled=true`），让 CI 在该分支实际运行并全绿，而不是以本地绿替代。禁用期间合并的提交同样从未经 CI 验证，重新启用后应关注它们是否引入了本地未覆盖的失败（例如仅在 CI 的 musl / 多平台 job 上暴露的问题）。
 
 ## 6. 附带观察（非缺陷）
 
