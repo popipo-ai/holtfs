@@ -4,6 +4,7 @@ Status: Implemented · Owner: holtfs 团队 · Last updated: 2026-08-23
 Depends on: [0001-holtfs-design](./0001-holtfs-design.md)（§2 硬约束 6、§5、§6）、[ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)、[schema/0001-contract](../schema/0001-contract.md)、[schema/0002-staging-contract](../schema/0002-staging-contract.md)、[schema/0003-name-integrity-contract](../schema/0003-name-integrity-contract.md)、[schema/0004-layout-control-contract](../schema/0004-layout-control-contract.md)
 Evidence: [study-legacy-workspace-native-oss-integration](../../docs/research/study-legacy-workspace-native-oss-integration.md)
 Reviewed by: [0017-db-layout-review](./0017-db-layout-review.md)（F1–F7 已按本版修订关闭）
+Revised: 2026-08-23 —— 移除 bulk-import 退路，语义对不齐走能力档位（[ADR-0012](../../docs/adr/0012-capability-profiles-not-migration-tools.md) + [0019](./0019-bound-capability-profiles-design.md)）；§2.1/§11 已同步
 
 ## 1. Purpose
 
@@ -46,9 +47,10 @@ SQLite？
 全新系统 / 没有既有文件表？
   └─ 是 → managed
 既有 PG 文件表 + 活数据 + 业务 FK？
-  ├─ 满足下方前置清单 → bound
-  └─ 表语义无法原地收敛，或文件在另一个数据库
-       → managed + bulk import（fallback，另出 spec）
+  ├─ 满足下方前置清单 → bound（full 档）
+  ├─ 表语义无法原地收敛（无 revision 概念等）
+  │    → bound + `revision_chain: current_only` 降档（[0019](./0019-bound-capability-profiles-design.md)）
+  └─ 文件在另一个数据库 → 本仓库不提供迁移工具（ADR-0012 §Decision 1）
 ```
 
 bound 前置清单（**全部**满足才选）：
@@ -64,8 +66,8 @@ bound 前置清单（**全部**满足才选）：
 
 - 只是想换个 schema 名 → managed 的 `DbConfig.schema` 就够，不需要 bound；
 - 想让 HoltFS 读取业务列 → 永远不成立，bound 不是业务数据后门（红线 7）；
-- 表语义无法收敛（revision 可变、软删除概念补不上、幂等语义对不齐）→ bulk import fallback；
-- 文件表在另一个数据库 → bulk import fallback。
+- 表语义无法收敛（revision 可变、软删除概念补不上、幂等语义对不齐）→ `current_only` 降档（0019）；
+- 文件表在另一个数据库 → 本仓库不提供迁移工具（ADR-0012）。
 
 **先用 doctor 投票**：拿不准既有表是否合约兼容时，写一份指向它的 bound layout 配置，跑 `holtfs doctor`——catalog/约束/extra-column/权限/存量行检查会把每一处不兼容精确报告到 table/column，这就是选择 bound 与否的客观依据。
 
@@ -245,7 +247,7 @@ GRANT SELECT (revision_id, integrity_status, content_ownership, created_at),
 - 宿主迁移 runbook：inventory → additive conformance/backfill → shadow read → write fence → final validate → flip（study §12 的宿主执行面）；
 - 业务表 FK 建设、Data API 暴露策略值、Asset/Canvas 等宿主模型的任何语义；
 - 同名文件 suffix 策略等业务命名策略（HoltFS 只提供 sibling 唯一冲突的结构化错误）；
-- bulk import manifest（跨库/无法原地收敛的 fallback）——另出 spec，优先级低于 bound layout；
+- 迁移工具（bulk import manifest）——路线已移除（ADR-0012 §Decision 1）；语义对不齐走 [0019](./0019-bound-capability-profiles-design.md) 的 `current_only` 降档；
 - `workspaces` 便利表是否默认启用（anchor spec §14 既有开放问题，不随本 spec 改变）；
 - trigger allowlist 评估框架（真实案例驱动，另立 ADR，ADR-0011 §Alternatives）。
 

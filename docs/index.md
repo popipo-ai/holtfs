@@ -27,6 +27,7 @@
 | [0009](./adr/0009-native-binding-generated-unsafe-boundary.md) | Accepted | Native binding 的生成 unsafe 边界 |
 | [0010](./adr/0010-logical-contract-physical-layout.md) | Superseded by 0011 | 逻辑契约与物理布局分离——`DbLayout` 与字段级表所有权 |
 | [0011](./adr/0011-file-graph-closure-and-fail-closed-gates.md) | Accepted | `file_graph` 关系闭包与 fail-closed bound 门禁 |
+| [0012](./adr/0012-capability-profiles-not-migration-tools.md) | Accepted | 能力档位——可降级的是能力，不是安全（移除迁移工具路线） |
 
 P0 架构决策已冻结；P1–P4 已实现。PostgreSQL 17 + MinIO testcontainers 六组合契约矩阵、
 四语言 parity 与 native package consumer matrix 纳入 CI。

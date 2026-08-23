@@ -109,4 +109,4 @@ CLI（crates/cli/src/config.rs）：YAML `database.layout` 经 config crate 原�
 
 ## 10. Follow-up（下轮）
 
-FFI `FfiConfig.database_layout`（JSON 串）+ Go/Node/Python typed layout config + parity fixtures；verification-plan spec；bulk import manifest；0015-native-oss-design、0016-integration-api-design。
+~~FFI `FfiConfig.database_layout` + Go/Node/Python typed layout config + parity fixtures~~（已完成）；verification-plan spec；0019-bound-capability-profiles-design（能力档位，ADR-0012）；0015-native-oss-design、0016-integration-api-design。bulk import manifest 路线已移除（ADR-0012 §Decision 1）。
