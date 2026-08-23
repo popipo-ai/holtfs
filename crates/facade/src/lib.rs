@@ -98,19 +98,25 @@ async fn open_inner(
     provisioning
         .apply(&mut connection, dialect, &config.db.schema)
         .await?;
+    let validated = config.db.layout.validate(dialect)?;
+    // claim 归 provision 动作（schema/0004 D4-3）：`holtfs migrate up` 与等价的
+    // `open_with_migration` 都执行 fingerprint claim；open/doctor 只读比对。
+    #[cfg(feature = "migrate")]
+    if matches!(provisioning, Provisioning::Migrate) && validated.is_bound() {
+        holtfs_schema::bound::claim_layout_fingerprint(
+            &mut connection,
+            dialect,
+            &config.db.schema,
+            &validated,
+        )
+        .await?;
+    }
     holtfs_schema::ensure_schema(&mut connection, dialect, &config.db.schema).await?;
     // bound open 门禁（0014 §7.1 / ADR-0011）：layout 含 bound 绑定时 fail-closed——
     // fingerprint、catalog（relkind/RLS/trigger/约束/列形状）、privilege（列级最小授权）。
-    {
-        let validated = config.db.layout.validate(dialect)?;
-        if validated.is_bound() {
-            holtfs_schema::bound::check_bound_open_gates(
-                &mut connection,
-                &validated,
-                &config.db.schema,
-            )
+    if validated.is_bound() {
+        holtfs_schema::bound::check_bound_open_gates(&mut connection, &validated, &config.db.schema)
             .await?;
-        }
     }
 
     // Keep the validation connection alive while the adapter pool connects. Named SQLite shared

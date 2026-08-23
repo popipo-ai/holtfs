@@ -48,7 +48,7 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifi
 COPY --from=builder /out/tmp /tmp
 COPY --from=contract-builder /out/holtfs-sdk-go-contract.test /holtfs-sdk-go-contract.test
 
-ENTRYPOINT ["/holtfs-sdk-go-contract.test", "-test.run", "TestExternalPostgresAndS3Contract", "-test.v"]
+ENTRYPOINT ["/holtfs-sdk-go-contract.test", "-test.run", "TestExternalPostgresAndS3Contract|TestBoundLayoutContract", "-test.v"]
 
 FROM builder AS package-builder
 
