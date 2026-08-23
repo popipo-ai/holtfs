@@ -8,7 +8,8 @@ use std::{
 
 use bytes::Bytes;
 use holtfs::{
-    Actor, Dialect, ErrorCode, FsConfig, FsError, StorageAdapter, database_dialect, open,
+    Actor, Dialect, ErrorCode, FsConfig, FsError, StorageAdapter, ValidatedLayout,
+    database_dialect, open, quote_pg_ident,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -121,6 +122,9 @@ pub async fn run(config: &FsConfig) -> CommandResult {
     )
 }
 
+// 检查序列按执行序线性编排：连接 → 版本 → conformance → layout 分支 → 加速/权限——
+// 拆分会割裂「database_ready 驱动后续检查」的可见顺序。
+#[allow(clippy::too_many_lines)]
 async fn check_database(config: &FsConfig, checks: &mut Vec<DoctorCheck>) -> bool {
     let dialect = match database_dialect(&config.db.url) {
         Ok(dialect) => dialect,
@@ -181,11 +185,60 @@ async fn check_database(config: &FsConfig, checks: &mut Vec<DoctorCheck>) -> boo
             }
         };
 
-    check_name_integrity(&mut connection, dialect, &config.db.schema, checks).await;
+    let validated_layout = config.db.layout.validate(dialect).ok();
+    let bound = validated_layout.as_ref().filter(|layout| layout.is_bound());
+    check_name_integrity(
+        &mut connection,
+        dialect,
+        &config.db.schema,
+        bound.and_then(|layout| {
+            layout.file_graph().map(|graph| {
+                (
+                    graph.nodes().qualified_ref(),
+                    graph.nodes().columns().name.clone(),
+                )
+            })
+        }),
+        checks,
+    )
+    .await;
 
+    if let Some(layout) = bound {
+        check_bound_layout(&mut connection, config, layout, checks).await;
+    }
     if dialect == Dialect::Postgres {
-        check_postgres_acceleration(&mut connection, &config.db.schema, checks).await;
-        check_table_permissions(&mut connection, &config.db.schema, checks).await;
+        check_postgres_acceleration(
+            &mut connection,
+            &config.db.schema,
+            bound.and_then(|layout| {
+                layout.file_graph().map(|graph| {
+                    (
+                        graph.revisions().table().to_string(),
+                        graph.revisions().columns().content_text.clone(),
+                    )
+                })
+            }),
+            checks,
+        )
+        .await;
+        check_table_permissions(
+            &mut connection,
+            &config.db.schema,
+            bound.map(|layout| {
+                layout
+                    .file_graph()
+                    .map(|graph| {
+                        vec![
+                            graph.nodes().qualified_ref(),
+                            graph.revisions().qualified_ref(),
+                            graph.revision_metadata().qualified_ref(),
+                        ]
+                    })
+                    .unwrap_or_default()
+            }),
+            checks,
+        )
+        .await;
     }
     schema_ready
 }
@@ -201,11 +254,15 @@ async fn check_name_integrity(
     connection: &mut sqlx::AnyConnection,
     dialect: Dialect,
     schema: &str,
+    physical_target: Option<(String, String)>,
     checks: &mut Vec<DoctorCheck>,
 ) {
+    // bound 时指向宿主物理表的物理 name 列；managed 为 canonical。
+    let (table, name_column) =
+        physical_target.unwrap_or_else(|| (format!("{schema}.nodes"), "name".to_string()));
     let query = match dialect {
         Dialect::Postgres => {
-            format!("SELECT id::text AS id FROM {schema}.nodes WHERE name ~ '[\\x01-\\x1F\\x7F]'")
+            format!("SELECT id::text AS id FROM {table} WHERE {name_column} ~ '[\\x01-\\x1F\\x7F]'")
         }
         // SQLite 无正则；GLOB 字符类表达同一集合（C0 范围 + DEL）。
         Dialect::Sqlite => "SELECT id AS id FROM holtfs_nodes WHERE name GLOB '*[' || char(1) || \
@@ -285,22 +342,35 @@ fn postgres_version_result(version: u32) -> DoctorCheck {
 async fn check_postgres_acceleration(
     connection: &mut sqlx::AnyConnection,
     schema: &str,
+    physical_content: Option<(String, String)>,
     checks: &mut Vec<DoctorCheck>,
 ) {
-    let result = sqlx::query(
+    // bound 时按物理 content 列检查 trgm 索引；managed 按 canonical 索引名。
+    let index_probe = match &physical_content {
+        Some((table, column)) => {
+            format!(
+                    "EXISTS (SELECT 1 FROM pg_indexes WHERE tablename = '{table}' AND indexdef \
+                     ILIKE              '%{column}% gin_trgm_ops%') AS index_present"
+                )
+        }
+        None => "EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = $1 AND indexname = \
+                 'revisions_content_trgm_idx') AS index_present"
+            .to_string(),
+    };
+    let query = format!(
         "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') AS \
-         extension_present, EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = $1 AND indexname \
-         = 'revisions_content_trgm_idx') AS index_present",
-    )
-    .bind(schema)
-    .fetch_one(connection)
-    .await
-    .and_then(|row| {
-        Ok((
-            row.try_get::<bool, _>("extension_present")?,
-            row.try_get::<bool, _>("index_present")?,
-        ))
-    });
+         extension_present, {index_probe}"
+    );
+    let result = sqlx::query(&query)
+        .bind(schema)
+        .fetch_one(connection)
+        .await
+        .and_then(|row| {
+            Ok((
+                row.try_get::<bool, _>("extension_present")?,
+                row.try_get::<bool, _>("index_present")?,
+            ))
+        });
     match result {
         Ok((true, true)) => checks.push(pass(
             "postgres_trgm",
@@ -321,31 +391,563 @@ async fn check_postgres_acceleration(
 async fn check_table_permissions(
     connection: &mut sqlx::AnyConnection,
     schema: &str,
+    expected_bound: Option<Vec<String>>,
     checks: &mut Vec<DoctorCheck>,
 ) {
-    let query = "SELECT count(*)::bigint AS table_count FROM pg_class c JOIN pg_namespace n ON \
-                 n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND \
-                 n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname <> $1 AND \
-                 (has_table_privilege(c.oid, 'SELECT') OR has_table_privilege(c.oid, 'INSERT') OR \
-                 has_table_privilege(c.oid, 'UPDATE') OR has_table_privilege(c.oid, 'DELETE'))";
-    let result = sqlx::query(query)
-        .bind(schema)
-        .fetch_one(connection)
-        .await
-        .and_then(|row| row.try_get::<i64, _>("table_count"));
-    match result {
-        Ok(0) => checks.push(pass(
-            "database_permissions",
-            "role access is confined to the configured schema",
-        )),
-        Ok(count) => checks.push(warn(
-            "database_permissions",
-            &format!("role can access {count} table(s) outside the configured schema"),
-        )),
-        Err(_) => checks.push(warn(
+    // 返回越权表名清单：bound 物理表是预期可达（列级授权），从「schema 外可达」排除。
+    let query = "SELECT n.nspname::text AS schema_name, c.relname::text AS table_name FROM \
+                 pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN \
+                 ('r', 'p', 'v', 'm', 'f') AND n.nspname NOT IN ('pg_catalog', \
+                 'information_schema') AND n.nspname <> $1 AND (has_table_privilege(c.oid, \
+                 'SELECT') OR has_table_privilege(c.oid, 'INSERT') OR has_table_privilege(c.oid, \
+                 'UPDATE') OR has_table_privilege(c.oid, 'DELETE'))";
+    let result = sqlx::query(query).bind(schema).fetch_all(connection).await;
+    let Ok(rows) = result else {
+        checks.push(warn(
             "database_permissions",
             "excess table permissions could not be checked",
+        ));
+        return;
+    };
+    let excluded = expected_bound.unwrap_or_default();
+    let mut offenders = Vec::new();
+    for row in rows {
+        let schema_name: String = row
+            .try_get("schema_name")
+            .unwrap_or_else(|_| "?".to_string());
+        let table_name: String = row
+            .try_get("table_name")
+            .unwrap_or_else(|_| "?".to_string());
+        let qualified = format!(
+            "{}.{}",
+            quote_pg_ident(&schema_name),
+            quote_pg_ident(&table_name)
+        );
+        if !excluded.contains(&qualified) {
+            offenders.push(qualified);
+        }
+    }
+    if offenders.is_empty() {
+        checks.push(pass(
+            "database_permissions",
+            "role access is confined to the configured schema and declared bound tables",
+        ));
+    } else {
+        checks.push(warn(
+            "database_permissions",
+            &format!(
+                "role can access {} table(s) outside the configured schema: {}",
+                offenders.len(),
+                offenders.join(", ")
+            ),
+        ));
+    }
+}
+
+/// bound layout 的诊断分支（0014 §7.2）：fingerprint/catalog/privileges 与 open 门禁
+/// 共用同一套探测代码；invariants 全量扫描与事务内 write probes 只在 doctor 执行。
+async fn check_bound_layout(
+    connection: &mut sqlx::AnyConnection,
+    config: &FsConfig,
+    layout: &ValidatedLayout,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    // 1. fingerprint（schema/0004 §3）。
+    match holtfs_schema::bound::check_fingerprint(
+        connection,
+        &config.db.schema,
+        layout.fingerprint(),
+    )
+    .await
+    {
+        Ok(()) => checks.push(pass(
+            "layout_fingerprint",
+            "layout fingerprint matches the claimed control row",
         )),
+        Err(error) => checks.push(failure("layout_fingerprint", "bound layout", &error)),
+    }
+
+    // 2. catalog（relkind/RLS/trigger/rule/约束/列形状/extra-column）。
+    match holtfs_schema::bound::bound_catalog_status(connection, layout).await {
+        Ok(()) => checks.push(pass(
+            "layout_catalog",
+            "bound tables match the logical contract shape",
+        )),
+        Err(error) => checks.push(failure("layout_catalog", "bound layout", &error)),
+    }
+
+    // 3. privileges（superuser/owner/表级授权/未映射列权限/manifest 缺口）+ provenance。
+    match holtfs_schema::bound::bound_privileges_status(connection, layout).await {
+        Ok(()) => checks.push(pass(
+            "layout_privileges",
+            "runtime role holds exactly the per-column manifest privileges",
+        )),
+        Err(error) => {
+            let mut message = format!("privilege gate failed: {}", error.message);
+            if let Ok(provenance) = privilege_provenance(connection, layout).await {
+                if !provenance.is_empty() {
+                    use std::fmt::Write as _;
+                    let _ = write!(message, "; current grants: {}", provenance.join(", "));
+                }
+            }
+            checks.push(DoctorCheck {
+                name: "layout_privileges",
+                status: CheckStatus::Fail,
+                message,
+            });
+        }
+    }
+
+    // 4. 约束按定义核对（PK/sibling 唯一/单元内 FK/契约 CHECK；不按名字）。
+    check_layout_constraints(connection, layout, checks).await;
+
+    // 5. 存量行不变量（只读扫描，报告计数与样例 id，不回显内容）。
+    check_layout_data_invariants(connection, layout, checks).await;
+
+    // 6. 事务内 representative write probes（结尾 ROLLBACK）。
+    check_layout_write_probes(config, checks).await;
+
+    // 7. 物理 content 列的 trgm 加速（仅性能提示）。
+    // （已由 check_postgres_acceleration 的 layout 感知分支覆盖，这里不重复。）
+}
+
+/// privilege provenance：bound 表上当前生效的列级授权（grantor/privilege/column）。
+async fn privilege_provenance(
+    connection: &mut sqlx::AnyConnection,
+    layout: &ValidatedLayout,
+) -> Result<Vec<String>, sqlx::Error> {
+    let Some(graph) = layout.file_graph() else {
+        return Ok(Vec::new());
+    };
+    let tables = [
+        (graph.nodes().schema(), graph.nodes().table()),
+        (graph.revisions().schema(), graph.revisions().table()),
+        (
+            graph.revision_metadata().schema(),
+            graph.revision_metadata().table(),
+        ),
+    ];
+    let mut out = Vec::new();
+    for (schema, table) in tables {
+        let rows = sqlx::query(
+            "SELECT grantor::text AS grantor, privilege_type::text AS privilege,
+                    column_name::text AS column_name
+             FROM information_schema.column_privileges
+             WHERE table_schema = $1 AND table_name = $2 AND grantee = current_user
+             ORDER BY column_name, privilege_type LIMIT 20",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&mut *connection)
+        .await?;
+        for row in rows {
+            let grantor: String = row.try_get("grantor")?;
+            let privilege: String = row.try_get("privilege")?;
+            let column: String = row.try_get("column_name")?;
+            out.push(format!("{table}.{column}:{privilege}←{grantor}"));
+        }
+    }
+    Ok(out)
+}
+
+/// 约束按定义核对（0014 §7.2.1）：PK 恰为逻辑 id、sibling 唯一索引按列集与谓词、
+/// 单元内 FK 按列对、契约 CHECK 按定义 token——全部不按 constraint/index 名。
+// 四组期望线性列出：每组都有独立的注入用例在 doctor_contract 覆盖。
+#[allow(clippy::too_many_lines)]
+async fn check_layout_constraints(
+    connection: &mut sqlx::AnyConnection,
+    layout: &ValidatedLayout,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let Some(graph) = layout.file_graph() else {
+        return;
+    };
+    let nodes = graph.nodes().qualified_ref();
+    let revisions = graph.revisions().qualified_ref();
+    let metadata = graph.revision_metadata().qualified_ref();
+    let mut problems: Vec<String> = Vec::new();
+
+    // ---- PK：每表主键恰覆盖逻辑 id 列 ----
+    let pk_expectations = [
+        (&nodes, &graph.nodes().columns().id),
+        (&revisions, &graph.revisions().columns().id),
+        (&metadata, &graph.revision_metadata().columns().revision_id),
+    ];
+    for (table, id_column) in pk_expectations {
+        match pk_covers(connection, table, id_column).await {
+            Ok(true) => {}
+            Ok(false) => problems.push(format!(
+                "{table}: no primary key on logical id column {id_column}"
+            )),
+            Err(_) => problems.push(format!("{table}: primary key probe failed")),
+        }
+    }
+
+    // ---- sibling 唯一索引：列集 (workspace_id, parent, name) + 软删除谓词 + NULLS NOT DISTINCT
+    // ----
+    let uniq_sql =
+        "SELECT indexdef::text AS def FROM pg_indexes WHERE schemaname = $1 AND tablename = $2";
+    let uniq_found = sqlx::query(uniq_sql)
+        .bind(graph.nodes().schema())
+        .bind(graph.nodes().table())
+        .fetch_all(&mut *connection)
+        .await
+        .is_ok_and(|rows| {
+            rows.iter().any(|row| {
+                let def: String = row.try_get("def").unwrap_or_default();
+                def.contains("UNIQUE INDEX")
+                    && def.contains(&graph.nodes().columns().workspace_id)
+                    && def.contains(&graph.nodes().columns().parent_id)
+                    && def.contains(&graph.nodes().columns().name)
+                    && def.contains("NULLS NOT DISTINCT")
+                    && def.contains("deleted_at")
+            })
+        });
+    if !uniq_found {
+        problems.push(format!(
+            "{}: no unique index on (workspace_id, parent, name) with the soft-delete predicate",
+            graph.nodes().table()
+        ));
+    }
+
+    // ---- 单元内 FK 按列对（attnum → attname 解析） ----
+    let fk_expectations = [
+        (
+            graph.nodes().qualified_ref(),
+            &graph.nodes().columns().parent_id,
+            graph.nodes().qualified_ref(),
+            &graph.nodes().columns().id,
+        ),
+        (
+            graph.revisions().qualified_ref(),
+            &graph.revisions().columns().node_id,
+            graph.nodes().qualified_ref(),
+            &graph.nodes().columns().id,
+        ),
+        (
+            graph.nodes().qualified_ref(),
+            &graph.nodes().columns().current_revision_id,
+            graph.revisions().qualified_ref(),
+            &graph.revisions().columns().id,
+        ),
+        (
+            graph.revision_metadata().qualified_ref(),
+            &graph.revision_metadata().columns().revision_id,
+            graph.revisions().qualified_ref(),
+            &graph.revisions().columns().id,
+        ),
+    ];
+    for (from_table, from_col, to_table, to_col) in fk_expectations {
+        match fk_exists(connection, &from_table, from_col, &to_table, to_col).await {
+            Ok(true) => {}
+            Ok(false) => problems.push(format!(
+                "{from_table}: missing foreign key {from_col} -> {to_table}({to_col})"
+            )),
+            Err(_) => problems.push(format!("{from_table}: foreign key probe failed")),
+        }
+    }
+
+    // ---- 契约 CHECK 按定义 token（pg_get_constraintdef） ----
+    let check_expectations = [
+        (
+            &nodes,
+            // PG 规范化渲染：NOT LIKE → !~~；IN (…) → = ANY (ARRAY[…])。
+            vec!["length(basename)", "!~~", "node_kind", "x01-"],
+        ),
+        (
+            &revisions,
+            vec!["storage", "size", "commit_status", "content IS NOT NULL"],
+        ),
+        (&metadata, vec!["integrity_status", "content_ownership"]),
+    ];
+    for (table, tokens) in check_expectations {
+        match check_tokens_present(connection, table, &tokens).await {
+            Ok(missing) if !missing.is_empty() => {
+                problems.push(format!(
+                    "{table}: contract CHECK definitions missing token(s): {}",
+                    missing.join(", ")
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => problems.push(format!("{table}: CHECK probe failed")),
+        }
+    }
+
+    if problems.is_empty() {
+        checks.push(pass(
+            "layout_constraints",
+            "primary keys, sibling uniqueness, foreign keys, and contract CHECKs all hold by \
+             definition",
+        ));
+    } else {
+        checks.push(DoctorCheck {
+            name: "layout_constraints",
+            status: CheckStatus::Fail,
+            message: format!("constraint verification failed: {}", problems.join("; ")),
+        });
+    }
+}
+
+async fn pk_covers(
+    connection: &mut sqlx::AnyConnection,
+    qualified: &str,
+    id_column: &str,
+) -> Result<bool, sqlx::Error> {
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT (
+             SELECT string_agg(a.attname::text, ',' ORDER BY a.attname)
+             FROM pg_constraint con
+             JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey)
+             WHERE con.conrelid = $1::regclass AND con.contype = 'p'
+         )",
+    )
+    .bind(qualified)
+    .fetch_one(&mut *connection)
+    .await?;
+    Ok(found.as_deref() == Some(id_column))
+}
+
+async fn fk_exists(
+    connection: &mut sqlx::AnyConnection,
+    from_table: &str,
+    from_col: &str,
+    to_table: &str,
+    to_col: &str,
+) -> Result<bool, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM pg_constraint con
+             JOIN pg_attribute fa ON fa.attrelid = con.conrelid AND fa.attnum = ANY(con.conkey)
+             JOIN pg_attribute ta ON ta.attrelid = con.confrelid AND ta.attnum = ANY(con.confkey)
+             WHERE con.conrelid = $1::regclass AND con.contype = 'f'
+               AND fa.attname = $2 AND con.confrelid = $3::regclass AND ta.attname = $4
+         )",
+    )
+    .bind(from_table)
+    .bind(from_col)
+    .bind(to_table)
+    .bind(to_col)
+    .fetch_one(&mut *connection)
+    .await?;
+    Ok(exists)
+}
+
+async fn check_tokens_present(
+    connection: &mut sqlx::AnyConnection,
+    qualified: &str,
+    tokens: &[&str],
+) -> Result<Vec<String>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT pg_get_constraintdef(oid)::text AS def FROM pg_constraint
+         WHERE conrelid = $1::regclass AND contype = 'c'",
+    )
+    .bind(qualified)
+    .fetch_all(&mut *connection)
+    .await?;
+    let defs: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.try_get::<String, _>("def").ok())
+        .collect();
+    Ok(tokens
+        .iter()
+        .filter(|token| !defs.iter().any(|def| def.contains(**token)))
+        .map(|token| (*token).to_string())
+        .collect())
+}
+
+/// 存量行不变量扫描（0014 §7.2.3）：sibling collision、断裂 revision 链、悬空或
+/// 非 committed current pointer、缺失 provenance。只报计数与样例 id。
+// 4 个不变量扫描线性列出：每个都有对应的注入用例在 doctor_contract 覆盖。
+#[allow(clippy::too_many_lines)]
+async fn check_layout_data_invariants(
+    connection: &mut sqlx::AnyConnection,
+    layout: &ValidatedLayout,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let Some(graph) = layout.file_graph() else {
+        return;
+    };
+    let nodes = graph.nodes().qualified_ref();
+    let revisions = graph.revisions().qualified_ref();
+    let metadata = graph.revision_metadata().qualified_ref();
+    let (node_id, workspace_id, parent_id, name, deleted_at, current_revision_id) = (
+        quote_pg_ident(&graph.nodes().columns().id),
+        quote_pg_ident(&graph.nodes().columns().workspace_id),
+        quote_pg_ident(&graph.nodes().columns().parent_id),
+        quote_pg_ident(&graph.nodes().columns().name),
+        quote_pg_ident(&graph.nodes().columns().deleted_at),
+        quote_pg_ident(&graph.nodes().columns().current_revision_id),
+    );
+    let (rev_id, _rev_node_id, rev_base, rev_status) = (
+        quote_pg_ident(&graph.revisions().columns().id),
+        quote_pg_ident(&graph.revisions().columns().node_id),
+        quote_pg_ident(&graph.revisions().columns().base_revision_id),
+        quote_pg_ident(&graph.revisions().columns().status),
+    );
+    let meta_revision = quote_pg_ident(&graph.revision_metadata().columns().revision_id);
+
+    let scans: [(&str, String); 4] = [
+        (
+            "sibling_collision",
+            format!(
+                "SELECT n.{node_id}::text AS id FROM {nodes} n JOIN (
+                   SELECT {workspace_id}, {parent_id}, {name} FROM {nodes}
+                   WHERE {deleted_at} IS NULL
+                   GROUP BY {workspace_id}, {parent_id}, {name} HAVING count(*) > 1
+                 ) dup ON n.{workspace_id} IS NOT DISTINCT FROM dup.{workspace_id}
+                      AND n.{parent_id} IS NOT DISTINCT FROM dup.{parent_id}
+                      AND n.{name} = dup.{name}
+                 WHERE n.{deleted_at} IS NULL LIMIT 5"
+            ),
+        ),
+        (
+            "broken_base_revision",
+            format!(
+                "SELECT r.{rev_id}::text AS id FROM {revisions} r LEFT JOIN {revisions} b ON \
+                 b.{rev_id} = r.{rev_base} WHERE r.{rev_base} IS NOT NULL AND b.{rev_id} IS NULL \
+                 LIMIT 5"
+            ),
+        ),
+        (
+            "dangling_current",
+            format!(
+                "SELECT n.{node_id}::text AS id FROM {nodes} n LEFT JOIN {revisions} r ON \
+                 r.{rev_id} = n.{current_revision_id} WHERE n.{current_revision_id} IS NOT NULL \
+                 AND (r.{rev_id} IS NULL OR r.{rev_status} <> 'committed') LIMIT 5"
+            ),
+        ),
+        (
+            "missing_provenance",
+            format!(
+                "SELECT r.{rev_id}::text AS id FROM {revisions} r LEFT JOIN {metadata} m ON \
+                 m.{meta_revision} = r.{rev_id} WHERE m.{meta_revision} IS NULL LIMIT 5"
+            ),
+        ),
+    ];
+
+    let mut problems = Vec::new();
+    let mut scan_failed = false;
+    for (label, query) in &scans {
+        match sqlx::query(query).fetch_all(&mut *connection).await {
+            Ok(rows) if !rows.is_empty() => {
+                let sample: Vec<String> = rows
+                    .iter()
+                    .take(3)
+                    .filter_map(|row| row.try_get::<String, _>("id").ok())
+                    .collect();
+                problems.push(format!(
+                    "{label}: {} row(s) (sample: {})",
+                    rows.len(),
+                    sample.join(", ")
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                scan_failed = true;
+                problems.push(format!("{label}: scan failed (backend)"));
+            }
+        }
+    }
+    if problems.is_empty() {
+        checks.push(pass(
+            "layout_data_invariants",
+            "no sibling collisions, broken revision links, dangling current pointers, or missing \
+             provenance",
+        ));
+    } else if scan_failed {
+        checks.push(warn(
+            "layout_data_invariants",
+            &format!("some invariant scans failed: {}", problems.join("; ")),
+        ));
+    } else {
+        checks.push(DoctorCheck {
+            name: "layout_data_invariants",
+            status: CheckStatus::Fail,
+            message: format!("existing rows violate invariants: {}", problems.join("; ")),
+        });
+    }
+}
+
+/// representative write probes：真实 HoltFS mutation 走 host 事务，结尾 ROLLBACK——
+/// 证明「HoltFS 合法写入」不被 catalog 看不见的机制（契约外 CHECK 等）拒绝（0017 F6）。
+async fn check_layout_write_probes(config: &FsConfig, checks: &mut Vec<DoctorCheck>) {
+    use std::str::FromStr as _;
+
+    use holtfs::{MemoryAdapter, PostgresAdapter, WorkspaceFs, WorkspacePath, WriteOpts};
+    use sqlx::ConnectOptions as _;
+
+    let probe = async || -> Result<(), FsError> {
+        let adapter = PostgresAdapter::connect_with_layout(
+            &config.db.url,
+            &config.db.schema,
+            std::num::NonZeroU32::MIN,
+            &config.db.layout,
+        )
+        .await?;
+        let fs = WorkspaceFs::new(
+            std::sync::Arc::new(adapter),
+            std::sync::Arc::new(MemoryAdapter::new()),
+            Uuid::new_v4(),
+            Actor::system(),
+            config.runtime_options()?,
+        )?;
+        let mut connection = sqlx::postgres::PgConnectOptions::from_str(&config.db.url)
+            .map_err(|_| FsError::new(ErrorCode::Backend, "parse probe URL"))?
+            .connect()
+            .await
+            .map_err(|_| FsError::new(ErrorCode::Backend, "connect probe"))?;
+        let mut tx = connection
+            .begin()
+            .await
+            .map_err(|_| FsError::new(ErrorCode::Backend, "begin probe tx"))?;
+        let outcome: Result<(), FsError> = async {
+            let scoped = fs.with_tx(&mut *tx);
+            let dir = WorkspacePath::new("/__holtfs_doctor_probe__")?;
+            let file = WorkspacePath::new("/__holtfs_doctor_probe__/probe.md")?;
+            let moved = WorkspacePath::new("/__holtfs_doctor_probe__/probe-2.md")?;
+            let mut scoped = scoped;
+            scoped
+                .mkdir(&dir, false)
+                .await
+                .map_err(|e| FsError::new(e.code, format!("probe mkdir: {}", e.message)))?;
+            scoped
+                .write(&file, bytes::Bytes::from_static(b"probe"), WriteOpts::new())
+                .await
+                .map_err(|e| FsError::new(e.code, format!("probe write: {}", e.message)))?;
+            scoped
+                .remove(&file, false)
+                .await
+                .map_err(|e| FsError::new(e.code, format!("probe remove: {}", e.message)))?;
+            scoped
+                .restore(&file)
+                .await
+                .map_err(|e| FsError::new(e.code, format!("probe restore: {}", e.message)))?;
+            scoped
+                .r#move(&file, &moved)
+                .await
+                .map_err(|e| FsError::new(e.code, format!("probe move: {}", e.message)))?;
+            Ok(())
+        }
+        .await;
+        tx.rollback()
+            .await
+            .map_err(|_| FsError::new(ErrorCode::Backend, "rollback probe tx"))?;
+        outcome
+    };
+    match probe().await {
+        Ok(()) => checks.push(pass(
+            "layout_write_probes",
+            "representative mutations (mkdir/write/remove/restore/move) commit and roll back \
+             cleanly",
+        )),
+        Err(error) => checks.push(DoctorCheck {
+            name: "layout_write_probes",
+            status: CheckStatus::Fail,
+            message: format!(
+                "representative mutation failed: {} ({})",
+                error.message, error.code
+            ),
+        }),
     }
 }
 

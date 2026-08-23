@@ -104,7 +104,11 @@ fn privilege_violation(message: impl Into<String>) -> FsError {
 
 // ---------- fingerprint 门 ----------
 
-async fn check_fingerprint(
+/// fingerprint 门（doctor 复用为 `layout_fingerprint` 检查）。
+///
+/// # Errors
+/// `layout_contract_violation`：控制行缺失或 fingerprint 不一致。
+pub async fn check_fingerprint(
     conn: &mut AnyConnection,
     managed_schema: &str,
     expected: &str,
@@ -166,7 +170,57 @@ struct TableFacts {
     constraint_types: Vec<String>,
 }
 
+/// catalog 门全集（doctor 复用为 `layout_catalog` 检查）。
+///
+/// # Errors
+/// `layout_contract_violation`：relkind/RLS/trigger/rule/约束/列形状任一不符。
+pub async fn bound_catalog_status(
+    conn: &mut AnyConnection,
+    layout: &ValidatedLayout,
+) -> Result<(), FsError> {
+    let Some(file_graph) = layout.file_graph() else {
+        return Ok(());
+    };
+    let nodes = BoundTable::try_new("nodes", file_graph.nodes())?;
+    let revisions = BoundTable::try_new("revisions", file_graph.revisions())?;
+    let metadata = BoundTable::try_new("revision_metadata", file_graph.revision_metadata())?;
+    check_table_catalog(conn, &nodes).await?;
+    check_table_catalog(conn, &revisions).await?;
+    check_table_catalog(conn, &metadata).await
+}
+
+/// privilege 门全集（doctor 复用为 `layout_privileges` 检查）。
+///
+/// # Errors
+/// `layout_contract_violation`：superuser/owner/表级授权/未映射列权限/manifest 缺口。
+pub async fn bound_privileges_status(
+    conn: &mut AnyConnection,
+    layout: &ValidatedLayout,
+) -> Result<(), FsError> {
+    let Some(file_graph) = layout.file_graph() else {
+        return Ok(());
+    };
+    let nodes = BoundTable::try_new("nodes", file_graph.nodes())?;
+    let revisions = BoundTable::try_new("revisions", file_graph.revisions())?;
+    let metadata = BoundTable::try_new("revision_metadata", file_graph.revision_metadata())?;
+    let columns = probe_bound_columns(conn, &nodes).await?;
+    check_privileges(conn, &nodes, &columns).await?;
+    let columns = probe_bound_columns(conn, &revisions).await?;
+    check_privileges(conn, &revisions, &columns).await?;
+    let columns = probe_bound_columns(conn, &metadata).await?;
+    check_privileges(conn, &metadata, &columns).await
+}
+
 async fn check_one_table<C>(
+    conn: &mut AnyConnection,
+    bound: &BoundTable<'_, C>,
+) -> Result<(), FsError> {
+    check_table_catalog(conn, bound).await?;
+    let columns = probe_bound_columns(conn, bound).await?;
+    check_privileges(conn, bound, &columns).await
+}
+
+async fn check_table_catalog<C>(
     conn: &mut AnyConnection,
     bound: &BoundTable<'_, C>,
 ) -> Result<(), FsError> {
@@ -228,8 +282,7 @@ async fn check_one_table<C>(
     };
     let columns = probe_bound_columns(conn, bound).await?;
     evaluate_table_facts(bound, &facts)?;
-    evaluate_columns(bound, &columns)?;
-    check_privileges(conn, bound, &columns).await
+    evaluate_columns(bound, &columns)
 }
 
 /// catalog 列探测（pg_catalog 不受角色权限过滤——最小授权角色在 information_schema
