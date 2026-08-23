@@ -31,6 +31,8 @@ export interface NativeClient {
   stat(operationId: number, path: string): Promise<string>;
   log(operationId: number, path: string | undefined, last: number): Promise<string>;
   undo(operationId: number, path: string, revisionId: string): Promise<string>;
+  savepoint(operationId: number): Promise<string>;
+  undoTo(operationId: number, savepointJson: string, optionsJson: string): Promise<string>;
   stage(operationId: number, ttlNanos: number, idempotencyKey: string | undefined): Promise<string>;
   stagingInfo(operationId: number, sessionId: string): Promise<string>;
   stagingWrite(operationId: number, sessionId: string, path: string, content: Buffer, optionsJson: string): Promise<string>;
