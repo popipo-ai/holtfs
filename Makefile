@@ -239,6 +239,7 @@ test-sdk-go-contract:
 		docker compose --file "$$contract_file" build test && \
 		docker compose --file "$$contract_file" up --detach --wait postgres minio && \
 		docker compose --file "$$contract_file" run --rm create-bucket && \
+		docker compose --file "$$contract_file" run --rm bound-fixture && \
 		docker compose --file "$$contract_file" run --rm --no-deps test
 
 sdk-node-install:
