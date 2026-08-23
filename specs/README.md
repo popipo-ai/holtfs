@@ -30,7 +30,7 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | [feat/0010-agent-output-integrity-impl-plan](./feat/0010-agent-output-integrity-impl-plan.md) | Impl-plan | Implemented | 0009 的落地顺序：core 校验边界 → 有界检索 → shell 表面 → schema 契约 v3 → SDK/文档收口 |
 | [feat/0011-agent-output-integrity-verification-plan](./feat/0011-agent-output-integrity-verification-plan.md) | Verification-plan | Implemented | INV-1/2/3 的不变量→证据映射、跨方言一致性验证方式、被改写旧断言的回归防护清单 |
 | [feat/0012-security-policy-design](./feat/0012-security-policy-design.md) | Design | Draft | 安全策略体系：威胁模型、R1..R10 安全契约、脱敏金丝雀注入测试（G1）与源码门禁（G2）、THREAT_MODEL.md 成文与发布物接线 |
-| [feat/0013-savepoint-session-undo-design](./feat/0013-savepoint-session-undo-design.md) | Design | Draft | P5：savepoint（op_log 水位）与会话级 undo（前滚补偿 + 冲突报告）；op_log detail 增补 from_parent/from_name |
+| [feat/0013-savepoint-session-undo-design](./feat/0013-savepoint-session-undo-design.md) | Design | Implemented | P5：savepoint（op_log 水位）与会话级 undo（前滚补偿 + 冲突报告）；op_log detail 增补 from_parent/from_name |
 | [feat/0014-db-layout-design](./feat/0014-db-layout-design.md) | Design | Implemented | P6：`DbLayout` managed/bound 两模式——逻辑契约固定、物理命名可绑定宿主既有表（仅 PG、identifier-only、列级 GRANT）；adapter 显式投影与 bound-layout doctor |
 | [feat/0017-db-layout-review](./feat/0017-db-layout-review.md) | Review | Draft | 0014 实施前复审：开源市场对照、关系闭包与逻辑字段 SSOT blocker、权限/trigger fail-closed 门禁、P6 进入判据与项目前景 |
 | [feat/0018-p6-db-layout-impl-plan](./feat/0018-p6-db-layout-impl-plan.md) | Impl-plan | Implemented | P6 实施计划：contract descriptor → layout 模型 → compiled SQL plan/PG 重构 → bound 三门禁 → 九组合矩阵 → doctor 分支 → legacy-adoption 验收，含退出判据 |

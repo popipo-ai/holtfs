@@ -745,6 +745,10 @@ pub struct OpFilter {
     pub op: Option<OpKind>,
     /// 按操作者过滤。
     pub actor: Option<String>,
+    /// 只返回 `log_id` 晚于该水位的条目（0013 undo_to 的水位窗口）。
+    pub after: Option<Uuid>,
+    /// 按调用方幂等键过滤（批次重放定位，0013）。
+    pub idempotency_key: Option<String>,
     /// 返回条数上限。
     pub limit: Option<u32>,
 }
@@ -770,6 +774,20 @@ impl OpFilter {
         self
     }
 
+    /// 只返回 `log_id` 晚于该水位的条目。
+    #[must_use]
+    pub fn with_after(mut self, watermark: Uuid) -> Self {
+        self.after = Some(watermark);
+        self
+    }
+
+    /// 按调用方幂等键过滤。
+    #[must_use]
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
+        self
+    }
+
     /// 按操作者过滤。
     #[must_use]
     pub fn with_actor(mut self, actor: impl Into<String>) -> Self {
@@ -783,6 +801,134 @@ impl OpFilter {
         self.limit = Some(limit);
         self
     }
+}
+
+// ---------- savepoint / 会话级 undo（0013） ----------
+
+/// 一条 op_log 写入（0013 `undo_to` 的批次 marker 等核心编排场景；`DbAdapter::log_operation`
+/// 的载荷）。
+#[derive(Clone, Debug, typed_builder::TypedBuilder)]
+#[non_exhaustive]
+pub struct OpLogWrite {
+    /// 受影响节点（若有）。
+    #[builder(default, setter(strip_option))]
+    pub node: Option<Uuid>,
+    /// 操作种类。
+    pub op: OpKind,
+    /// 操作者。
+    #[builder(setter(into))]
+    pub actor: String,
+    /// 调用方幂等键。
+    #[builder(default, setter(strip_option, into))]
+    pub idempotency_key: Option<String>,
+    /// 操作前版本（若有）。
+    #[builder(default, setter(strip_option))]
+    pub from_revision: Option<Uuid>,
+    /// 操作后版本（若有）。
+    #[builder(default, setter(strip_option))]
+    pub to_revision: Option<Uuid>,
+    /// 附加细节。
+    pub detail: serde_json::Value,
+}
+
+/// savepoint：一个轻量水位 token（当前最大 `op_log.log_id`，UUIDv7 时间有序）。
+/// 服务端零存储——op_log 本身就是全部状态；调用方可持久化。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Savepoint {
+    /// 所属 workspace。
+    pub workspace: Uuid,
+    /// 水位（含）之前的 op 不受 `undo_to` 影响。
+    pub watermark: Uuid,
+    /// 创建时间（展示用）。
+    pub created_at: DateTime<Utc>,
+}
+
+/// 冲突处理策略（0013 D3）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ConflictPolicy {
+    /// 跳过冲突节点并入报告（默认；能倒回多少算多少 + 如实报告）。
+    #[default]
+    Skip,
+    /// 任一冲突即整批回滚（全批一个事务边界）。
+    Abort,
+}
+
+/// `undo_to` 选项。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct UndoOpts {
+    /// 批次幂等键：重放返回首次报告，不重复补偿。
+    pub idempotency_key: Option<String>,
+    /// 冲突策略。
+    pub on_conflict: ConflictPolicy,
+}
+
+impl UndoOpts {
+    /// 默认选项（Skip + 无幂等键）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 携带批次幂等键。
+    #[must_use]
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
+        self
+    }
+
+    /// 设置冲突策略。
+    #[must_use]
+    pub fn with_conflict_policy(mut self, policy: ConflictPolicy) -> Self {
+        self.on_conflict = policy;
+        self
+    }
+}
+
+/// 一条已完成补偿的记录。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RevertedOp {
+    /// 被补偿的原 op 的 log_id。
+    pub source_log_id: Uuid,
+    /// 补偿 op 的种类。
+    pub op: OpKind,
+    /// 目标节点。
+    pub node_id: Option<Uuid>,
+    /// 补偿 op 的派生幂等键（`{batch}:undo-comp:{source_log_id}`——op_log 行的精确定位）。
+    pub compensation_idempotency_key: Option<String>,
+}
+
+/// 一个冲突（目标当前状态 ≠ 水位后 op 序列推出的应有状态）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct UndoConflict {
+    /// 被跳过的原 op 的 log_id。
+    pub source_log_id: Uuid,
+    /// 原 op 的种类。
+    pub op: OpKind,
+    /// 目标节点。
+    pub node_id: Option<Uuid>,
+    /// 期望状态描述。
+    pub expected: String,
+    /// 实际状态描述。
+    pub actual: String,
+}
+
+/// `undo_to` 的报告。`completed=false` 且 conflicts 非空 = 部分完成（Skip）
+/// 或整批回滚（Abort——此时 reverted 恒为空且报告如实标记）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct UndoReport {
+    /// 已完成的补偿（按补偿执行顺序）。
+    pub reverted: Vec<RevertedOp>,
+    /// 冲突（按检出顺序）。
+    pub conflicts: Vec<UndoConflict>,
+    /// 是否全部补偿完成（无冲突）。
+    pub completed: bool,
 }
 
 /// 操作者身份（写入 `revisions.actor` / `op_log.actor`）。

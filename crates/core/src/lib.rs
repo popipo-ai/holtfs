@@ -23,6 +23,7 @@ pub mod ops;
 pub mod path;
 pub mod ports;
 pub mod types;
+mod undo;
 
 pub use config::{
     DbConfig, FsConfig, Limits, RuntimeOptions, S3Config, StorageBackend, StorageConfig,
@@ -42,10 +43,12 @@ pub use lifecycle::StagingSession;
 pub use path::{MAX_SEGMENT_LEN, WorkspacePath, validate_name_glob};
 pub use ports::{ByteStream, DbAdapter, ObjectInfoStream, StorageAdapter, StorageCaps};
 pub use types::{
-    Actor, AdoptMode, ContentDigest, ContentOwnership, DbReadCtx, Dialect, GcFailure, GcOptions,
-    GcReport, GrepHit, IntegrityStatus, MAX_REFERENCE_KEY_BATCH, NewRevision, NewUpload, Node,
-    NodeEntry, NodeKind, ObjectInfo, ObjectLease, OpCtx, OpEntry, OpFilter, OpKind, Revision,
-    RevisionContent, RevisionStatus, StagedCommit, StagedOp, StagedOpRecord, StagedOpResult,
-    StagingSessionInfo, StagingStatus, Storage, UploadCommit, UploadRequest, UploadStatus,
+    Actor, AdoptMode, ConflictPolicy, ContentDigest, ContentOwnership, DbReadCtx, Dialect,
+    GcFailure, GcOptions, GcReport, GrepHit, IntegrityStatus, MAX_REFERENCE_KEY_BATCH, NewRevision,
+    NewUpload, Node, NodeEntry, NodeKind, ObjectInfo, ObjectLease, OpCtx, OpEntry, OpFilter,
+    OpKind, OpLogWrite, RevertedOp, Revision, RevisionContent, RevisionStatus, Savepoint,
+    StagedCommit, StagedOp, StagedOpRecord, StagedOpResult, StagingSessionInfo, StagingStatus,
+    Storage, UndoConflict, UndoOpts, UndoReport, UploadCommit, UploadRequest, UploadStatus,
     UploadTicket,
 };
+pub use undo::{savepoint, undo_to};

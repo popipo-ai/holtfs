@@ -50,6 +50,8 @@ pub struct UndoReport {
 
 执行流程：取水位后的全部写 op（`op_log where workspace_id and log_id > watermark order by log_id desc`）→ 逐条生成补偿 op 并执行（每条补偿都是既有写原语，走既有单事务原子性 + 幂等 + op log 路径）→ 汇总报告。补偿批次整体携带调用方幂等键，重放返回首次报告。
 
+**已补偿跳过（嵌套 undo 的机制闭环）**：每条补偿行携带派生幂等键 `{batch}:undo-comp:{source_log_id}`（调用方未给批次键时内部生成一个，保证后续批次总能识别）。后续 `undo_to` 扫描水位后的 op 序列时，从补偿行的派生键还原出「已被既往批次补偿过的原 op」集合并跳过它们——否则嵌套 undo 会把已倒回的原 op 再倒一次，redo 语义（§2.3 逆映射表 undo 行）不成立。既往批次的补偿行本身**不**跳过：它们按同样的逆映射再补偿，历史链由此自洽。
+
 ### 2.3 逐 op 逆映射表
 
 | 原 op | 补偿 op | 依据 |
