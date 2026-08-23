@@ -23,6 +23,8 @@ Every HoltFS error is one JSON line: `{"code","message","hint","path","constrain
 | `backend` | Transient database/storage failure | Retry (it is safe). Persistent failure → tell the host; suggest running `holtfs doctor` |
 | `schema_missing` | HoltFS tables not provisioned | Host runs `holtfs migrate up` |
 | `schema_version_too_old` | Schema older than the runtime requires | Host runs `holtfs migrate up` |
+| `layout_invalid` | DbLayout config invalid (mode / incomplete file_graph / bad identifier / bound on SQLite) | Host fixes the layout YAML at the path named in `constraint` |
+| `layout_contract_violation` | Bound table fails the logical contract (shape, constraints, privileges, or layout fingerprint) | Host runs `holtfs doctor` for the exact table/column; after an intended layout change, host re-claims with `holtfs migrate up` |
 | `internal` | Unexpected internal error | Retry once; then report with the operation context |
 
 ## Reading a refusal correctly

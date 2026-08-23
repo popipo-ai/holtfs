@@ -8,7 +8,7 @@ use std::{num::NonZeroU64, time::Duration};
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
-use crate::{Dialect, ErrorCode, FsError};
+use crate::{Dialect, ErrorCode, FsError, layout::DbLayout};
 
 /// Resolve the supported database dialect from a connection URL without opening it.
 pub fn database_dialect(url: &str) -> Result<Dialect, FsError> {
@@ -75,9 +75,12 @@ impl FsConfig {
                 "database URL must not be empty",
             ));
         }
-        if database_dialect(&self.db.url)? == Dialect::Postgres {
+        let dialect = database_dialect(&self.db.url)?;
+        if dialect == Dialect::Postgres {
             validate_schema_name(&self.db.schema)?;
         }
+        // 边界校验即终止：layout 一旦合法，后续 adapter/门禁只消费 ValidatedLayout。
+        self.db.layout.validate(dialect)?;
         if self.db.pool_size == 0 {
             return Err(config_error(
                 "database_pool_size",
@@ -101,12 +104,16 @@ pub struct DbConfig {
     /// 连接串（postgres:// 或 sqlite 路径/`:memory:`）。
     #[builder(setter(into))]
     pub url: String,
-    /// schema 命名空间（默认 `holtfs`；§5.4 命名空间可配，不做列名映射）。
+    /// schema 命名空间（默认 `holtfs`；§5.4 命名空间可配）。
     #[builder(default = "holtfs".to_string(), setter(into))]
     pub schema: String,
     /// 连接池大小。
     #[builder(default = 10)]
     pub pool_size: u32,
+    /// 逻辑契约 → 物理标识符布局（默认 canonical managed；spec 0014）。
+    #[builder(default)]
+    #[serde(default)]
+    pub layout: DbLayout,
 }
 
 impl std::fmt::Debug for DbConfig {
@@ -117,6 +124,7 @@ impl std::fmt::Debug for DbConfig {
             .field("url", &redacted_url)
             .field("schema", &self.schema)
             .field("pool_size", &self.pool_size)
+            .field("layout", &self.layout)
             .finish()
     }
 }
