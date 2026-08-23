@@ -115,8 +115,12 @@ async fn open_inner(
     // bound open 门禁（0014 §7.1 / ADR-0011）：layout 含 bound 绑定时 fail-closed——
     // fingerprint、catalog（relkind/RLS/trigger/约束/列形状）、privilege（列级最小授权）。
     if validated.is_bound() {
-        holtfs_schema::bound::check_bound_open_gates(&mut connection, &validated, &config.db.schema)
-            .await?;
+        holtfs_schema::bound::check_bound_open_gates(
+            &mut connection,
+            &validated,
+            &config.db.schema,
+        )
+        .await?;
     }
 
     // Keep the validation connection alive while the adapter pool connects. Named SQLite shared
