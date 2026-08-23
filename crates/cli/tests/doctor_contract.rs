@@ -391,3 +391,220 @@ async fn doctor_detects_real_endpoint_failures_and_warnings() -> Result<()> {
     verify_storage_integrity_detection(&healthy_config).await?;
     Ok(())
 }
+
+// ---- bound layout doctor 分支（0018 Phase 6） ----
+
+struct BoundDoctorCase {
+    managed_schema: String,
+    role: String,
+    layout: holtfs::DbLayout,
+    fixture: holtfs_schema::fixture::BoundFixture,
+}
+
+async fn provision_bound_case(connection: &mut sqlx::AnyConnection) -> Result<BoundDoctorCase> {
+    let managed_schema = format!("holtfs_doctor_bound_{}", Uuid::new_v4().simple());
+    let host_schema = format!("host_doctor_bound_{}", Uuid::new_v4().simple());
+    // 每案独立角色：越权检查按「配置 schema 之外」计数，共享角色会被其他 case 的
+    // managed schema 污染（生产中一个角色对应一个 managed schema）。
+    let role = format!("holtfs_doctor_{}", Uuid::new_v4().simple());
+    holtfs_schema::migrate(connection, holtfs::Dialect::Postgres, &managed_schema)
+        .await
+        .context("migrate bound doctor managed schema")?;
+    let fixture = holtfs_schema::fixture::emit_file_graph_fixture(&host_schema)
+        .context("emit bound doctor fixture")?;
+    for statement in &fixture.ddl {
+        connection.execute(statement.as_str()).await?;
+    }
+    connection
+        .execute(format!("CREATE ROLE {role} LOGIN PASSWORD '{LIMITED_PASSWORD}'").as_str())
+        .await?;
+    for statement in [
+        format!("GRANT USAGE ON SCHEMA {managed_schema} TO {role}"),
+        format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {role}"),
+        format!("GRANT USAGE ON SCHEMA {host_schema} TO {role}"),
+    ] {
+        connection.execute(statement.as_str()).await?;
+    }
+    for statement in fixture.grant_sql(&role) {
+        connection.execute(statement.as_str()).await?;
+    }
+    let validated = fixture.layout.validate(holtfs::Dialect::Postgres)?;
+    holtfs_schema::bound::claim_layout_fingerprint(
+        connection,
+        holtfs::Dialect::Postgres,
+        &managed_schema,
+        &validated,
+    )
+    .await
+    .context("claim bound doctor fingerprint")?;
+    Ok(BoundDoctorCase {
+        managed_schema,
+        role,
+        layout: fixture.layout.clone(),
+        fixture,
+    })
+}
+
+fn bound_doctor_config(database_url: &str, case: &BoundDoctorCase) -> FsConfig {
+    let url = database_url.replacen(
+        "postgres://postgres:postgres@",
+        &format!("postgres://{}:{LIMITED_PASSWORD}@", case.role),
+        1,
+    );
+    FsConfig::builder()
+        .db(DbConfig::builder()
+            .url(url)
+            .schema(case.managed_schema.clone())
+            .layout(case.layout.clone())
+            .build())
+        .storage(
+            StorageConfig::builder()
+                .backend(StorageBackend::Memory)
+                .build(),
+        )
+        .build()
+}
+
+fn check_status(
+    report: &holtfs_cli::doctor::DoctorReport,
+    name: &str,
+) -> Option<holtfs_cli::doctor::CheckStatus> {
+    report
+        .checks
+        .iter()
+        .find(|check| check.name == name)
+        .map(|check| check.status)
+}
+
+const LIMITED_PASSWORD: &str = "holtfs-doctor-limited";
+
+#[tokio::test]
+#[ignore = "requires Docker; run `make test-contract`"]
+// 基线 + 4 个 sabotage 的顺序验收（同 layout_gates 的论证）。
+#[allow(clippy::too_many_lines)]
+async fn doctor_reports_bound_layout_checks() -> Result<()> {
+    use sqlx::Connection as _;
+
+    let container = Postgres::default()
+        .with_tag("17.6-alpine")
+        .start()
+        .await
+        .context("start PostgreSQL container")?;
+    let host_port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .context("host port for doctor PostgreSQL")?;
+    let database_url = format!("postgres://postgres:postgres@127.0.0.1:{host_port}/postgres");
+    sqlx::any::install_default_drivers();
+    let mut connection = sqlx::AnyConnection::connect(&database_url)
+        .await
+        .context("connect doctor PostgreSQL")?;
+    // ---- 基线：全部 layout_* 检查 PASS，报告健康 ----
+    let case = provision_bound_case(&mut connection).await?;
+    let report = doctor::diagnose(&bound_doctor_config(&database_url, &case)).await;
+    for name in [
+        "layout_fingerprint",
+        "layout_catalog",
+        "layout_privileges",
+        "layout_constraints",
+        "layout_data_invariants",
+        "layout_write_probes",
+    ] {
+        ensure!(
+            check_status(&report, name) == Some(holtfs_cli::doctor::CheckStatus::Pass),
+            "baseline: {name} must pass, got: {report:?}"
+        );
+    }
+    ensure!(
+        report.healthy(),
+        "baseline: report must be healthy: {report:?}"
+    );
+
+    // ---- sabotage：撤一列 UPDATE 授权 → layout_privileges FAIL ----
+    let case = provision_bound_case(&mut connection).await?;
+    connection
+        .execute(
+            format!(
+                "REVOKE UPDATE (basename) ON {}.workspace_files FROM {}",
+                case.fixture.host_schema, case.role
+            )
+            .as_str(),
+        )
+        .await?;
+    let report = doctor::diagnose(&bound_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_privileges") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "revoked grant must fail layout_privileges: {report:?}"
+    );
+
+    // ---- sabotage：sibling 唯一索引缺失 → layout_constraints FAIL ----
+    let case = provision_bound_case(&mut connection).await?;
+    connection
+        .execute(
+            format!(
+                "DROP INDEX {}.workspace_files_uniq_idx",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    let report = doctor::diagnose(&bound_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_constraints") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "dropped unique index must fail layout_constraints: {report:?}"
+    );
+
+    // ---- sabotage：注入 sibling collision → layout_data_invariants FAIL ----
+    connection
+        .execute(
+            format!(
+                "INSERT INTO {}.workspace_files (id, workspace_id, basename, node_kind) VALUES
+             (gen_random_uuid(), gen_random_uuid(), 'dup.txt', 'file')",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    connection
+        .execute(
+            format!(
+                "INSERT INTO {}.workspace_files (id, workspace_id, basename, node_kind)
+             SELECT gen_random_uuid(), workspace_id, 'dup.txt', 'file' FROM {}.workspace_files",
+                case.fixture.host_schema, case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    let report = doctor::diagnose(&bound_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_data_invariants")
+            == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "injected collision must fail layout_data_invariants: {report:?}"
+    );
+
+    // ---- sabotage：契约外 CHECK 拒绝合法写入 → layout_write_probes FAIL（catalog 拦不住，F6）
+    // ----
+    let case = provision_bound_case(&mut connection).await?;
+    connection
+        .execute(
+            format!(
+                "ALTER TABLE {}.workspace_files ADD CONSTRAINT no_probe_names CHECK (basename <> \
+                 'probe.md')",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    let report = doctor::diagnose(&bound_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_write_probes") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "hostile CHECK must fail layout_write_probes: {report:?}"
+    );
+    // catalog 门仍通过（额外 CHECK 在 allowlist 内）——write probes 正是为它存在的。
+    ensure!(
+        check_status(&report, "layout_catalog") == Some(holtfs_cli::doctor::CheckStatus::Pass),
+        "catalog must still pass with an allowlisted extra CHECK: {report:?}"
+    );
+
+    Ok(())
+}
