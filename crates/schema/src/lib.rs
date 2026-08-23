@@ -9,6 +9,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bound;
+#[doc(hidden)]
+pub mod fixture;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use holtfs_core::{Dialect, ErrorCode, FsError, validate_schema_name};
