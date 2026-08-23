@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use holtfs_sdk_ffi::{
     FfiConfig, FfiError, FfiJsonOutcome, FfiReadOutcome, FfiShellOutcome, FfiStringOutcome,
-    FfiU64Outcome, FfiVoidOutcome, FfiWriteOptions, HoltFsBridge,
+    FfiU64Outcome, FfiUndoOptions, FfiVoidOutcome, FfiWriteOptions, HoltFsBridge,
 };
 use pyo3::{
     Bound, Py, PyAny, PyErr, PyResult, Python, create_exception,
@@ -51,6 +51,21 @@ impl From<NativeWriteOptions> for FfiWriteOptions {
             options.mime_type,
             options.idempotency_key,
         )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeUndoOptions {
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    on_conflict: Option<String>,
+}
+
+impl From<NativeUndoOptions> for FfiUndoOptions {
+    fn from(options: NativeUndoOptions) -> Self {
+        Self::new(options.idempotency_key, options.on_conflict)
     }
 }
 
@@ -276,6 +291,23 @@ impl NativeClient {
     ) -> PyResult<Bound<'py, PyAny>> {
         self.json_future(py, async move |bridge| {
             bridge.undo(operation_id, path, revision_id).await
+        })
+    }
+
+    fn savepoint<'py>(&self, py: Python<'py>, operation_id: u64) -> PyResult<Bound<'py, PyAny>> {
+        self.json_future(py, async move |bridge| bridge.savepoint(operation_id).await)
+    }
+
+    fn undo_to<'py>(
+        &self,
+        py: Python<'py>,
+        operation_id: u64,
+        savepoint_json: String,
+        options_json: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = undo_options(options_json)?;
+        self.json_future(py, async move |bridge| {
+            bridge.undo_to(operation_id, savepoint_json, options).await
         })
     }
 
@@ -548,6 +580,12 @@ fn write_options(json: &str) -> PyResult<FfiWriteOptions> {
     serde_json::from_str::<NativeWriteOptions>(json)
         .map(FfiWriteOptions::from)
         .map_err(|_| PyException::new_err("write options JSON is invalid"))
+}
+
+fn undo_options(json: &str) -> PyResult<FfiUndoOptions> {
+    serde_json::from_str::<NativeUndoOptions>(json)
+        .map(FfiUndoOptions::from)
+        .map_err(|_| PyException::new_err("undo options JSON is invalid"))
 }
 
 fn void_outcome(outcome: FfiVoidOutcome) -> PyResult<()> {

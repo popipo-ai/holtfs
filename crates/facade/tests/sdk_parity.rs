@@ -5,7 +5,7 @@ use std::{num::NonZeroUsize, time::Duration};
 use bytes::Bytes;
 use holtfs::{
     Actor, AdoptMode, DbConfig, ErrorCode, FsConfig, GcOptions, Shell, StorageBackend,
-    StorageConfig, WorkspacePath, WriteOpts, open_with_migration,
+    StorageConfig, UndoOpts, WorkspacePath, WriteOpts, open_with_migration,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -36,6 +36,10 @@ struct ContractFixture {
     reserved_adopt_key: String,
     orphan_key: String,
     orphan_content_bytes: Vec<u8>,
+    undo_path: String,
+    undo_content_bytes: Vec<u8>,
+    undo_replacement_bytes: Vec<u8>,
+    undo_reverted_count: usize,
 }
 
 fn fixture() -> ContractFixture {
@@ -137,10 +141,72 @@ async fn shared_sdk_facade_contract() {
     assert_eq!(actor_error.code.as_str(), fixture.invalid_input_code);
     assert_eq!(actor_error.constraint.as_deref(), Some("actor"));
 
+    // 0013 parity：savepoint → 写批 → undo_to → 报告形状四端一致。
+    assert_savepoint_undo_contract(&filesystem, &fixture).await;
+
     let execution = Shell::new(filesystem).exec(&fixture.shell_source).await;
     assert_eq!(execution.status, 0, "{}", execution.stderr);
     assert_eq!(&execution.stdout[..], fixture.content_bytes);
     assert!(execution.stderr.is_empty());
+}
+
+async fn assert_savepoint_undo_contract(
+    filesystem: &holtfs::WorkspaceFs,
+    fixture: &ContractFixture,
+) {
+    let savepoint = filesystem
+        .savepoint()
+        .await
+        .expect("read fixture watermark");
+    assert_eq!(savepoint.workspace, fixture.workspace_id);
+    filesystem
+        .write(
+            &path(&fixture.undo_path),
+            Bytes::from(fixture.undo_content_bytes.clone()),
+            WriteOpts::new().with_mime_type(&fixture.mime_type),
+        )
+        .await
+        .expect("write undo fixture content");
+    filesystem
+        .write(
+            &path(&fixture.undo_path),
+            Bytes::from(fixture.undo_replacement_bytes.clone()),
+            WriteOpts::new().with_mime_type(&fixture.mime_type),
+        )
+        .await
+        .expect("rewrite undo fixture content");
+    let undo_options = UndoOpts::new().with_idempotency_key("rust-undo-parity");
+    let report = filesystem
+        .undo_to(&savepoint, undo_options.clone())
+        .await
+        .expect("undo fixture batch");
+    assert!(report.completed);
+    assert!(report.conflicts.is_empty());
+    assert_eq!(report.reverted.len(), fixture.undo_reverted_count);
+    for reverted in &report.reverted {
+        assert!(reverted.node_id.is_some());
+        assert!(
+            reverted
+                .compensation_idempotency_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("rust-undo-parity:undo-comp:"))
+        );
+    }
+    let replayed = filesystem
+        .undo_to(&savepoint, undo_options)
+        .await
+        .expect("replay fixture undo batch");
+    assert_eq!(replayed, report);
+    let undone = filesystem
+        .read(&path(&fixture.undo_path))
+        .await
+        .expect_err("undone fixture path must be gone");
+    assert_eq!(undone.code.as_str(), fixture.not_found_code);
+    let intact = filesystem
+        .read(&path(&fixture.file))
+        .await
+        .expect("pre-watermark fixture content must survive undo");
+    assert_eq!(&intact.data[..], fixture.content_bytes);
 }
 
 #[tokio::test]

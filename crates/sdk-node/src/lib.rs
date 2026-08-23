@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use holtfs_sdk_ffi::{
     FfiConfig, FfiError, FfiJsonOutcome, FfiReadOutcome, FfiShellOutcome, FfiStringOutcome,
-    FfiU64Outcome, FfiVoidOutcome, FfiWriteOptions, HoltFsBridge,
+    FfiU64Outcome, FfiUndoOptions, FfiVoidOutcome, FfiWriteOptions, HoltFsBridge,
 };
 use napi::{
     Status,
@@ -42,6 +42,21 @@ impl From<NativeWriteOptions> for FfiWriteOptions {
             options.mime_type,
             options.idempotency_key,
         )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeUndoOptions {
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    on_conflict: Option<String>,
+}
+
+impl From<NativeUndoOptions> for FfiUndoOptions {
+    fn from(options: NativeUndoOptions) -> Self {
+        Self::new(options.idempotency_key, options.on_conflict)
     }
 }
 
@@ -296,6 +311,31 @@ impl NativeClient {
         json_outcome(
             self.bridge
                 .undo(u64::from(operation_id), path, revision_id)
+                .await,
+        )
+    }
+
+    /// Read the current op-log watermark as a savepoint token.
+    #[napi]
+    pub async fn savepoint(&self, operation_id: u32) -> Result<String> {
+        json_outcome(self.bridge.savepoint(u64::from(operation_id)).await)
+    }
+
+    /// Session-level undo: compensate every write after the watermark.
+    #[napi]
+    pub async fn undo_to(
+        &self,
+        operation_id: u32,
+        savepoint_json: String,
+        options_json: String,
+    ) -> Result<String> {
+        json_outcome(
+            self.bridge
+                .undo_to(
+                    u64::from(operation_id),
+                    savepoint_json,
+                    undo_options(&options_json)?,
+                )
                 .await,
         )
     }
@@ -568,6 +608,12 @@ fn write_options(json: &str) -> Result<FfiWriteOptions> {
     serde_json::from_str::<NativeWriteOptions>(json)
         .map(FfiWriteOptions::from)
         .map_err(|_| invalid_transport("write options JSON is invalid"))
+}
+
+fn undo_options(json: &str) -> Result<FfiUndoOptions> {
+    serde_json::from_str::<NativeUndoOptions>(json)
+        .map(FfiUndoOptions::from)
+        .map_err(|_| invalid_transport("undo options JSON is invalid"))
 }
 
 fn positive_u64(value: i64, constraint: &str) -> Result<u64> {

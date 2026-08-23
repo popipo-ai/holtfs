@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,6 +42,10 @@ type sdkContractFixture struct {
 	ReservedAdoptKey  string   `json:"reserved_adopt_key"`
 	OrphanKey         string   `json:"orphan_key"`
 	OrphanContent     []byte   `json:"orphan_content_bytes"`
+	UndoPath          string   `json:"undo_path"`
+	UndoContent       []byte   `json:"undo_content_bytes"`
+	UndoReplacement   []byte   `json:"undo_replacement_bytes"`
+	UndoRevertedCount int      `json:"undo_reverted_count"`
 }
 
 func TestVerticalFacade(t *testing.T) {
@@ -107,8 +113,89 @@ func TestVerticalFacade(t *testing.T) {
 	}
 }
 
-func TestStructuredErrorAndLifecycle(t *testing.T) {
+// 0013 parity: savepoint → write batch → undo_to → identical report shape on every SDK.
+func TestSavepointUndoParity(t *testing.T) {
 	fixture := loadSDKContractFixture(t)
+	client := openTestClient(t)
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	})
+
+	ctx := context.Background()
+	if _, err := client.Mkdir(ctx, fixture.Directory, true); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if _, err := client.Write(ctx, fixture.File, fixture.ContentBytes, WriteOptions{
+		MimeType: fixture.MimeType,
+	}); err != nil {
+		t.Fatalf("write pre-watermark content: %v", err)
+	}
+
+	savepoint, err := client.Savepoint(ctx)
+	if err != nil {
+		t.Fatalf("savepoint: %v", err)
+	}
+	if savepoint.Workspace != fixture.WorkspaceID || savepoint.Watermark == "" {
+		t.Fatalf("savepoint token = %#v", savepoint)
+	}
+	if _, err := client.Write(ctx, fixture.UndoPath, fixture.UndoContent, WriteOptions{
+		MimeType: fixture.MimeType,
+	}); err != nil {
+		t.Fatalf("write undo content: %v", err)
+	}
+	if _, err := client.Write(ctx, fixture.UndoPath, fixture.UndoReplacement, WriteOptions{
+		MimeType: fixture.MimeType,
+	}); err != nil {
+		t.Fatalf("rewrite undo content: %v", err)
+	}
+
+	options := UndoOptions{IdempotencyKey: "go-undo-parity"}
+	report, err := client.UndoTo(ctx, savepoint, options)
+	if err != nil {
+		t.Fatalf("undo_to: %v", err)
+	}
+	if !report.Completed || len(report.Conflicts) != 0 {
+		t.Fatalf("undo report = %#v", report)
+	}
+	if len(report.Reverted) != fixture.UndoRevertedCount {
+		t.Fatalf("reverted = %d, want %d", len(report.Reverted), fixture.UndoRevertedCount)
+	}
+	for _, reverted := range report.Reverted {
+		if reverted.SourceLogID == "" || reverted.Operation == "" || reverted.NodeID == nil {
+			t.Fatalf("reverted entry missing fields: %#v", reverted)
+		}
+		if reverted.CompensationIdempotencyKey == nil ||
+			!strings.HasPrefix(*reverted.CompensationIdempotencyKey, "go-undo-parity:undo-comp:") {
+			t.Fatalf("compensation key = %#v", reverted.CompensationIdempotencyKey)
+		}
+	}
+
+	replayed, err := client.UndoTo(ctx, savepoint, options)
+	if err != nil {
+		t.Fatalf("undo_to replay: %v", err)
+	}
+	if !reflect.DeepEqual(replayed, report) {
+		t.Fatalf("replay = %#v, want first report %#v", replayed, report)
+	}
+
+	_, err = client.Read(ctx, fixture.UndoPath)
+	var failure *FsError
+	if !errors.As(err, &failure) || failure.Code != fixture.NotFoundCode {
+		t.Fatalf("undo_path after undo = %v, want %s", err, fixture.NotFoundCode)
+	}
+	content, err := client.Read(ctx, fixture.File)
+	if err != nil || !bytes.Equal(content.Data, fixture.ContentBytes) {
+		t.Fatalf("pre-watermark content changed: %v, %v", content, err)
+	}
+
+	if _, err := client.UndoTo(ctx, savepoint, UndoOptions{OnConflict: "merge"}); !isCode(err, "invalid_input") {
+		t.Fatalf("unknown conflict policy error = %v, want invalid_input", err)
+	}
+}
+
+func TestStructuredErrorAndLifecycle(t *testing.T) {	fixture := loadSDKContractFixture(t)
 	client := openTestClient(t)
 
 	_, err := client.Read(context.Background(), fixture.MissingPath)

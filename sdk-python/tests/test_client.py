@@ -7,7 +7,7 @@ import unittest
 import uuid
 from datetime import timedelta
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 
 from holtfs import (
     Client,
@@ -19,6 +19,7 @@ from holtfs import (
     Limits,
     LocalStorage,
     MemoryStorage,
+    UndoOptions,
     UploadOptions,
     VerifyAdopt,
     WriteOptions,
@@ -49,6 +50,10 @@ class ContractFixture(TypedDict):
     reserved_adopt_key: str
     orphan_key: str
     orphan_content_bytes: list[int]
+    undo_path: str
+    undo_content_bytes: list[int]
+    undo_replacement_bytes: list[int]
+    undo_reverted_count: int
 
 
 CONTRACT_FIXTURE = cast(
@@ -179,6 +184,65 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         aborted = await self.client.stage(timedelta(minutes=1), "python-abort")
         await aborted.abort()
         self.assertEqual((await aborted.info())["status"], "aborted")
+
+    async def test_savepoint_session_undo_report_parity(self) -> None:
+        await self.client.mkdir(CONTRACT_FIXTURE["directory"], parents=True)
+        await self.client.write(
+            CONTRACT_FIXTURE["file"],
+            bytes(CONTRACT_FIXTURE["content_bytes"]),
+            WriteOptions(mime_type=CONTRACT_FIXTURE["mime_type"]),
+        )
+
+        savepoint = await self.client.savepoint()
+        self.assertEqual(savepoint["workspace"], CONTRACT_FIXTURE["workspace_id"])
+        self.assertTrue(savepoint["watermark"])
+
+        await self.client.write(
+            CONTRACT_FIXTURE["undo_path"],
+            bytes(CONTRACT_FIXTURE["undo_content_bytes"]),
+            WriteOptions(mime_type=CONTRACT_FIXTURE["mime_type"]),
+        )
+        await self.client.write(
+            CONTRACT_FIXTURE["undo_path"],
+            bytes(CONTRACT_FIXTURE["undo_replacement_bytes"]),
+            WriteOptions(mime_type=CONTRACT_FIXTURE["mime_type"]),
+        )
+
+        options = UndoOptions(idempotency_key="python-undo-parity")
+        report = await self.client.undo_to(savepoint, options)
+        self.assertTrue(report["completed"])
+        self.assertEqual(report["conflicts"], [])
+        self.assertEqual(len(report["reverted"]), CONTRACT_FIXTURE["undo_reverted_count"])
+        for reverted in report["reverted"]:
+            self.assertTrue(reverted["source_log_id"])
+            self.assertTrue(reverted["op"])
+            self.assertIsNotNone(reverted["node_id"])
+            compensation_key = reverted["compensation_idempotency_key"]
+            self.assertIsNotNone(compensation_key)
+            assert compensation_key is not None
+            self.assertTrue(compensation_key.startswith("python-undo-parity:undo-comp:"))
+
+        replayed = await self.client.undo_to(savepoint, options)
+        self.assertEqual(replayed, report)
+
+        with self.assertRaises(HoltFsError) as undone:
+            await self.client.read(CONTRACT_FIXTURE["undo_path"])
+        self.assertEqual(undone.exception.code, CONTRACT_FIXTURE["not_found_code"])
+        self.assertEqual(
+            (await self.client.read(CONTRACT_FIXTURE["file"])).data,
+            bytes(CONTRACT_FIXTURE["content_bytes"]),
+        )
+
+        with self.assertRaises(HoltFsError) as invalid_policy:
+            await self.client.undo_to(
+                savepoint, UndoOptions(on_conflict=cast(Any, "merge"))
+            )
+        self.assertEqual(invalid_policy.exception.code, CONTRACT_FIXTURE["invalid_input_code"])
+        with self.assertRaises(HoltFsError) as invalid_token:
+            await self.client.undo_to(
+                cast(Any, {"workspace": "not-a-uuid", "watermark": "x", "created_at": "y"})
+            )
+        self.assertEqual(invalid_token.exception.code, CONTRACT_FIXTURE["invalid_input_code"])
 
     async def test_structured_error_cancel_and_concurrent_close(self) -> None:
         with self.assertRaises(HoltFsError) as missing:
