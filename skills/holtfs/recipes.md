@@ -45,7 +45,24 @@ undo -- /notes/draft.md <older-revision-id>  # appends a new revision with the o
 
 `undo` never rewrites history — it adds a revision pointing at the earlier content, so the mistake stays auditable. For soft-deleted entries, `restore -- /notes/draft.md` is the undo.
 
-## 5. Receive a large file from a browser/client (direct upload)
+## 5. Roll back a whole batch (session undo, SDK only)
+
+Use this when a multi-write turn went wrong and every write since a known point should be reverted, not just one file. The host takes a savepoint before the turn; rolling back is one call.
+
+```text
+sp = fs.savepoint()              -- lightweight watermark token; persist it if needed
+fs.write("/notes/draft.md", ...)
+fs.move("/notes/draft.md", "/notes/v2.md")
+fs.remove("/notes/old.md")
+-- something went wrong; roll the whole batch back --
+report = fs.undo_to(sp, UndoOptions { idempotency_key = "turn-43-rollback" })
+-- report.completed == true  → every write above is compensated
+-- report.conflicts non-empty → those nodes drifted (someone else wrote them); inspect before retrying
+```
+
+Like single-file `undo`, session undo never rewrites history: each compensation is a new audited op. Giving the batch an idempotency key makes retries safe — a replay returns the first report instead of double-compensating. The default conflict policy is `skip` (compensate what still matches, report the rest); `abort` rolls the whole batch back on the first conflict. The shell stays single-file (`undo -- path`) on purpose — batch rollback is a host/SDK-level flow.
+
+## 6. Receive a large file from a browser/client (direct upload)
 
 ```text
 ticket = fs.request_upload(path = "/incoming/video.mp4",
@@ -57,7 +74,7 @@ node = fs.finalize_upload(ticket.id)
 -- nothing enters the tree on a bad upload
 ```
 
-## 6. Adopt an existing object without copying it
+## 7. Adopt an existing object without copying it
 
 ```text
 fs.adopt("/imports/legacy.pdf", key = "imports/legacy.pdf", mode = Verify)
@@ -65,7 +82,7 @@ fs.adopt("/imports/legacy.pdf", key = "imports/legacy.pdf", mode = Verify)
 
 Registers the object in the tree as `borrowed` content: bytes are never moved and HoltFS will never garbage-collect them. `Verify` recomputes hash/size; `Declare { sha256, size }` trusts the declaration and marks the entry `integrity = declared`. Keys under `content/` and `staging/` are managed prefixes and are refused.
 
-## 7. Reclaim storage (orphan GC)
+## 8. Reclaim storage (orphan GC)
 
 ```text
 report = fs.gc_orphans(GcOptions { grace = 24h, batch = 100, dry_run = true })
