@@ -170,9 +170,10 @@ async fn log_op(
     to_rev: Option<Uuid>,
     detail: serde_json::Value,
     op_insert_sql: &str,
-) -> Result<(), FsError> {
+) -> Result<Uuid, FsError> {
+    let log_id = Uuid::now_v7();
     sqlx::query(op_insert_sql)
-        .bind(Uuid::now_v7())
+        .bind(log_id)
         .bind(ws)
         .bind(node_id)
         .bind(op)
@@ -184,7 +185,7 @@ async fn log_op(
         .execute(&mut *conn)
         .await
         .map_err(|e| map_db_err("log_op", &e))?;
-    Ok(())
+    Ok(log_id)
 }
 
 // 与 SQLite 实现同构；差异仅在方言层（占位符/原生类型/锁/RETURNING）。
@@ -625,6 +626,20 @@ impl DbAdapter for PostgresAdapter {
             return Ok(node);
         }
         validate_postgres_move_target(&mut tx, &self.sql, ws, node, new_parent).await?;
+        // 0013 §3.1：move 的 detail 必须补记 from_parent/from_name（undo_to 的逆映射数据源）。
+        // 树锁已串行化本 workspace 的结构变更，plain read 即可。
+        let prior = sqlx::query(&self.sql.nodes_path_step)
+            .bind(node)
+            .bind(ws)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("move_node prior position", &e))?;
+        let from_parent: Option<Uuid> = prior
+            .try_get("parent_id")
+            .map_err(|e| map_db_err("move_node prior parent", &e))?;
+        let from_name: String = prior
+            .try_get("name")
+            .map_err(|e| map_db_err("move_node prior name", &e))?;
         let res = sqlx::query(&self.sql.nodes_move)
             .bind(new_parent)
             .bind(new_name)
@@ -652,6 +667,8 @@ impl DbAdapter for PostgresAdapter {
             None,
             None,
             serde_json::json!({
+                "from_parent": from_parent,
+                "from_name": from_name,
                 "new_name": new_name,
                 "new_parent": new_parent,
                 "request_fingerprint": fp,
@@ -1497,6 +1514,71 @@ impl DbAdapter for PostgresAdapter {
         Ok(out)
     }
 
+    async fn get_node_any(&self, ws: Uuid, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Node, FsError> {
+        let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
+        let row = sqlx::query(&self.sql.nodes_get_any)
+            .bind(ws)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| map_db_err("get_node_any", &e))?;
+        let Some(row) = row else {
+            return Err(FsError::not_found(format!("node {id}")));
+        };
+        row_to_node(&row)
+    }
+
+    async fn begin_batch(&self) -> Result<Box<dyn std::any::Any + Send>, FsError> {
+        let tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_db_err("begin batch", &e))?;
+        Ok(Box::new(tx))
+    }
+
+    async fn commit_batch(&self, handle: Box<dyn std::any::Any + Send>) -> Result<(), FsError> {
+        let tx = handle
+            .downcast::<sqlx::Transaction<'static, sqlx::Postgres>>()
+            .map_err(|_| FsError::dialect_mismatch(Dialect::Postgres, "unknown"))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_db_err("commit batch", &e))
+    }
+
+    async fn rollback_batch(&self, handle: Box<dyn std::any::Any + Send>) -> Result<(), FsError> {
+        let tx = handle
+            .downcast::<sqlx::Transaction<'static, sqlx::Postgres>>()
+            .map_err(|_| FsError::dialect_mismatch(Dialect::Postgres, "unknown"))?;
+        tx.rollback()
+            .await
+            .map_err(|e| map_db_err("rollback batch", &e))
+    }
+
+    async fn log_operation(
+        &self,
+        ws: Uuid,
+        record: holtfs_core::OpLogWrite,
+        ctx: OpCtx<'_>,
+    ) -> Result<Uuid, FsError> {
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let log_id = log_op(
+            &mut tx,
+            ws,
+            record.node,
+            record.op.as_str(),
+            &record.actor,
+            record.idempotency_key.as_deref(),
+            record.from_revision,
+            record.to_revision,
+            record.detail,
+            self.sql.op_insert.as_str(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(log_id)
+    }
+
     async fn query_ops(
         &self,
         ws: Uuid,
@@ -1509,6 +1591,8 @@ impl DbAdapter for PostgresAdapter {
         let mut args_node: Option<Uuid> = None;
         let mut args_op: Option<String> = None;
         let mut args_actor: Option<String> = None;
+        let mut args_after: Option<Uuid> = None;
+        let mut args_idem: Option<String> = None;
         let mut args_limit: Option<i64> = None;
         if let Some(nid) = filter.node_id {
             n += 1;
@@ -1525,6 +1609,16 @@ impl DbAdapter for PostgresAdapter {
             let _ = write!(sql, " AND actor=${n}");
             args_actor = Some(actor.clone());
         }
+        if let Some(after) = filter.after {
+            n += 1;
+            let _ = write!(sql, " AND log_id>${n}");
+            args_after = Some(after);
+        }
+        if let Some(key) = &filter.idempotency_key {
+            n += 1;
+            let _ = write!(sql, " AND idempotency_key=${n}");
+            args_idem = Some(key.clone());
+        }
         sql.push_str(" ORDER BY created_at DESC, log_id DESC");
         if let Some(limit) = filter.limit {
             n += 1;
@@ -1539,6 +1633,12 @@ impl DbAdapter for PostgresAdapter {
             q = q.bind(v);
         }
         if let Some(v) = args_actor {
+            q = q.bind(v);
+        }
+        if let Some(v) = args_after {
+            q = q.bind(v);
+        }
+        if let Some(v) = args_idem {
             q = q.bind(v);
         }
         if let Some(v) = args_limit {

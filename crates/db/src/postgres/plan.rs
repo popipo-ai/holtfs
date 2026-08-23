@@ -208,6 +208,7 @@ pub(crate) struct PgSqlPlan {
     usage: Usage,
     // ---- nodes（file_graph，可 bound） ----
     pub nodes_get: String,
+    pub nodes_get_any: String,
     pub nodes_list_root: String,
     pub nodes_list_parent: String,
     pub nodes_readback: String,
@@ -340,6 +341,9 @@ impl PgSqlPlan {
             UseContext::Select,
             &["workspace_id", "id", "deleted_at"],
         );
+        // 含软删除的点位读（0013 undo_to 的 delete/restore 冲突检测）。
+        let nodes_get_any =
+            format!("SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$1 AND {id}=$2");
         let nodes_list_root = format!(
             "SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$1 AND {parent} IS NULL AND \
              {deleted} IS NULL ORDER BY {name}"
@@ -852,6 +856,7 @@ impl PgSqlPlan {
         Ok(Self {
             usage,
             nodes_get,
+            nodes_get_any,
             nodes_list_root,
             nodes_list_parent,
             nodes_readback,

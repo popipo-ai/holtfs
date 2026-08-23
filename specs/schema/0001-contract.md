@@ -198,6 +198,8 @@ CREATE INDEX op_log_node_idx  ON holtfs_op_log (node_id, created_at DESC);
 
 **语义不变量**：`op_log` 只插不改不删（append-only）；唯一索引 `(workspace_id, idempotency_key)` 是 at-most-once 的物理保证——重复键冲突时读回首次条目返回。
 
+**detail 增补（2026-08-23，0013 §3.1）**：`move` 的 detail 必记 `from_parent` / `from_name`（会话级 undo 的逆映射数据源；既有行的这两个字段缺省为 null，兼容读取——缺失时 move 不可补偿，按冲突如实报告）。JSONB additive 字段，无 DDL。
+
 ### 3.5 `schema_migrations` — 迁移记账 + runtime 只读检查
 
 ```sql
