@@ -56,7 +56,7 @@ VALUES (4, strftime('%Y-%m-%dT%H:%M:%fZ','now'), '$CHECKSUM$');
 
 **读写规则**：
 
-1. **claim 是 provision 动作，不是 open 或诊断的副作用**：`holtfs migrate up` 在携带 bound layout 的配置下，于全部 managed 迁移完成后 upsert 控制行（首次 claim 与布局轮换同一路径）；v4 迁移本身为 managed 部署写入常量 managed fingerprint 行，使控制行状态恒显式。open **保持只读**——bound open 时控制行缺失 → `layout_contract_violation`，hint 指向「携带目标 layout 配置执行 `holtfs migrate up`」；fingerprint 不一致 → `layout_contract_violation`，message 含期望/实际 fingerprint 各前 12 hex（fingerprint 非秘密，可入日志）。doctor 同样保持只读：只报告 match/mismatch 与完整检查明细，不写控制行。
+1. **claim 是 provision 动作，不是 open 或诊断的副作用**：`holtfs migrate up` 在携带 bound layout 的配置下，于全部 managed 迁移完成后 upsert 控制行（首次 claim 与布局轮换同一路径）；v4 迁移只建表——**控制行存在 ⟺ 发生过 bound claim**，空表即「从未 claim」的显式状态（见 D4-3，不落常量行）。open **保持只读**——bound open 时控制行缺失 → `layout_contract_violation`，hint 指向「携带目标 layout 配置执行 `holtfs migrate up`」；fingerprint 不一致 → `layout_contract_violation`，message 含期望/实际 fingerprint 各前 12 hex（fingerprint 非秘密，可入日志）。doctor 同样保持只读：只报告 match/mismatch 与完整检查明细，不写控制行。
 2. **managed-only open 不读不写** `holtfs.control`：零开销，managed-only 部署无需理解 layout 概念（D4-5）。
 3. **轮换即重跑 migrate**：布局变更后，以新配置重跑 `holtfs migrate up` 重算 fingerprint 并 UPDATE 控制行与 `updated_at`。轮换是运维动作，不附带数据迁移——bound 表 DDL 调整归宿主（ADR-0011 §Decision 6）。
 4. runtime 对控制行只做 `SELECT`；`INSERT/UPDATE` 仅由 migrate 的 claim 路径执行；`DELETE` 无正当用途，最小权限角色不授予。
@@ -75,7 +75,7 @@ VALUES (4, strftime('%Y-%m-%dT%H:%M:%fZ','now'), '$CHECKSUM$');
   fingerprint 的可信度依赖「HoltFS 拥有该记录」。bound 表 DDL 归宿主，宿主可改写其内容与 shape；把防伪证据放在宿主可写的表里，split-brain 的其中一方可以顺手改掉证据。managed 侧由 HoltFS 迁移与权限模型保护，是唯一诚实的承载位置。
 
 - **D4-3（2026-08-23）· claim 挂在 migrate，open 与 doctor 双双只读**
-  三个候选——open 首次写入、doctor `--accept-layout`、`migrate up` 携带配置 upsert——取第三个。理由：(a) open 的只读姿态是全仓库一致前提（`ensure_schema` 只读检查、红线 4），为 fingerprint 开口子会让「open 会不会写库」变成需要逐案回答的问题；(b) doctor 的既有姿态是纯诊断（不写任何状态），把写路径塞进去破坏其可重入性；(c) migrate 本来就是 provision 动作，「provision managed 表 + claim 当前 layout」是同一次运维意图的两半——一份打错字但本身合法的 layout 无法静默 claim，因为操作者必须先显式执行 migrate；(d) v4 迁移写入常量 managed 行使「未 claim」与「claimed managed」可区分，状态机无隐式起点。注意 migrate 的 DDL 范围仍 layout-blind（永远 provision 全量 canonical managed 表，bound 对应的 canonical 副本闲置）；layout 只影响 claim 动作，不影响 DDL scoping。
+  三个候选——open 首次写入、doctor `--accept-layout`、`migrate up` 携带配置 upsert——取第三个。理由：(a) open 的只读姿态是全仓库一致前提（`ensure_schema` 只读检查、红线 4），为 fingerprint 开口子会让「open 会不会写库」变成需要逐案回答的问题；(b) doctor 的既有姿态是纯诊断（不写任何状态），把写路径塞进去破坏其可重入性；(c) migrate 本来就是 provision 动作，「provision managed 表 + claim 当前 layout」是同一次运维意图的两半——一份打错字但本身合法的 layout 无法静默 claim，因为操作者必须先显式执行 migrate；(d) v4 迁移只建表、**不落常量 managed 行**——常量 fingerprint 必须与 canonical serialization 同步演化，写死在静态 SQL 里即制造第二事实源；改为「控制行存在 ⟺ 发生过 bound claim」，空表即显式的「从未 claim」状态，状态机同样无隐式起点。注意 migrate 的 DDL 范围仍 layout-blind（永远 provision 全量 canonical managed 表，bound 对应的 canonical 副本闲置）；layout 只影响 claim 动作，不影响 DDL scoping。
 
 - **D4-4（2026-08-23）· PG JSONB / SQLite TEXT 同构**
   沿用 `op_log.detail` 的双方言映射惯例；SQLite 侧 `updated_at` 由写入方给 RFC 3339 UTC 文本（同 v1/v2 迁移与 op_log 惯例），不设表级默认值。
