@@ -43,6 +43,8 @@ pub(crate) const S3_REGION: &str = "us-east-1";
 pub(crate) enum DbKind {
     Sqlite,
     Postgres,
+    /// bound layout：renamed file_graph 表 + manifest 最小授权角色（0014/0018 P5）。
+    PostgresBound,
 }
 
 impl fmt::Display for DbKind {
@@ -50,6 +52,7 @@ impl fmt::Display for DbKind {
         match self {
             Self::Sqlite => f.write_str("sqlite"),
             Self::Postgres => f.write_str("postgres"),
+            Self::PostgresBound => f.write_str("postgres-bound"),
         }
     }
 }
@@ -183,6 +186,74 @@ pub(crate) struct DbHandle {
     pub(crate) url: String,
     /// PostgreSQL 的合同 schema 名；SQLite 固定为约定前缀 `"holtfs"`。
     pub(crate) schema: String,
+    /// 本次 fixture 的 layout（managed 默认；PostgresBound 为 renamed bound）。
+    pub(crate) layout: holtfs_core::DbLayout,
+}
+
+/// check-constraints 套件的物理命名视图：managed 即 canonical；bound 取自 layout
+/// 的 file_graph 映射（`insert_timestamps=false` 表示最小授权角色不含时间列
+/// INSERT 权限，语句必须省略它们走 DB default）。
+pub(crate) struct ConstraintNames {
+    pub(crate) nodes: String,
+    pub(crate) revisions: String,
+    pub(crate) op_log: String,
+    pub(crate) node_name: String,
+    pub(crate) node_kind: String,
+    pub(crate) node_created: String,
+    pub(crate) node_modified: String,
+    pub(crate) rev_node_id: String,
+    pub(crate) rev_content_text: String,
+    pub(crate) rev_content_key: String,
+    pub(crate) rev_size: String,
+    pub(crate) rev_mime: String,
+    pub(crate) rev_status: String,
+    pub(crate) insert_timestamps: bool,
+}
+
+pub(crate) fn constraint_names(kind: DbKind, db: &DbHandle) -> ConstraintNames {
+    let canonical = |prefix: String| ConstraintNames {
+        nodes: format!("{prefix}nodes"),
+        revisions: format!("{prefix}revisions"),
+        op_log: format!("{prefix}op_log"),
+        node_name: "name".to_string(),
+        node_kind: "kind".to_string(),
+        node_created: "created_at".to_string(),
+        node_modified: "modified_at".to_string(),
+        rev_node_id: "node_id".to_string(),
+        rev_content_text: "content_text".to_string(),
+        rev_content_key: "content_key".to_string(),
+        rev_size: "size_bytes".to_string(),
+        rev_mime: "mime_type".to_string(),
+        rev_status: "status".to_string(),
+        insert_timestamps: true,
+    };
+    match kind {
+        DbKind::Sqlite => canonical("holtfs_".to_string()),
+        DbKind::Postgres => canonical(format!("{}.", db.schema)),
+        DbKind::PostgresBound => {
+            let graph = db
+                .layout
+                .file_graph
+                .as_ref()
+                .expect("PostgresBound handle must carry a file_graph binding");
+            ConstraintNames {
+                nodes: graph.nodes.table.clone(),
+                revisions: graph.revisions.table.clone(),
+                op_log: format!("{}.op_log", db.schema),
+                node_name: graph.nodes.columns.name.clone(),
+                node_kind: graph.nodes.columns.kind.clone(),
+                node_created: graph.nodes.columns.created_at.clone(),
+                node_modified: graph.nodes.columns.modified_at.clone(),
+                rev_node_id: graph.revisions.columns.node_id.clone(),
+                rev_content_text: graph.revisions.columns.content_text.clone(),
+                rev_content_key: graph.revisions.columns.content_key.clone(),
+                rev_size: graph.revisions.columns.size_bytes.clone(),
+                rev_mime: graph.revisions.columns.mime_type.clone(),
+                rev_status: graph.revisions.columns.status.clone(),
+                insert_timestamps: false,
+            }
+        }
+    }
 }
 
 pub(crate) fn migration_checksum(sql: &str) -> String {
@@ -360,6 +431,9 @@ async fn verify_postgres_name_integrity_constraint(
     Ok(())
 }
 
+// bound 臂的 provision（fixture DDL + 角色 + claim）与既有两臂同处，拆开会割裂
+// 「同一 open_db 三种拓扑」的可视性。
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle> {
     sqlx::any::install_default_drivers();
     match kind {
@@ -388,6 +462,84 @@ pub(crate) async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle
                 adapter: Arc::new(adapter),
                 url,
                 schema: "holtfs".to_string(),
+                layout: holtfs_core::DbLayout::default(),
+            })
+        }
+        DbKind::PostgresBound => {
+            let managed_schema = format!("holtfs_bound_{}", Uuid::new_v4().simple());
+            let host_schema = format!("host_bound_{}", Uuid::new_v4().simple());
+            let role = format!("holtfs_bound_{}", Uuid::new_v4().simple());
+            let mut connection = sqlx::any::AnyConnectOptions::from_str(postgres_url)
+                .context("parse PostgreSQL bound contract URL")?
+                .connect()
+                .await
+                .context("connect PostgreSQL bound contract database")?;
+            // managed schema（协调表 + control）由迁移承载；bound fixture 由 descriptor 发射。
+            holtfs_schema::migrate(
+                &mut connection,
+                holtfs_core::Dialect::Postgres,
+                &managed_schema,
+            )
+            .await
+            .context("migrate PostgreSQL bound managed schema")?;
+            let drifts = holtfs_schema::verify(
+                &mut connection,
+                holtfs_core::Dialect::Postgres,
+                &managed_schema,
+            )
+            .await
+            .context("verify PostgreSQL bound managed schema")?;
+            ensure!(
+                drifts.is_empty(),
+                "PostgreSQL bound schema drift: {drifts:?}"
+            );
+            let fixture = holtfs_schema::fixture::emit_file_graph_fixture(&host_schema)
+                .context("emit bound file_graph fixture")?;
+            for statement in &fixture.ddl {
+                connection
+                    .execute(statement.as_str())
+                    .await
+                    .with_context(|| format!("execute bound fixture DDL: {statement}"))?;
+            }
+            // 最小授权角色：恰为 descriptor manifest（F5 的运行时证明）。
+            for statement in [
+                format!("CREATE ROLE {role} LOGIN PASSWORD 'holtfs-bound'"),
+                format!("GRANT USAGE ON SCHEMA {managed_schema} TO {role}"),
+                format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {role}"),
+                format!("GRANT USAGE ON SCHEMA {host_schema} TO {role}"),
+            ] {
+                connection.execute(statement.as_str()).await?;
+            }
+            for statement in fixture.grant_sql(&role) {
+                connection.execute(statement.as_str()).await?;
+            }
+            let validated = fixture.layout.validate(holtfs_core::Dialect::Postgres)?;
+            holtfs_schema::bound::claim_layout_fingerprint(
+                &mut connection,
+                holtfs_core::Dialect::Postgres,
+                &managed_schema,
+                &validated,
+            )
+            .await
+            .context("claim bound layout fingerprint")?;
+            let limited_url = postgres_url.replacen(
+                "postgres://postgres:postgres@",
+                &format!("postgres://{role}:holtfs-bound@"),
+                1,
+            );
+            let adapter = PostgresAdapter::connect_with_layout(
+                &limited_url,
+                &managed_schema,
+                std::num::NonZeroU32::new(10).unwrap_or(std::num::NonZeroU32::MIN),
+                &fixture.layout,
+            )
+            .await
+            .context("connect PostgreSQL bound adapter")?;
+            Ok(DbHandle {
+                adapter: Arc::new(adapter),
+                url: limited_url,
+                schema: managed_schema,
+                layout: fixture.layout,
             })
         }
         DbKind::Postgres => {
@@ -412,6 +564,7 @@ pub(crate) async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle
                 adapter: Arc::new(adapter),
                 url: postgres_url.to_string(),
                 schema,
+                layout: holtfs_core::DbLayout::default(),
             })
         }
     }
