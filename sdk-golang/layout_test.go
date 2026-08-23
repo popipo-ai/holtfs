@@ -76,6 +76,64 @@ func TestLayoutValidateRules(t *testing.T) {
 	}
 }
 
+// 列完备性必须在 Go 侧就报错并指出缺哪一列，而不是拖到 Rust open 才失败。
+func TestLayoutValidateRejectsIncompleteColumns(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*DatabaseLayout)
+		wantSub string
+	}{
+		{
+			name:    "missing node column",
+			mutate:  func(l *DatabaseLayout) { l.FileGraph.Nodes.Columns.Name = "" },
+			wantSub: "file_graph.nodes.columns.name",
+		},
+		{
+			name:    "blank revision column",
+			mutate:  func(l *DatabaseLayout) { l.FileGraph.Revisions.Columns.ContentText = "   " },
+			wantSub: "file_graph.revisions.columns.content_text",
+		},
+		{
+			name:    "missing metadata table",
+			mutate:  func(l *DatabaseLayout) { l.FileGraph.RevisionMetadata.Table = "" },
+			wantSub: "file_graph.revision_metadata.table",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			layout := boundLayoutFixture()
+			testCase.mutate(&layout)
+			err := layout.validate()
+			if err == nil {
+				t.Fatal("incomplete binding must fail validation")
+			}
+			if !strings.Contains(err.Error(), testCase.wantSub) {
+				t.Errorf("error must locate %s, got: %v", testCase.wantSub, err)
+			}
+		})
+	}
+}
+
+func TestLayoutContractVersion(t *testing.T) {
+	layout := boundLayoutFixture()
+	layout.ContractVersion = 1
+	if err := layout.validate(); err != nil {
+		t.Fatalf("explicit supported version must pass: %v", err)
+	}
+	encoded, err := layout.marshal()
+	if err != nil {
+		t.Fatalf("marshal layout: %v", err)
+	}
+	if !strings.Contains(encoded, `"contract_version":1`) {
+		t.Errorf("explicit version must round-trip: %s", encoded)
+	}
+
+	layout.ContractVersion = 2
+	if err := layout.validate(); err == nil {
+		t.Fatal("unsupported contract version must fail validation")
+	}
+}
+
 func TestBindingConfigCarriesLayoutJSON(t *testing.T) {
 	layout := boundLayoutFixture()
 	config := Config{
