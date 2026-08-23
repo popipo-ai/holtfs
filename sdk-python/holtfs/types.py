@@ -114,6 +114,40 @@ class GcReport(TypedDict):
     failures: list[dict[str, object]]
 
 
+class Savepoint(TypedDict):
+    """Serializable session watermark token (spec 0013); persistable across processes."""
+
+    workspace: str
+    watermark: str
+    created_at: str
+
+
+ConflictPolicy = Literal["skip", "abort"]
+
+
+class RevertedOp(TypedDict):
+    source_log_id: str
+    op: str
+    node_id: str | None
+    compensation_idempotency_key: str | None
+
+
+class UndoConflict(TypedDict):
+    source_log_id: str
+    op: str
+    node_id: str | None
+    expected: str
+    actual: str
+
+
+class UndoReport(TypedDict):
+    """Exact outcome of one undo_to batch; completed is False when any conflict was hit."""
+
+    reverted: list[RevertedOp]
+    conflicts: list[UndoConflict]
+    completed: bool
+
+
 @dataclass(frozen=True, slots=True)
 class WriteOptions:
     base_revision_id: str | None = None
@@ -149,6 +183,12 @@ class GcOptions:
     grace_period: timedelta
     batch_size: int
     dry_run: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class UndoOptions:
+    idempotency_key: str | None = None
+    on_conflict: ConflictPolicy = "skip"
 
 
 @dataclass(frozen=True, slots=True)
