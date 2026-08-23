@@ -99,6 +99,19 @@ async fn open_inner(
         .apply(&mut connection, dialect, &config.db.schema)
         .await?;
     holtfs_schema::ensure_schema(&mut connection, dialect, &config.db.schema).await?;
+    // bound open 门禁（0014 §7.1 / ADR-0011）：layout 含 bound 绑定时 fail-closed——
+    // fingerprint、catalog（relkind/RLS/trigger/约束/列形状）、privilege（列级最小授权）。
+    {
+        let validated = config.db.layout.validate(dialect)?;
+        if validated.is_bound() {
+            holtfs_schema::bound::check_bound_open_gates(
+                &mut connection,
+                &validated,
+                &config.db.schema,
+            )
+            .await?;
+        }
+    }
 
     // Keep the validation connection alive while the adapter pool connects. Named SQLite shared
     // memory databases only survive while at least one connection remains open.
@@ -122,9 +135,14 @@ async fn assemble(
     })?;
     let db: Arc<dyn DbAdapter> = match dialect {
         Dialect::Postgres => Arc::new(
-            PostgresAdapter::connect_with_pool_size(&config.db.url, &config.db.schema, pool_size)
-                .await
-                .map_err(|error| adapter_open_error("PostgreSQL", &error))?,
+            PostgresAdapter::connect_with_layout(
+                &config.db.url,
+                &config.db.schema,
+                pool_size,
+                &config.db.layout,
+            )
+            .await
+            .map_err(|error| adapter_open_error("PostgreSQL", &error))?,
         ),
         Dialect::Sqlite => Arc::new(
             SqliteAdapter::connect_with_pool_size(&config.db.url, pool_size)

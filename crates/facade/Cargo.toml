@@ -49,3 +49,7 @@ testcontainers-modules.workspace = true
 name = "contract_matrix"
 path = "tests/contract_matrix/main.rs"
 
+[[test]]
+name = "layout_gates"
+path = "tests/layout_gates.rs"
+

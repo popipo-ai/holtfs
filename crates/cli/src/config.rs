@@ -256,12 +256,37 @@ fn load_with_environment(
         .build()
         .and_then(config::Config::try_deserialize::<FsConfig>)
         .map_err(|_| {
+            // 不插值反序列化错误原文：它可能回显配置值（0012 G2 error-redaction-lint）。
             invalid_configuration(
                 "configuration is incomplete or invalid; check the YAML, environment, and flags",
             )
         })?;
+    // layout 文件覆盖（`HOLTFS_DATABASE_LAYOUT` = layout YAML 文件路径；0014 §10）：
+    // 嵌套文档不走超长 inline env；文件只含 layout 自身（非整份 holtfs 配置）。
+    let mut resolved = resolved;
+    if let Some(layout_path) = get("HOLTFS_DATABASE_LAYOUT") {
+        resolved.db.layout = load_layout_file(std::path::Path::new(&layout_path))?;
+    }
     resolved.validate()?;
     Ok(resolved)
+}
+
+/// 从 YAML 文件加载 `DbLayout`（含 mode/file_graph 的完整 layout 文档）。
+fn load_layout_file(path: &std::path::Path) -> Result<holtfs::DbLayout, FsError> {
+    Config::builder()
+        .add_source(
+            File::from(path.to_path_buf())
+                .format(FileFormat::Yaml)
+                .required(true),
+        )
+        .build()
+        .and_then(config::Config::try_deserialize::<holtfs::DbLayout>)
+        .map_err(|error| {
+            invalid_configuration(format!(
+                "layout file {} is invalid: {error}",
+                path.display()
+            ))
+        })
 }
 
 fn apply_overrides(
@@ -440,8 +465,8 @@ fn parse_storage_kind(value: Option<String>) -> Result<Option<StorageKindArg>, F
         .transpose()
 }
 
-fn invalid_configuration(message: &'static str) -> FsError {
-    FsError::new(ErrorCode::InvalidInput, message).with_constraint("configuration")
+fn invalid_configuration(message: impl Into<String>) -> FsError {
+    FsError::new(ErrorCode::InvalidInput, message.into()).with_constraint("configuration")
 }
 
 #[cfg(test)]
@@ -481,6 +506,137 @@ limits:
         .expect("write YAML config");
         file.flush().expect("flush YAML config");
         file
+    }
+
+    fn layout_file() -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().expect("temporary layout file");
+        write!(
+            file,
+            r"mode: bound
+file_graph:
+  nodes:
+    table: public.workspace_files
+    columns:
+      id: id
+      workspace_id: workspace_id
+      parent_id: parent_file_id
+      name: basename
+      kind: node_kind
+      current_revision_id: current_revision_id
+      deleted_at: deleted_at
+      created_at: created_at
+      modified_at: updated_at
+  revisions:
+    table: public.workspace_revisions
+    columns:
+      id: id
+      node_id: file_id
+      base_revision_id: base_revision_id
+      storage: storage
+      content_text: content
+      content_key: object_key
+      content_hash: content_hash
+      size_bytes: size
+      mime_type: mime
+      status: commit_status
+      actor: actor
+      created_at: created_at
+  revision_metadata:
+    table: public.workspace_revision_provenance
+    columns:
+      revision_id: revision_id
+      integrity_status: integrity_status
+      content_ownership: content_ownership
+      created_at: created_at
+"
+        )
+        .expect("write layout file");
+        file.flush().expect("flush layout file");
+        file
+    }
+
+    #[test]
+    fn layout_file_env_overrides_database_layout() {
+        let layout = layout_file();
+        let environment = HashMap::from([
+            ("HOLTFS_DATABASE_URL", "postgres://localhost/holtfs"),
+            (
+                "HOLTFS_DATABASE_LAYOUT",
+                layout.path().to_str().expect("layout path"),
+            ),
+        ]);
+        let config = load_with_environment(&ConfigArgs::default(), |name| {
+            environment.get(name).map(|value| (*value).to_string())
+        })
+        .expect("layout file config");
+        assert_eq!(config.db.layout.mode, holtfs::LayoutMode::Bound);
+        let graph = config.db.layout.file_graph.as_ref().expect("file_graph");
+        assert_eq!(graph.nodes.table, "public.workspace_files");
+        assert_eq!(graph.nodes.columns.name, "basename");
+        assert_eq!(graph.revisions.columns.node_id, "file_id");
+    }
+
+    #[test]
+    fn layout_file_invalid_identifier_names_the_path() {
+        let mut file = tempfile::NamedTempFile::new().expect("temporary layout file");
+        write!(
+            file,
+            r"mode: bound
+file_graph:
+  nodes:
+    table: public.workspace_files
+    columns:
+      id: id
+      workspace_id: workspace_id
+      parent_id: parent_file_id
+      name: has space
+      kind: node_kind
+      current_revision_id: current_revision_id
+      deleted_at: deleted_at
+      created_at: created_at
+      modified_at: updated_at
+  revisions:
+    table: public.workspace_revisions
+    columns:
+      id: id
+      node_id: file_id
+      base_revision_id: base_revision_id
+      storage: storage
+      content_text: content
+      content_key: object_key
+      content_hash: content_hash
+      size_bytes: size
+      mime_type: mime
+      status: commit_status
+      actor: actor
+      created_at: created_at
+  revision_metadata:
+    table: public.workspace_revision_provenance
+    columns:
+      revision_id: revision_id
+      integrity_status: integrity_status
+      content_ownership: content_ownership
+      created_at: created_at
+"
+        )
+        .expect("write bad layout file");
+        file.flush().expect("flush bad layout file");
+        let environment = HashMap::from([
+            ("HOLTFS_DATABASE_URL", "postgres://localhost/holtfs"),
+            (
+                "HOLTFS_DATABASE_LAYOUT",
+                file.path().to_str().expect("layout path"),
+            ),
+        ]);
+        let error = load_with_environment(&ConfigArgs::default(), |name| {
+            environment.get(name).map(|value| (*value).to_string())
+        })
+        .expect_err("invalid identifier must fail");
+        assert_eq!(error.code, ErrorCode::LayoutInvalid);
+        assert_eq!(
+            error.constraint.as_deref(),
+            Some("database.layout.file_graph.nodes")
+        );
     }
 
     #[test]
