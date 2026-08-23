@@ -495,6 +495,11 @@ uint64_t uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_request_upload(uint64_t pt
 uint64_t uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_restore(uint64_t ptr, uint64_t operation_id, RustBuffer path
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_FN_METHOD_HOLTFSBRIDGE_SAVEPOINT
+#define UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_FN_METHOD_HOLTFSBRIDGE_SAVEPOINT
+uint64_t uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_savepoint(uint64_t ptr, uint64_t operation_id
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_FN_METHOD_HOLTFSBRIDGE_STAGE
 #define UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_FN_METHOD_HOLTFSBRIDGE_STAGE
 uint64_t uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_stage(uint64_t ptr, uint64_t operation_id, uint64_t ttl_nanos, RustBuffer idempotency_key
@@ -553,6 +558,11 @@ uint64_t uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_stat(uint64_t ptr, uint64_
 #ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_FN_METHOD_HOLTFSBRIDGE_UNDO
 #define UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_FN_METHOD_HOLTFSBRIDGE_UNDO
 uint64_t uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_undo(uint64_t ptr, uint64_t operation_id, RustBuffer path, RustBuffer to_revision_id
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_FN_METHOD_HOLTFSBRIDGE_UNDO_TO
+#define UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_FN_METHOD_HOLTFSBRIDGE_UNDO_TO
+uint64_t uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_undo_to(uint64_t ptr, uint64_t operation_id, RustBuffer savepoint_json, RustBuffer options
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_FN_METHOD_HOLTFSBRIDGE_WRITE
@@ -952,6 +962,12 @@ uint16_t uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_restore(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_CHECKSUM_METHOD_HOLTFSBRIDGE_SAVEPOINT
+#define UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_CHECKSUM_METHOD_HOLTFSBRIDGE_SAVEPOINT
+uint16_t uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_savepoint(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_CHECKSUM_METHOD_HOLTFSBRIDGE_STAGE
 #define UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_CHECKSUM_METHOD_HOLTFSBRIDGE_STAGE
 uint16_t uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_stage(void
@@ -1021,6 +1037,12 @@ uint16_t uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_stat(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_CHECKSUM_METHOD_HOLTFSBRIDGE_UNDO
 #define UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_CHECKSUM_METHOD_HOLTFSBRIDGE_UNDO
 uint16_t uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_undo(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_CHECKSUM_METHOD_HOLTFSBRIDGE_UNDO_TO
+#define UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_CHECKSUM_METHOD_HOLTFSBRIDGE_UNDO_TO
+uint16_t uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_undo_to(void
     
 );
 #endif
