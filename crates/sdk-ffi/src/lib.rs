@@ -176,8 +176,9 @@ impl FfiConfig {
 
     fn to_fs_config(&self) -> Result<FsConfig, FfiError> {
         let layout = match &self.database_layout {
-            Some(json) => serde_json::from_str::<DbLayout>(json)
-                .map_err(|_| FfiError::invalid_input("database layout JSON is invalid", "database_layout"))?,
+            Some(json) => serde_json::from_str::<DbLayout>(json).map_err(|_| {
+                FfiError::invalid_input("database layout JSON is invalid", "database_layout")
+            })?,
             None => DbLayout::default(),
         };
         let db = DbConfig::builder()
@@ -1740,16 +1741,12 @@ mod tests {
     fn invalid_layout_json_is_stable_error_without_echo() {
         let mut config = memory_config("postgres://localhost/holtfs".to_string());
         config.database_layout = Some("{\"mode\":\"bound\",\"surprise\":1}".to_string());
-        let error = config
-            .to_fs_config()
-            .expect_err("unknown key must fail");
+        let error = config.to_fs_config().expect_err("unknown key must fail");
         assert_eq!(error.constraint.as_deref(), Some("database_layout"));
         assert!(!error.message.contains("surprise"));
         // 布局合法但 identifier 非法：layout_invalid 与 constraint 路径穿透 FFI。
         config.database_layout = Some(bound_layout_json().replace("basename", "has space"));
-        let error = config
-            .to_fs_config()
-            .expect_err("bad identifier must fail");
+        let error = config.to_fs_config().expect_err("bad identifier must fail");
         assert_eq!(error.code, holtfs::ErrorCode::LayoutInvalid.as_str());
     }
 
