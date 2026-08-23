@@ -13,6 +13,7 @@ use holtfs_core::{
     ErrorCode, FsError,
     contract::{self, LogicalTable, UseContext},
     layout::{ValidatedLayout, ValidatedTable},
+    validate_schema_name,
 };
 use sqlx::{AnyConnection, Row as _};
 
@@ -113,6 +114,9 @@ pub async fn check_fingerprint(
     managed_schema: &str,
     expected: &str,
 ) -> Result<(), FsError> {
+    // schema 名进 SQL 无法参数化绑定，公开入口自校验（与 `crate::ensure_schema`、
+    // `PostgresAdapter::connect` 同做法）——纵深防御不因「调用方已校验」而省略。
+    validate_schema_name(managed_schema)?;
     let query = format!("SELECT value->>'sha256' AS fp FROM {managed_schema}.control WHERE key=$1");
     let row = sqlx::query(query.as_str())
         .bind(LAYOUT_FINGERPRINT_KEY)
@@ -380,10 +384,14 @@ fn evaluate_columns<C>(
 
     // 映射列：存在、类型兼容、nullability 与契约一致。
     for (logical, physical_name) in &bound.mapped {
-        let logical_column = bound
-            .logical
-            .column(logical)
-            .unwrap_or_else(|| unreachable!("binding maps unknown logical column {logical}"));
+        let Some(logical_column) = bound.logical.column(logical) else {
+            // 逻辑标签是 descriptor 常量，binding 与 descriptor 由一致性测试钉死；
+            // 真走到这里是编译期违约，报 internal 而非 panic（AGENTS.md 禁 unreachable!）。
+            return Err(FsError::new(
+                ErrorCode::Internal,
+                format!("layout binding maps unknown logical column `{logical}`"),
+            ));
+        };
         let Some(physical) = find(physical_name) else {
             return Err(violation(format!(
                 "bound table {qualified} is missing mapped column {physical_name} (logical \
@@ -548,6 +556,7 @@ pub async fn claim_layout_fingerprint(
     if !layout.is_bound() {
         return Ok(false);
     }
+    validate_schema_name(managed_schema)?;
     let value = serde_json::json!({
         "sha256": layout.fingerprint(),
         "layout_contract_version": layout.contract_version(),
