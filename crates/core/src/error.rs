@@ -48,6 +48,10 @@ pub enum ErrorCode {
     SchemaMissing,
     /// schema 契约版本低于运行时下限。
     SchemaVersionTooOld,
+    /// `DbLayout` 配置或物理标识符非法（mode/闭包完备性/identifier 文法）。
+    LayoutInvalid,
+    /// bound 表的物理形状、约束、权限或 layout fingerprint 不符合逻辑契约。
+    LayoutContractViolation,
     /// 未分类内部错误。
     Internal,
 }
@@ -74,6 +78,8 @@ impl ErrorCode {
             Self::Backend => "backend",
             Self::SchemaMissing => "schema_missing",
             Self::SchemaVersionTooOld => "schema_version_too_old",
+            Self::LayoutInvalid => "layout_invalid",
+            Self::LayoutContractViolation => "layout_contract_violation",
             Self::Internal => "internal",
         }
     }
@@ -152,6 +158,16 @@ impl ErrorCode {
             }
             Self::SchemaVersionTooOld => {
                 "the schema is older than this runtime requires; run `holtfs migrate up`"
+            }
+            Self::LayoutInvalid => {
+                "the DbLayout config is invalid; check the constraint field for the offending \
+                 path—identifiers must be valid PostgreSQL names, file_graph bindings must cover \
+                 all three tables, and bound mode requires PostgreSQL"
+            }
+            Self::LayoutContractViolation => {
+                "a bound table violates the logical contract (shape, constraints, privileges, or \
+                 layout fingerprint); run `holtfs doctor` for the exact table/column, or re-claim \
+                 the intended layout with `holtfs migrate up`"
             }
             Self::Internal => {
                 "unexpected internal error; retry once, then report with the failing operation \
@@ -341,7 +357,7 @@ mod tests {
 
     /// 新增 `ErrorCode` variant 时必须同步两处：本数组与 `docs/errors.md` 对照表。
     /// 下方两个一致性测试会拦截遗漏。
-    const ALL_CODES: [ErrorCode; 18] = [
+    const ALL_CODES: [ErrorCode; 20] = [
         ErrorCode::NotFound,
         ErrorCode::AlreadyExists,
         ErrorCode::Conflict,
@@ -359,6 +375,8 @@ mod tests {
         ErrorCode::Backend,
         ErrorCode::SchemaMissing,
         ErrorCode::SchemaVersionTooOld,
+        ErrorCode::LayoutInvalid,
+        ErrorCode::LayoutContractViolation,
         ErrorCode::Internal,
     ];
 

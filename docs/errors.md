@@ -27,6 +27,8 @@ HoltFS 的每个错误都带一个稳定的 `code`。这张表告诉你：**这�
 | `backend` | 数据库/对象存储的瞬态故障（消息已脱敏） | 系统问题（可重试） | 直接重试；持续失败用 `holtfs doctor` 体检 |
 | `schema_missing` | 数据库里还没有 HoltFS 的表 | 系统问题 | 跑 `holtfs migrate up`，或按契约自行建表 |
 | `schema_version_too_old` | 表结构版本低于当前运行时要求 | 系统问题 | 跑 `holtfs migrate up` 升级 |
+| `layout_invalid` | DbLayout 配置非法（mode/闭包缺表/identifier 不合法/SQLite 配 bound） | 你的输入 | `constraint` 指明出错配置路径；按它修正 layout YAML |
+| `layout_contract_violation` | bound 表的形状/约束/权限/fingerprint 不符合逻辑契约 | 状态冲突 | 跑 `holtfs doctor` 定位到 table/column；布局变更则携带目标配置重跑 `holtfs migrate up` 重新 claim |
 | `internal` | 未预期的内部错误（已脱敏） | 系统问题 | 重试一次；仍失败请带上操作上下文上报 |
 
 ## 给集成者的三条口诀
