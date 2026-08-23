@@ -476,11 +476,19 @@ fn check_status(
         .map(|check| check.status)
 }
 
+fn check_message<'a>(report: &'a holtfs_cli::doctor::DoctorReport, name: &str) -> &'a str {
+    report
+        .checks
+        .iter()
+        .find(|check| check.name == name)
+        .map_or("", |check| check.message.as_str())
+}
+
 const LIMITED_PASSWORD: &str = "holtfs-doctor-limited";
 
 #[tokio::test]
 #[ignore = "requires Docker; run `make test-contract`"]
-// 基线 + 4 个 sabotage 的顺序验收（同 layout_gates 的论证）。
+// 基线 + 6 个 sabotage 的顺序验收（同 layout_gates 的论证）。
 #[allow(clippy::too_many_lines)]
 async fn doctor_reports_bound_layout_checks() -> Result<()> {
     use sqlx::Connection as _;
@@ -604,6 +612,52 @@ async fn doctor_reports_bound_layout_checks() -> Result<()> {
     ensure!(
         check_status(&report, "layout_catalog") == Some(holtfs_cli::doctor::CheckStatus::Pass),
         "catalog must still pass with an allowlisted extra CHECK: {report:?}"
+    );
+
+    // ---- sabotage：丢一个映射列 → layout_catalog FAIL，且 message 定位到 table/column ----
+    // `layout_contract_violation` 的 hint 承诺「跑 doctor 拿 exact table/column」，这里钉死
+    // 那条定位信息不被 doctor 的错误包装吞掉——遗留库适配全靠它排障。
+    let case = provision_bound_case(&mut connection).await?;
+    connection
+        .execute(
+            format!(
+                "ALTER TABLE {}.workspace_revisions DROP COLUMN mime",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    let report = doctor::diagnose(&bound_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_catalog") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "dropped mapped column must fail layout_catalog: {report:?}"
+    );
+    let catalog_message = check_message(&report, "layout_catalog");
+    ensure!(
+        catalog_message.contains("workspace_revisions") && catalog_message.contains("mime"),
+        "layout_catalog must locate the offending table and column: {catalog_message}"
+    );
+
+    // ---- sabotage：删掉 layout 控制行 → layout_fingerprint FAIL 并说明未 claim ----
+    let case = provision_bound_case(&mut connection).await?;
+    connection
+        .execute(
+            format!(
+                "DELETE FROM {}.control WHERE key = '{}'",
+                case.managed_schema,
+                holtfs_schema::bound::LAYOUT_FINGERPRINT_KEY
+            )
+            .as_str(),
+        )
+        .await?;
+    let report = doctor::diagnose(&bound_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_fingerprint") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "missing control row must fail layout_fingerprint: {report:?}"
+    );
+    ensure!(
+        check_message(&report, "layout_fingerprint").contains("not claimed"),
+        "layout_fingerprint must say the layout is unclaimed: {report:?}"
     );
 
     Ok(())
