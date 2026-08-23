@@ -14,6 +14,7 @@ mod l1_p2;
 mod shell;
 mod storage;
 mod support;
+mod undo;
 
 use anyhow::{Context as _, Result};
 use testcontainers_modules::{
@@ -33,6 +34,7 @@ use crate::{
         DbKind, MINIO_PORT, POSTGRES_PORT, S3_ACCESS_KEY, S3_SECRET_KEY, StorageKind,
         create_minio_bucket, open_db, open_storage, verify_postgres_v1_upgrade,
     },
+    undo::undo_contract,
 };
 
 async fn run_case(
@@ -62,6 +64,9 @@ async fn run_case(
     l1_contract(db.adapter.clone(), storage.adapter.clone(), &label)
         .await
         .with_context(|| format!("{label}: L1 contract"))?;
+    undo_contract(db.adapter.clone(), storage.adapter.clone(), &label)
+        .await
+        .with_context(|| format!("{label}: undo contract"))?;
     shell_contract(db.adapter, storage.adapter.clone(), &label)
         .await
         .with_context(|| format!("{label}: shell contract"))?;
