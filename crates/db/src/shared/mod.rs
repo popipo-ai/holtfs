@@ -14,7 +14,6 @@ mod validation;
 pub(crate) use fingerprint::{fingerprint, replay_node_snapshot};
 pub(crate) use glob::{glob_to_like, glob_to_sqlite_glob};
 pub(crate) use sql_fragments::{
-    postgres_move_cycle_exists, postgres_restore_subtree, postgres_soft_delete_recursive,
     sqlite_move_cycle_exists, sqlite_restore_subtree, sqlite_soft_delete_recursive,
 };
 pub(crate) use tables::SchemaTables;
