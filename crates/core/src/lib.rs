@@ -14,8 +14,10 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod contract;
 pub mod error;
 pub mod fs;
+pub mod layout;
 mod lifecycle;
 pub mod ops;
 pub mod path;
@@ -26,8 +28,16 @@ pub use config::{
     DbConfig, FsConfig, Limits, RuntimeOptions, S3Config, StorageBackend, StorageConfig,
     database_dialect, validate_schema_name,
 };
+pub use contract::{
+    Bindability, ColumnUse, LAYOUT_CONTRACT_VERSION, LOGICAL_TABLES, LogicalColumn, LogicalTable,
+    UseContext, grant_manifest, table as contract_table,
+};
 pub use error::{ErrorCode, FsError};
 pub use fs::{FileContent, NodeStat, ScopedFs, WorkspaceFs, WriteOpts};
+pub use layout::{
+    DbLayout, FileGraphBinding, LayoutMode, MetadataColumns, NodeColumns, RevisionColumns,
+    TableBinding, ValidatedFileGraph, ValidatedLayout, ValidatedTable, quote_pg_ident,
+};
 pub use lifecycle::StagingSession;
 pub use path::{MAX_SEGMENT_LEN, WorkspacePath, validate_name_glob};
 pub use ports::{ByteStream, DbAdapter, ObjectInfoStream, StorageAdapter, StorageCaps};

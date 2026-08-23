@@ -291,7 +291,7 @@ pub(crate) async fn verify_postgres_v1_upgrade(postgres_url: &str) -> Result<()>
         .await
         .context("upgrade PostgreSQL fixture from v1 to the current contract")?;
     ensure!(
-        applied == [2, 3],
+        applied == [2, 3, 4],
         "unexpected PostgreSQL upgrade plan: {applied:?}"
     );
     let row = sqlx::query(&format!(
