@@ -342,7 +342,7 @@ impl PgSqlPlan {
         );
         let nodes_list_root = format!(
             "SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$1 AND {parent} IS NULL AND \
-             {deleted} IS NULL ORDER BY name"
+             {deleted} IS NULL ORDER BY {name}"
         );
         node_sql.record(
             acc,
@@ -351,7 +351,7 @@ impl PgSqlPlan {
         );
         let nodes_list_parent = format!(
             "SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$1 AND {parent}=$2 AND {deleted} IS \
-             NULL ORDER BY name"
+             NULL ORDER BY {name}"
         );
         node_sql.record(
             acc,
@@ -441,7 +441,7 @@ impl PgSqlPlan {
         );
         let nodes_find_root = format!(
             "SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$1 AND {deleted} IS NULL AND {name} \
-             LIKE $2 ESCAPE '\\' ORDER BY name,id LIMIT $3"
+             LIKE $2 ESCAPE '\\' ORDER BY {name},{id} LIMIT $3"
         );
         node_sql.record(
             acc,
@@ -456,7 +456,7 @@ impl PgSqlPlan {
              )
              SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$3 AND {deleted} IS NULL
                AND {name} LIKE $4 ESCAPE '\\' AND {id} IN (SELECT {id} FROM sub)
-               ORDER BY name,id LIMIT $5"
+               ORDER BY {name},{id} LIMIT $5"
         );
         let ws_projection = node_sql.partial_projection(acc, None, &["workspace_id"]);
         let nodes_ws_of = format!("SELECT {ws_projection} FROM {nodes_from} WHERE {id}=$1");
