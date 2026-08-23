@@ -9,17 +9,98 @@ from datetime import timedelta
 from .errors import invalid_input
 
 
+@dataclass(frozen=True, slots=True)
+class NodeColumns:
+    """Column mapping for the logical `nodes` table (all fields required)."""
+
+    id: str
+    workspace_id: str
+    parent_id: str
+    name: str
+    kind: str
+    current_revision_id: str
+    deleted_at: str
+    created_at: str
+    modified_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class RevisionColumns:
+    """Column mapping for the logical `revisions` table (all fields required)."""
+
+    id: str
+    node_id: str
+    base_revision_id: str
+    storage: str
+    content_text: str
+    content_key: str
+    content_hash: str
+    size_bytes: str
+    mime_type: str
+    status: str
+    actor: str
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class MetadataColumns:
+    """Column mapping for the logical `revision_metadata` table (all fields required)."""
+
+    revision_id: str
+    integrity_status: str
+    content_ownership: str
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class NodeTableBinding:
+    table: str
+    columns: NodeColumns
+
+
+@dataclass(frozen=True, slots=True)
+class RevisionTableBinding:
+    table: str
+    columns: RevisionColumns
+
+
+@dataclass(frozen=True, slots=True)
+class MetadataTableBinding:
+    table: str
+    columns: MetadataColumns
+
+
+@dataclass(frozen=True, slots=True)
+class FileGraphBinding:
+    """The `file_graph` relational closure: three tables bound together (ADR-0011)."""
+
+    nodes: NodeTableBinding
+    revisions: RevisionTableBinding
+    revision_metadata: MetadataTableBinding
+
+
+@dataclass(frozen=True, slots=True)
+class DatabaseLayout:
+    """DbLayout document (spec 0014); `None` on DatabaseConfig keeps managed."""
+
+    mode: str = "managed"
+    contract_version: int = 1
+    file_graph: FileGraphBinding | None = None
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class DatabaseConfig:
     url: str
     schema: str = "holtfs"
     pool_size: int = 10
+    layout: DatabaseLayout | None = None
 
     def __repr__(self) -> str:
         return (
             "DatabaseConfig("
             "url=<redacted>, "
-            f"schema={self.schema!r}, pool_size={self.pool_size!r})"
+            f"schema={self.schema!r}, pool_size={self.pool_size!r}, "
+            f"layout={'<set>' if self.layout is not None else None})"
         )
 
 
@@ -98,6 +179,7 @@ def encode_config(config: object) -> tuple[str, int]:
     database = _database_config(config.database)
     database_url = _nonempty_string(database.url, "database_url", "database URL must not be empty")
     database_schema = _string(database.schema, "database_schema")
+    layout_json = _encode_layout(database.layout)
     storage = _storage_config(config.storage)
     limits = _limits(config.limits)
     migrate = _boolean(config.migrate, "migrate")
@@ -105,6 +187,7 @@ def encode_config(config: object) -> tuple[str, int]:
         "databaseUrl": database_url,
         "databaseSchema": database_schema,
         "databasePoolSize": _positive_int(database.pool_size, "database_pool_size"),
+        "databaseLayout": layout_json,
         "storageKind": storage.kind,
         "localRoot": None,
         "s3Endpoint": None,
@@ -159,6 +242,97 @@ def encode_config(config: object) -> tuple[str, int]:
             }
         )
     return json.dumps(payload, separators=(",", ":")), limits.max_file_size
+
+
+def _encode_layout(layout: DatabaseLayout | None) -> str | None:
+    """Render the DbLayout JSON document in holtfs-core's serde shape."""
+    if layout is None:
+        return None
+    mode = layout.mode
+    if mode not in ("managed", "bound"):
+        raise invalid_input("layout mode must be managed or bound", "database_layout")
+    if mode == "bound" and layout.file_graph is None:
+        raise invalid_input(
+            "bound layout requires a complete file_graph binding", "database_layout"
+        )
+    if mode == "managed" and layout.file_graph is not None:
+        raise invalid_input(
+            "managed layout must not declare file_graph bindings", "database_layout"
+        )
+    if layout.contract_version != 1:
+        raise invalid_input("unsupported layout contract version", "database_layout")
+    document: dict[str, object] = {
+        "mode": mode,
+        "contract_version": layout.contract_version,
+    }
+    if layout.file_graph is not None:
+        graph = layout.file_graph
+        document["file_graph"] = {
+            "nodes": _table_document(graph.nodes, "nodes", _NODE_FIELDS),
+            "revisions": _table_document(graph.revisions, "revisions", _REVISION_FIELDS),
+            "revision_metadata": _table_document(
+                graph.revision_metadata, "revision_metadata", _METADATA_FIELDS
+            ),
+        }
+    return json.dumps(document, separators=(",", ":"))
+
+
+_NODE_FIELDS = (
+    "id",
+    "workspace_id",
+    "parent_id",
+    "name",
+    "kind",
+    "current_revision_id",
+    "deleted_at",
+    "created_at",
+    "modified_at",
+)
+
+_REVISION_FIELDS = (
+    "id",
+    "node_id",
+    "base_revision_id",
+    "storage",
+    "content_text",
+    "content_key",
+    "content_hash",
+    "size_bytes",
+    "mime_type",
+    "status",
+    "actor",
+    "created_at",
+)
+
+_METADATA_FIELDS = (
+    "revision_id",
+    "integrity_status",
+    "content_ownership",
+    "created_at",
+)
+
+
+def _table_document(
+    binding: object, label: str, fields: tuple[str, ...]
+) -> dict[str, object]:
+    table = getattr(binding, "table", None)
+    if not isinstance(table, str) or not table.strip():
+        raise invalid_input(
+            f"layout file_graph.{label}.table must be a non-empty string", "database_layout"
+        )
+    columns = getattr(binding, "columns", None)
+    if columns is None:
+        raise invalid_input(f"layout file_graph.{label}.columns is required", "database_layout")
+    mapped: dict[str, str] = {}
+    for field_name in fields:
+        value = getattr(columns, field_name, None)
+        if not isinstance(value, str) or not value.strip():
+            raise invalid_input(
+                f"layout file_graph.{label}.columns.{field_name} must be a non-empty string",
+                "database_layout",
+            )
+        mapped[field_name] = value
+    return {"table": table, "columns": mapped}
 
 
 def duration_nanos(value: timedelta, constraint: str) -> int:
