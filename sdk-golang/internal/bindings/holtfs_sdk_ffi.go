@@ -2160,6 +2160,11 @@ type FfiConfig struct {
 	DatabaseSchema string
 	// Database connection pool size.
 	DatabasePoolSize uint32
+	// Optional `DbLayout` document as JSON (spec 0014：managed/bound)。
+	//
+	// 跨 FFI 以 JSON 字符串传输（嵌套文档不铺平为扁平字段，保持 Rust core 的
+	// serde schema 为唯一事实源）；缺省即 canonical managed。
+	DatabaseLayout *string
 	// Storage discriminator: `memory`, `local`, or `s3`.
 	StorageKind string
 	// Local storage root when `storage_kind` is `local`.
@@ -2216,6 +2221,7 @@ func (r *FfiConfig) Destroy() {
 	FfiDestroyerString{}.Destroy(r.DatabaseUrl)
 	FfiDestroyerString{}.Destroy(r.DatabaseSchema)
 	FfiDestroyerUint32{}.Destroy(r.DatabasePoolSize)
+	FfiDestroyerOptionalString{}.Destroy(r.DatabaseLayout)
 	FfiDestroyerString{}.Destroy(r.StorageKind)
 	FfiDestroyerOptionalString{}.Destroy(r.LocalRoot)
 	FfiDestroyerOptionalString{}.Destroy(r.S3Endpoint)
@@ -2256,6 +2262,7 @@ func (c FfiConverterFfiConfig) Read(reader io.Reader) FfiConfig {
 		FfiConverterStringINSTANCE.Read(reader),
 		FfiConverterStringINSTANCE.Read(reader),
 		FfiConverterUint32INSTANCE.Read(reader),
+		FfiConverterOptionalStringINSTANCE.Read(reader),
 		FfiConverterStringINSTANCE.Read(reader),
 		FfiConverterOptionalStringINSTANCE.Read(reader),
 		FfiConverterOptionalStringINSTANCE.Read(reader),
@@ -2296,6 +2303,7 @@ func (c FfiConverterFfiConfig) Write(writer io.Writer, value FfiConfig) {
 	FfiConverterStringINSTANCE.Write(writer, value.DatabaseUrl)
 	FfiConverterStringINSTANCE.Write(writer, value.DatabaseSchema)
 	FfiConverterUint32INSTANCE.Write(writer, value.DatabasePoolSize)
+	FfiConverterOptionalStringINSTANCE.Write(writer, value.DatabaseLayout)
 	FfiConverterStringINSTANCE.Write(writer, value.StorageKind)
 	FfiConverterOptionalStringINSTANCE.Write(writer, value.LocalRoot)
 	FfiConverterOptionalStringINSTANCE.Write(writer, value.S3Endpoint)

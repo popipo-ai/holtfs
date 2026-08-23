@@ -48,6 +48,9 @@ type DatabaseConfig struct {
 	URL      string
 	Schema   string
 	PoolSize uint32
+	// Layout binds the logical contract to physical identifiers (spec 0014);
+	// nil keeps the canonical managed layout.
+	Layout *DatabaseLayout
 }
 
 func (config DatabaseConfig) String() string {
@@ -132,6 +135,17 @@ func (config Config) bindingConfig() (bindings.FfiConfig, error) {
 	if database.PoolSize == 0 {
 		database.PoolSize = defaultDatabasePool
 	}
+	var layoutJSON *string
+	if database.Layout != nil {
+		if err := database.Layout.validate(); err != nil {
+			return bindings.FfiConfig{}, err
+		}
+		encoded, err := database.Layout.marshal()
+		if err != nil {
+			return bindings.FfiConfig{}, configError("failed to encode database layout", "database_layout")
+		}
+		layoutJSON = &encoded
+	}
 	inlineThreshold := config.InlineThreshold
 	if inlineThreshold == 0 {
 		inlineThreshold = defaultInlineThreshold
@@ -166,6 +180,7 @@ func (config Config) bindingConfig() (bindings.FfiConfig, error) {
 		DatabaseUrl:           database.URL,
 		DatabaseSchema:        database.Schema,
 		DatabasePoolSize:      database.PoolSize,
+		DatabaseLayout:        layoutJSON,
 		StorageKind:           string(storageKind),
 		S3PathStyle:           true,
 		S3Prefix:              "",
