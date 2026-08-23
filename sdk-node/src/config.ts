@@ -4,6 +4,65 @@ export interface DatabaseConfig {
   readonly url: string;
   readonly schema?: string;
   readonly poolSize?: number;
+  /** DbLayout binding (spec 0014); absent keeps the canonical managed layout. */
+  readonly layout?: DatabaseLayout;
+}
+
+/** Column mapping for the logical `nodes` table (all fields required). */
+export interface NodeColumns {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly parentId: string;
+  readonly name: string;
+  readonly kind: string;
+  readonly currentRevisionId: string;
+  readonly deletedAt: string;
+  readonly createdAt: string;
+  readonly modifiedAt: string;
+}
+
+/** Column mapping for the logical `revisions` table (all fields required). */
+export interface RevisionColumns {
+  readonly id: string;
+  readonly nodeId: string;
+  readonly baseRevisionId: string;
+  readonly storage: string;
+  readonly contentText: string;
+  readonly contentKey: string;
+  readonly contentHash: string;
+  readonly sizeBytes: string;
+  readonly mimeType: string;
+  readonly status: string;
+  readonly actor: string;
+  readonly createdAt: string;
+}
+
+/** Column mapping for the logical `revision_metadata` table (all fields required). */
+export interface MetadataColumns {
+  readonly revisionId: string;
+  readonly integrityStatus: string;
+  readonly contentOwnership: string;
+  readonly createdAt: string;
+}
+
+/** One physical table binding: qualified `schema.table` + full column mapping. */
+export interface TableBinding<C> {
+  readonly table: string;
+  readonly columns: C;
+}
+
+/** The `file_graph` relational closure: three tables bound together (ADR-0011). */
+export interface FileGraphBinding {
+  readonly nodes: TableBinding<NodeColumns>;
+  readonly revisions: TableBinding<RevisionColumns>;
+  readonly revisionMetadata: TableBinding<MetadataColumns>;
+}
+
+/** DbLayout document; `mode` defaults to `managed`, `contractVersion` to 1. */
+export interface DatabaseLayout {
+  readonly mode?: "managed" | "bound";
+  readonly contractVersion?: number;
+  readonly fileGraph?: FileGraphBinding;
 }
 
 export type StorageConfig =
@@ -49,6 +108,7 @@ interface NativeConfig {
   databaseUrl: string;
   databaseSchema: string;
   databasePoolSize: number;
+  databaseLayout: string | null;
   storageKind: string;
   localRoot: string | null;
   s3Endpoint: string | null;
@@ -106,6 +166,7 @@ export function encodeConfig(config: Config): { readonly json: string; readonly 
     throw invalidInput("database URL must not be empty", "database_url");
   }
   optionalString(database.schema, "database_schema");
+  const layoutJson = encodeLayout(database.layout);
   if (config.storage !== undefined && (typeof config.storage !== "object" || config.storage === null)) {
     throw invalidInput("storage configuration must be an object", "storage");
   }
@@ -118,6 +179,7 @@ export function encodeConfig(config: Config): { readonly json: string; readonly 
     databaseUrl: database.url,
     databaseSchema: database.schema ?? DEFAULTS.schema,
     databasePoolSize: positiveInteger(database.poolSize ?? DEFAULTS.databasePoolSize, "database_pool_size"),
+    databaseLayout: layoutJson,
     storageKind: storage.kind ?? "memory",
     localRoot: null,
     s3Endpoint: null,
@@ -179,6 +241,106 @@ export function encodeConfig(config: Config): { readonly json: string; readonly 
   }
   optionalBoolean(config.migrate, "migrate");
   return { json: JSON.stringify(native), maxFileSize: native.maxFileSize };
+}
+
+/** Render the DbLayout JSON document in holtfs-core's serde shape. */
+function encodeLayout(layout: DatabaseLayout | undefined): string | null {
+  if (layout === undefined || layout === null) {
+    return null;
+  }
+  if (typeof layout !== "object") {
+    throw invalidInput("database layout must be an object", "database_layout");
+  }
+  const mode = layout.mode ?? "managed";
+  if (mode !== "managed" && mode !== "bound") {
+    throw invalidInput("layout mode must be managed or bound", "database_layout");
+  }
+  if (mode === "bound" && layout.fileGraph === undefined) {
+    throw invalidInput("bound layout requires a complete file_graph binding", "database_layout");
+  }
+  if (mode === "managed" && layout.fileGraph !== undefined) {
+    throw invalidInput("managed layout must not declare file_graph bindings", "database_layout");
+  }
+  if (layout.contractVersion !== undefined && layout.contractVersion !== 1) {
+    throw invalidInput("unsupported layout contract version", "database_layout");
+  }
+  const document: Record<string, unknown> = {
+    mode,
+    contract_version: layout.contractVersion ?? 1,
+  };
+  if (layout.fileGraph !== undefined) {
+    const graph = layout.fileGraph;
+    document.file_graph = {
+      nodes: {
+        table: requiredTable(graph.nodes, "nodes"),
+        columns: requiredColumns(graph.nodes, "nodes", [
+          ["id", "id"],
+          ["workspace_id", "workspaceId"],
+          ["parent_id", "parentId"],
+          ["name", "name"],
+          ["kind", "kind"],
+          ["current_revision_id", "currentRevisionId"],
+          ["deleted_at", "deletedAt"],
+          ["created_at", "createdAt"],
+          ["modified_at", "modifiedAt"],
+        ]),
+      },
+      revisions: {
+        table: requiredTable(graph.revisions, "revisions"),
+        columns: requiredColumns(graph.revisions, "revisions", [
+          ["id", "id"],
+          ["node_id", "nodeId"],
+          ["base_revision_id", "baseRevisionId"],
+          ["storage", "storage"],
+          ["content_text", "contentText"],
+          ["content_key", "contentKey"],
+          ["content_hash", "contentHash"],
+          ["size_bytes", "sizeBytes"],
+          ["mime_type", "mimeType"],
+          ["status", "status"],
+          ["actor", "actor"],
+          ["created_at", "createdAt"],
+        ]),
+      },
+      revision_metadata: {
+        table: requiredTable(graph.revisionMetadata, "revision_metadata"),
+        columns: requiredColumns(graph.revisionMetadata, "revision_metadata", [
+          ["revision_id", "revisionId"],
+          ["integrity_status", "integrityStatus"],
+          ["content_ownership", "contentOwnership"],
+          ["created_at", "createdAt"],
+        ]),
+      },
+    };
+  }
+  return JSON.stringify(document);
+}
+
+function requiredTable<C>(binding: TableBinding<C> | undefined, label: string): string {
+  if (binding === undefined || typeof binding.table !== "string" || binding.table.trim() === "") {
+    throw invalidInput(`layout file_graph.${label}.table must be a non-empty string`, "database_layout");
+  }
+  return binding.table;
+}
+
+function requiredColumns<C>(
+  binding: TableBinding<C> | undefined,
+  label: string,
+  entries: ReadonlyArray<readonly [string, string]>,
+): Record<string, string> {
+  if (binding === undefined || binding.columns === undefined || binding.columns === null) {
+    throw invalidInput(`layout file_graph.${label}.columns is required`, "database_layout");
+  }
+  const source = binding.columns as unknown as Record<string, unknown>;
+  const out: Record<string, string> = {};
+  for (const [serdeKey, tsKey] of entries) {
+    const value = source[tsKey];
+    if (typeof value !== "string" || value.trim() === "") {
+      throw invalidInput(`layout file_graph.${label}.columns.${tsKey} must be a non-empty string`, "database_layout");
+    }
+    out[serdeKey] = value;
+  }
+  return out;
 }
 
 export function millisecondsToNanos(value: number, constraint: string): number {
