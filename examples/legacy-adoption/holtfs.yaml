@@ -1,0 +1,51 @@
+# holtfs.yaml —— legacy-adoption 示例的 bound layout 配置。
+# 配合 examples/legacy-adoption/README.md 使用；数据库地址按 compose.yaml 的 55432 端口。
+
+db:
+  url: postgres://holtfs_runtime:holtfs-runtime@127.0.0.1:55432/postgres
+  schema: holtfs
+  pool_size: 4
+  layout:
+    mode: bound
+    contract_version: 1
+    file_graph:
+      nodes:
+        table: legacy.files
+        columns:
+          id: id
+          workspace_id: workspace_id
+          parent_id: parent_file_id
+          name: basename
+          kind: node_kind
+          current_revision_id: current_version_id
+          deleted_at: deleted_at
+          created_at: created_at
+          modified_at: updated_at
+      revisions:
+        table: legacy.file_versions
+        columns:
+          id: id
+          node_id: file_id
+          base_revision_id: base_version_id
+          storage: storage
+          content_text: content
+          content_key: object_key
+          content_hash: content_hash
+          size_bytes: size
+          mime_type: mime
+          status: commit_status
+          actor: actor
+          created_at: created_at
+      revision_metadata:
+        table: legacy.file_version_provenance
+        columns:
+          revision_id: revision_id
+          integrity_status: integrity_status
+          content_ownership: content_ownership
+          created_at: created_at
+
+storage:
+  backend:
+    kind: memory
+
+inline_threshold: 4096
