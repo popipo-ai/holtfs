@@ -1737,7 +1737,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_layout_json_is_stable_error_without_echo() -> Result<(), Box<dyn std::error::Error>> {
+    fn invalid_layout_json_is_stable_error_without_echo() {
         let mut config = memory_config("postgres://localhost/holtfs".to_string());
         config.database_layout = Some("{\"mode\":\"bound\",\"surprise\":1}".to_string());
         let error = config
@@ -1751,7 +1751,6 @@ mod tests {
             .to_fs_config()
             .expect_err("bad identifier must fail");
         assert_eq!(error.code, holtfs::ErrorCode::LayoutInvalid.as_str());
-        Ok(())
     }
 
     #[test]
