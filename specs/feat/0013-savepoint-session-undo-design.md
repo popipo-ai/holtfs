@@ -93,7 +93,9 @@ staging（事前评审）与 savepoint-undo（事后回滚）是 HoltFS **并立
 - **staging**：提交前不可见——适用于评审流、沙箱回写（sandbox writeback）；
 - **undo**：生效后可倒回——适用于直写流（含 shell 直通，agent「写了马上读回」的原生工作方式）。
 
-宿主按产品形态自由选择：单用其一、按操作混用（默认直写 + 敏感操作评审）、或全量叠加（直写兜底 + 评审拦截敏感面）——实现上两种模式完整支持、互不排他。HoltFS 不替宿主做偏好预设；文档只如实写明各自覆盖的相位（事前/事后）与代价（staging 需全程走 session 且暂存内容读不回；undo 需处理冲突报告），评审漏网时 undo 也是 staging 流的兜底。
+宿主按产品形态自由选择：单用其一、按操作混用（默认直写 + 敏感操作评审）、或全量叠加（直写兜底 + 评审拦截敏感面）——实现上两种模式完整支持、互不排他。HoltFS 不替宿主做偏好预设；文档只如实写明各自覆盖的相位（事前/事后）与代价（staging 需全程走 session；undo 需处理冲突报告），评审漏网时 undo 也是 staging 流的兜底。
+
+**staging 的可见性细化（2026-08-23 决策）**：「提交前不可见」指**跨 session** 不可见，这一点不变。同 session 的 read-your-writes（session view：staged 内容在同 session 内可读、可列）已决策由 HoltFS 提供，设计随 P6 integration API spec 序列落地；落地前，「暂存内容读不回」仍是现状代价，直写 + undo 是「写了马上读回」工作方式的可用路径。session view 只影响同 session 视角，不改变 staging 对其他会话的不可见性与 commit 原子性。
 
 ## 4. 验证要点（verification-plan 另出）
 
