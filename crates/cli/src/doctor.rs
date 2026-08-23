@@ -8,8 +8,8 @@ use std::{
 
 use bytes::Bytes;
 use holtfs::{
-    Actor, Dialect, ErrorCode, FsConfig, FsError, StorageAdapter, ValidatedLayout,
-    database_dialect, open, quote_pg_ident,
+    Actor, Dialect, ErrorCode, FsConfig, FsError, StorageAdapter, ValidatedFileGraph,
+    ValidatedLayout, database_dialect, open, quote_pg_ident,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -464,7 +464,7 @@ async fn check_bound_layout(
             "layout_fingerprint",
             "layout fingerprint matches the claimed control row",
         )),
-        Err(error) => checks.push(failure("layout_fingerprint", "bound layout", &error)),
+        Err(error) => checks.push(layout_failure("layout_fingerprint", &error)),
     }
 
     // 2. catalog（relkind/RLS/trigger/rule/约束/列形状/extra-column）。
@@ -473,14 +473,17 @@ async fn check_bound_layout(
             "layout_catalog",
             "bound tables match the logical contract shape",
         )),
-        Err(error) => checks.push(failure("layout_catalog", "bound layout", &error)),
+        Err(error) => checks.push(layout_failure("layout_catalog", &error)),
     }
 
     // 3. privileges（superuser/owner/表级授权/未映射列权限/manifest 缺口）+ provenance。
     match holtfs_schema::bound::bound_privileges_status(connection, layout).await {
+        // 措辞与门禁实际强度对齐：manifest 权限齐全 + 未映射列零权限。映射列上的
+        // 多余权限不构成失败（9000 D-006），故不宣称「恰好持有」。
         Ok(()) => checks.push(pass(
             "layout_privileges",
-            "runtime role holds exactly the per-column manifest privileges",
+            "runtime role holds every per-column manifest privilege and no access to unmapped \
+             columns",
         )),
         Err(error) => {
             let mut message = format!("privilege gate failed: {}", error.message);
@@ -600,7 +603,7 @@ async fn check_layout_constraints(
                     && def.contains(&graph.nodes().columns().parent_id)
                     && def.contains(&graph.nodes().columns().name)
                     && def.contains("NULLS NOT DISTINCT")
-                    && def.contains("deleted_at")
+                    && def.contains(&graph.nodes().columns().deleted_at)
             })
         });
     if !uniq_found {
@@ -648,20 +651,9 @@ async fn check_layout_constraints(
     }
 
     // ---- 契约 CHECK 按定义 token（pg_get_constraintdef） ----
-    let check_expectations = [
-        (
-            &nodes,
-            // PG 规范化渲染：NOT LIKE → !~~；IN (…) → = ANY (ARRAY[…])。
-            vec!["length(basename)", "!~~", "node_kind", "x01-"],
-        ),
-        (
-            &revisions,
-            vec!["storage", "size", "commit_status", "content IS NOT NULL"],
-        ),
-        (&metadata, vec!["integrity_status", "content_ownership"]),
-    ];
-    for (table, tokens) in check_expectations {
-        match check_tokens_present(connection, table, &tokens).await {
+    for (table, tokens) in contract_check_tokens(graph) {
+        let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        match check_tokens_present(connection, &table, &tokens).await {
             Ok(missing) if !missing.is_empty() => {
                 problems.push(format!(
                     "{table}: contract CHECK definitions missing token(s): {}",
@@ -686,6 +678,44 @@ async fn check_layout_constraints(
             message: format!("constraint verification failed: {}", problems.join("; ")),
         });
     }
+}
+
+/// 契约 CHECK 的期望 token，按 `(qualified table, tokens)` 给出。
+///
+/// token 全部由 layout 映射生成（与 sibling 唯一索引检查同源）：写死 fixture 的物理列名
+/// 会让任何不用 fixture 命名的 bound layout 在此误报 FAIL，与「按定义不按名」的设计相悖。
+/// `!~~` 与 `x01-` 是 PG 对 `NOT LIKE` 与控制字符类的规范化渲染，与列名无关，保持字面量。
+fn contract_check_tokens(graph: &ValidatedFileGraph) -> [(String, Vec<String>); 3] {
+    let nodes = graph.nodes().columns();
+    let revisions = graph.revisions().columns();
+    let metadata = graph.revision_metadata().columns();
+    [
+        (
+            graph.nodes().qualified_ref(),
+            vec![
+                format!("length({})", nodes.name),
+                "!~~".to_string(),
+                nodes.kind.clone(),
+                "x01-".to_string(),
+            ],
+        ),
+        (
+            graph.revisions().qualified_ref(),
+            vec![
+                revisions.storage.clone(),
+                revisions.size_bytes.clone(),
+                revisions.status.clone(),
+                format!("{} IS NOT NULL", revisions.content_text),
+            ],
+        ),
+        (
+            graph.revision_metadata().qualified_ref(),
+            vec![
+                metadata.integrity_status.clone(),
+                metadata.content_ownership.clone(),
+            ],
+        ),
+    ]
 }
 
 async fn pk_covers(
@@ -747,6 +777,9 @@ async fn check_tokens_present(
     let defs: Vec<String> = rows
         .iter()
         .filter_map(|row| row.try_get::<String, _>("def").ok())
+        // token 由未加引号的物理列名构造，而 PG 对需转义的 identifier 渲染成 `"col"`；
+        // 去掉引号让两侧同形，否则 `length("base-name")` 匹配不到 `length(base-name)`。
+        .map(|def| def.replace('"', ""))
         .collect();
     Ok(tokens
         .iter()
@@ -1156,6 +1189,19 @@ fn failure(name: &'static str, stage: &str, error: &FsError) -> DoctorCheck {
     }
 }
 
+/// bound layout 门禁失败：在 `failure` 之上保留 `error.message`。
+///
+/// message 定位到具体 table/column，且只含宿主自己在 layout 里配置的 identifier。
+/// `layout_contract_violation` 的 hint 明文让运维「跑 doctor 拿 exact table/column」，
+/// 丢掉它会让遗留库适配失去唯一排障入口；`layout_privileges` 分支一直是这个做法。
+fn layout_failure(name: &'static str, error: &FsError) -> DoctorCheck {
+    let mut check = failure(name, "bound layout", error);
+    if !error.message.is_empty() {
+        check.message = format!("{}: {}", check.message, error.message);
+    }
+    check
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1172,5 +1218,94 @@ mod tests {
         let check = postgres_version_result(140_012);
         assert_eq!(check.status, CheckStatus::Fail);
         assert!(check.message.contains("required version 15"));
+    }
+
+    /// CHECK 探针必须跟随 layout 映射，而不是任何一份 fixture 的命名。这里的物理列名
+    /// 与 `holtfs_schema::fixture` 全不相同，故写死 fixture 列名的实现会在此失败。
+    #[test]
+    fn contract_check_tokens_follow_the_layout_mapping() {
+        let layout: holtfs::DbLayout = serde_json::from_str(
+            r#"{
+              "mode": "bound",
+              "file_graph": {
+                "nodes": {
+                  "table": "legacy.tree_entry",
+                  "columns": {
+                    "id": "entry_id", "workspace_id": "tenant", "parent_id": "folder",
+                    "name": "label", "kind": "entry_type", "current_revision_id": "head_rev",
+                    "deleted_at": "trashed_at", "created_at": "born_at", "modified_at": "touched_at"
+                  }
+                },
+                "revisions": {
+                  "table": "legacy.tree_blob",
+                  "columns": {
+                    "id": "blob_id", "node_id": "entry_ref", "base_revision_id": "parent_blob",
+                    "storage": "store_kind", "content_text": "inline_body",
+                    "content_key": "remote_key", "content_hash": "digest",
+                    "size_bytes": "byte_count", "mime_type": "media_type",
+                    "status": "blob_state", "actor": "author", "created_at": "born_at"
+                  }
+                },
+                "revision_metadata": {
+                  "table": "legacy.tree_blob_audit",
+                  "columns": {
+                    "revision_id": "blob_ref", "integrity_status": "verify_state",
+                    "content_ownership": "owned_by_us", "created_at": "born_at"
+                  }
+                }
+              }
+            }"#,
+        )
+        .expect("valid bound layout");
+        let validated = layout
+            .validate(Dialect::Postgres)
+            .expect("layout must validate");
+        let graph = validated.file_graph().expect("bound graph");
+        let tokens = contract_check_tokens(graph);
+
+        let (nodes_table, nodes_tokens) = &tokens[0];
+        assert!(nodes_table.contains("tree_entry"), "{nodes_table}");
+        assert!(
+            nodes_tokens.contains(&"length(label)".to_string()),
+            "{nodes_tokens:?}"
+        );
+        assert!(
+            nodes_tokens.contains(&"entry_type".to_string()),
+            "{nodes_tokens:?}"
+        );
+
+        let (_, revision_tokens) = &tokens[1];
+        assert!(
+            revision_tokens.contains(&"inline_body IS NOT NULL".to_string()),
+            "{revision_tokens:?}"
+        );
+        assert!(
+            revision_tokens.contains(&"byte_count".to_string()),
+            "{revision_tokens:?}"
+        );
+        assert!(
+            revision_tokens.contains(&"blob_state".to_string()),
+            "{revision_tokens:?}"
+        );
+
+        let (_, metadata_tokens) = &tokens[2];
+        assert!(
+            metadata_tokens.contains(&"verify_state".to_string()),
+            "{metadata_tokens:?}"
+        );
+
+        // 任何 fixture 专有的物理列名都不得出现在 token 里。
+        let flat = format!("{tokens:?}");
+        for fixture_only in [
+            "basename",
+            "node_kind",
+            "commit_status",
+            "content IS NOT NULL",
+        ] {
+            assert!(
+                !flat.contains(fixture_only),
+                "fixture naming leaked: {flat}"
+            );
+        }
     }
 }
