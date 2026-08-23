@@ -126,9 +126,10 @@ error-redaction-lint:
 		echo 'raw driver error types outside mapper modules:' >&2; echo "$$bad" >&2; exit 1; \
 	fi
 	@# 裸错误插值（{e}/{error}/{err}/{source}/{msg}）进 FsError 只允许在豁免文件内
+	@# tr 先把文件折成单行：rustfmt 常把 format!( 与格式串拆到两行，逐行正则会漏掉它们
 	@bad=""; \
 	for f in $$(grep -rl 'FsError::new(' crates/*/src --include='*.rs'); do \
-		if grep -qE 'format!\("[^"]*\{(e|error|err|source|msg)\}' "$$f"; then \
+		if tr '\n' ' ' < "$$f" | grep -qE 'format!\( *"[^"]*\{(e|error|err|source|msg)\}'; then \
 			skip=0; \
 			for allowed in $(REDACTION_LINT_ALLOW); do \
 				if [ "$$f" = "$$allowed" ]; then skip=1; fi; \

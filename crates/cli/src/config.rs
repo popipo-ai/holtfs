@@ -281,9 +281,12 @@ fn load_layout_file(path: &std::path::Path) -> Result<holtfs::DbLayout, FsError>
         )
         .build()
         .and_then(config::Config::try_deserialize::<holtfs::DbLayout>)
-        .map_err(|error| {
+        .map_err(|_| {
+            // 与主配置路径同规：不插值反序列化错误原文，它会回显宿主的表名/列名
+            // （0012 G2 error-redaction-lint）。定位信息给到文件路径为止。
             invalid_configuration(format!(
-                "layout file {} is invalid: {error}",
+                "layout file {} is invalid: check mode, contract_version, and the file_graph \
+                 bindings",
                 path.display()
             ))
         })
@@ -637,6 +640,47 @@ file_graph:
             error.constraint.as_deref(),
             Some("database.layout.file_graph.nodes")
         );
+    }
+
+    /// 反序列化失败只暴露文件路径：serde/config 的错误原文会回显宿主的表名与列名，
+    /// 与主配置路径同规（0012 G2）。这里钉死 redaction 本身，而不只是「报了错」。
+    #[test]
+    fn layout_file_deserialization_error_does_not_echo_the_document() {
+        let mut file = tempfile::NamedTempFile::new().expect("temporary layout file");
+        write!(
+            file,
+            r"mode: bound
+file_graph:
+  nodes:
+    table: host_private.secret_files
+    columns:
+      id: host_secret_id
+"
+        )
+        .expect("write incomplete layout file");
+        file.flush().expect("flush incomplete layout file");
+        let error = load_layout_file(file.path()).expect_err("incomplete layout must fail");
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        assert_eq!(error.constraint.as_deref(), Some("configuration"));
+        assert!(
+            error
+                .message
+                .contains(file.path().to_str().expect("layout path")),
+            "error must name the offending file: {}",
+            error.message
+        );
+        for echoed in [
+            "host_private",
+            "secret_files",
+            "host_secret_id",
+            "missing field",
+        ] {
+            assert!(
+                !error.message.contains(echoed),
+                "layout document echoed into the error: {}",
+                error.message
+            );
+        }
     }
 
     #[test]
