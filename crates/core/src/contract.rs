@@ -169,12 +169,13 @@ const NODES_COLUMNS: &[LogicalColumn] = &[
         true,
         ColumnUse::new(true, false, true)
     ),
+    // created_at 由 DB default 填充（INSERT 列清单不含它）。
     col!(
         "created_at",
         TIMESTAMPTZ,
         "TEXT",
         false,
-        ColumnUse::SELECT_INSERT
+        ColumnUse::SELECT_ONLY
     ),
     col!(
         "modified_at",
@@ -241,13 +242,13 @@ const REVISION_METADATA_COLUMNS: &[LogicalColumn] = &[
         false,
         ColumnUse::SELECT_INSERT
     ),
-    // append-only provenance；created_at 由 DB default 填充。
+    // append-only provenance；created_at 由 DB default 填充，任何语句不读不写。
     col!(
         "created_at",
         TIMESTAMPTZ,
         "TEXT",
         false,
-        ColumnUse::SELECT_ONLY
+        ColumnUse::new(false, false, false)
     ),
 ];
 
@@ -285,27 +286,52 @@ const OP_LOG_COLUMNS: &[LogicalColumn] = &[
         ColumnUse::SELECT_INSERT
     ),
     col!("detail", JSONB, "TEXT", false, ColumnUse::SELECT_INSERT),
-    // append-only（契约 §3.4）；created_at 由 DB default 填充。
+    // append-only（契约 §3.4）；created_at 在 INSERT 列清单中（VALUES now()）。
     col!(
         "created_at",
         TIMESTAMPTZ,
         "TEXT",
         false,
-        ColumnUse::SELECT_ONLY
+        ColumnUse::SELECT_INSERT
     ),
 ];
 
 const WORKSPACES_COLUMNS: &[LogicalColumn] = &[
-    col!("id", UUID, "TEXT", false, ColumnUse::SELECT_INSERT),
-    col!("owner_id", TEXT, "TEXT", true, ColumnUse::SELECT_INSERT),
-    col!("name", TEXT, "TEXT", true, ColumnUse::SELECT_INSERT),
-    col!("metadata", JSONB, "TEXT", false, ColumnUse::SELECT_INSERT),
+    // 便利表：v1 无任何 runtime 语句触达（db crate 零查询）。
+    col!(
+        "id",
+        UUID,
+        "TEXT",
+        false,
+        ColumnUse::new(false, false, false)
+    ),
+    col!(
+        "owner_id",
+        TEXT,
+        "TEXT",
+        true,
+        ColumnUse::new(false, false, false)
+    ),
+    col!(
+        "name",
+        TEXT,
+        "TEXT",
+        true,
+        ColumnUse::new(false, false, false)
+    ),
+    col!(
+        "metadata",
+        JSONB,
+        "TEXT",
+        false,
+        ColumnUse::new(false, false, false)
+    ),
     col!(
         "created_at",
         TIMESTAMPTZ,
         "TEXT",
         false,
-        ColumnUse::SELECT_ONLY
+        ColumnUse::new(false, false, false)
     ),
 ];
 
@@ -334,7 +360,14 @@ const STAGING_SESSIONS_COLUMNS: &[LogicalColumn] = &[
         false,
         ColumnUse::SELECT_INSERT
     ),
-    col!("expires_at", TIMESTAMPTZ, "TEXT", false, ColumnUse::ALL),
+    // expires_at 只读（WHERE/SELECT）+ 插入；无 UPDATE SET。
+    col!(
+        "expires_at",
+        TIMESTAMPTZ,
+        "TEXT",
+        false,
+        ColumnUse::SELECT_INSERT
+    ),
     col!(
         "result",
         JSONB,
@@ -436,7 +469,14 @@ const UPLOAD_REQUESTS_COLUMNS: &[LogicalColumn] = &[
         false,
         ColumnUse::SELECT_INSERT
     ),
-    col!("expires_at", TIMESTAMPTZ, "TEXT", false, ColumnUse::ALL),
+    // expires_at 只读 + 插入；created_at 由 DB default 填充（INSERT 清单不含它）。
+    col!(
+        "expires_at",
+        TIMESTAMPTZ,
+        "TEXT",
+        false,
+        ColumnUse::SELECT_INSERT
+    ),
     col!(
         "result",
         JSONB,
@@ -449,7 +489,7 @@ const UPLOAD_REQUESTS_COLUMNS: &[LogicalColumn] = &[
         TIMESTAMPTZ,
         "TEXT",
         false,
-        ColumnUse::SELECT_INSERT
+        ColumnUse::SELECT_ONLY
     ),
     col!(
         "finalized_at",
@@ -477,12 +517,13 @@ const OBJECT_LEASES_COLUMNS: &[LogicalColumn] = &[
         false,
         ColumnUse::SELECT_INSERT
     ),
+    // created_at 在 INSERT 列清单中（由 adapter 显式绑定）。
     col!(
         "created_at",
         TIMESTAMPTZ,
         "TEXT",
         false,
-        ColumnUse::SELECT_ONLY
+        ColumnUse::SELECT_INSERT
     ),
 ];
 
@@ -697,7 +738,6 @@ mod tests {
                     t.name,
                     c.name
                 );
-                assert!(c.usage.select, "{}.{} 不可 SELECT 无意义", t.name, c.name);
             }
         }
     }

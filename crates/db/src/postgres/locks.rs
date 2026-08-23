@@ -1,17 +1,21 @@
 //! PostgreSQL advisory locks and tree validation helpers.
+//!
+//! SQL 一律从 [`PgSqlPlan`] 取——锁与校验查询引用 nodes 的**列**（而不只表名），
+//! bound 布局下必须是编译期渲染的物理标识符。
 
 use holtfs_core::{ErrorCode, FsError, NodeKind};
 use sqlx::Row as _;
 use uuid::Uuid;
 
-use crate::{error::map_db_err, shared::postgres_move_cycle_exists};
+use super::plan::PgSqlPlan;
+use crate::error::map_db_err;
 
 pub(crate) async fn pg_ws_of(
     conn: &mut sqlx::postgres::PgConnection,
-    nodes: &str,
+    sql: &PgSqlPlan,
     node: Uuid,
 ) -> Result<Uuid, FsError> {
-    let row = sqlx::query(&format!("SELECT workspace_id FROM {nodes} WHERE id=$1"))
+    let row = sqlx::query(&sql.nodes_ws_of)
         .bind(node)
         .fetch_optional(&mut *conn)
         .await
@@ -57,21 +61,18 @@ pub(crate) async fn lock_postgres_workspace_tree(
 
 pub(crate) async fn validate_postgres_parent(
     conn: &mut sqlx::postgres::PgConnection,
-    nodes: &str,
+    sql: &PgSqlPlan,
     workspace_id: Uuid,
     parent_id: Option<Uuid>,
 ) -> Result<(), FsError> {
     let Some(parent_id) = parent_id else {
         return Ok(());
     };
-    let row = sqlx::query(&format!(
-        "SELECT workspace_id, kind FROM {nodes}
-          WHERE id=$1 AND deleted_at IS NULL FOR UPDATE"
-    ))
-    .bind(parent_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| map_db_err("validate parent", &e))?;
+    let row = sqlx::query(&sql.nodes_parent_for_update)
+        .bind(parent_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| map_db_err("validate parent", &e))?;
     let Some(row) = row else {
         return Err(FsError::not_found(format!("parent node {parent_id}")));
     };
@@ -98,20 +99,18 @@ pub(crate) async fn validate_postgres_parent(
 
 pub(crate) async fn enforce_postgres_node_limit(
     conn: &mut sqlx::postgres::PgConnection,
-    nodes: &str,
+    sql: &PgSqlPlan,
     workspace_id: Uuid,
     limit: Option<std::num::NonZeroU64>,
 ) -> Result<(), FsError> {
     let Some(limit) = limit else {
         return Ok(());
     };
-    let count: i64 = sqlx::query_scalar(&format!(
-        "SELECT COUNT(*) FROM {nodes} WHERE workspace_id=$1"
-    ))
-    .bind(workspace_id)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(|error| map_db_err("count workspace nodes", &error))?;
+    let count: i64 = sqlx::query_scalar(&sql.nodes_count_ws)
+        .bind(workspace_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|error| map_db_err("count workspace nodes", &error))?;
     let count = u64::try_from(count).map_err(|_| {
         FsError::new(
             ErrorCode::Internal,
@@ -133,16 +132,16 @@ pub(crate) async fn enforce_postgres_node_limit(
 
 pub(crate) async fn validate_postgres_move_target(
     conn: &mut sqlx::postgres::PgConnection,
-    nodes: &str,
+    sql: &PgSqlPlan,
     workspace_id: Uuid,
     node_id: Uuid,
     parent_id: Option<Uuid>,
 ) -> Result<(), FsError> {
-    validate_postgres_parent(conn, nodes, workspace_id, parent_id).await?;
+    validate_postgres_parent(conn, sql, workspace_id, parent_id).await?;
     let Some(parent_id) = parent_id else {
         return Ok(());
     };
-    let is_descendant: bool = sqlx::query_scalar(&postgres_move_cycle_exists(nodes))
+    let is_descendant: bool = sqlx::query_scalar(&sql.nodes_move_cycle_exists)
         .bind(node_id)
         .bind(parent_id)
         .fetch_one(&mut *conn)
