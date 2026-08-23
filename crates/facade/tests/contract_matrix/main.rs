@@ -70,7 +70,7 @@ async fn run_case(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker; run `make test-contract`"]
-async fn all_six_adapter_combinations() -> Result<()> {
+async fn all_nine_adapter_combinations() -> Result<()> {
     let postgres = Postgres::default()
         .with_tag("17.6-alpine")
         .start()
@@ -105,7 +105,7 @@ async fn all_six_adapter_combinations() -> Result<()> {
     let minio_endpoint = format!("http://{minio_host}:{minio_port}");
     create_minio_bucket(&minio_endpoint).await?;
 
-    for db_kind in [DbKind::Sqlite, DbKind::Postgres] {
+    for db_kind in [DbKind::Sqlite, DbKind::Postgres, DbKind::PostgresBound] {
         for storage_kind in [StorageKind::Memory, StorageKind::Local, StorageKind::S3] {
             run_case(db_kind, storage_kind, &postgres_url, &minio_endpoint).await?;
         }
