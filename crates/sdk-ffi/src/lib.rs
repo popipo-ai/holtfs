@@ -23,9 +23,9 @@ use std::{
 use bytes::Bytes;
 use dashmap::{DashMap, mapref::entry::Entry};
 use holtfs::{
-    Actor, AdoptMode, DbConfig, ErrorCode, FsConfig, FsError, GcOptions, Limits, NodeStat,
-    S3Config, Shell, StagingSession, StorageBackend, StorageConfig, WorkspaceFs, WorkspacePath,
-    WriteOpts,
+    Actor, AdoptMode, DbConfig, DbLayout, ErrorCode, FsConfig, FsError, GcOptions, Limits,
+    NodeStat, S3Config, Shell, StagingSession, StorageBackend, StorageConfig, WorkspaceFs,
+    WorkspacePath, WriteOpts,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Runtime, sync::Notify, task::JoinError};
@@ -45,6 +45,12 @@ pub struct FfiConfig {
     pub database_schema: String,
     /// Database connection pool size.
     pub database_pool_size: u32,
+    /// Optional `DbLayout` document as JSON (spec 0014：managed/bound)。
+    ///
+    /// 跨 FFI 以 JSON 字符串传输（嵌套文档不铺平为扁平字段，保持 Rust core 的
+    /// serde schema 为唯一事实源）；缺省即 canonical managed。
+    #[builder(default, setter(strip_option))]
+    pub database_layout: Option<String>,
     /// Storage discriminator: `memory`, `local`, or `s3`.
     pub storage_kind: String,
     /// Local storage root when `storage_kind` is `local`.
@@ -118,6 +124,10 @@ impl std::fmt::Debug for FfiConfig {
             .field("database_url", &"<redacted>")
             .field("database_schema", &self.database_schema)
             .field("database_pool_size", &self.database_pool_size)
+            .field(
+                "database_layout",
+                &self.database_layout.as_ref().map(|_| "<set>"),
+            )
             .field("storage_kind", &self.storage_kind)
             .field("local_root", &self.local_root)
             .field("s3_endpoint", &self.s3_endpoint)
@@ -165,10 +175,16 @@ impl FfiConfig {
     }
 
     fn to_fs_config(&self) -> Result<FsConfig, FfiError> {
+        let layout = match &self.database_layout {
+            Some(json) => serde_json::from_str::<DbLayout>(json)
+                .map_err(|_| FfiError::invalid_input("database layout JSON is invalid", "database_layout"))?,
+            None => DbLayout::default(),
+        };
         let db = DbConfig::builder()
             .url(self.database_url.clone())
             .schema(self.database_schema.clone())
             .pool_size(self.database_pool_size)
+            .layout(layout)
             .build();
         let backend = match self.storage_kind.as_str() {
             "memory" => StorageBackend::Memory,
@@ -1668,6 +1684,74 @@ mod tests {
             .inline_threshold(64 * 1024)
             .migrate(true)
             .build()
+    }
+
+    fn bound_layout_json() -> String {
+        serde_json::json!({
+            "mode": "bound",
+            "file_graph": {
+                "nodes": {
+                    "table": "public.workspace_files",
+                    "columns": {
+                        "id": "id", "workspace_id": "workspace_id",
+                        "parent_id": "parent_file_id", "name": "basename",
+                        "kind": "node_kind", "current_revision_id": "current_revision_id",
+                        "deleted_at": "deleted_at", "created_at": "created_at",
+                        "modified_at": "updated_at"
+                    }
+                },
+                "revisions": {
+                    "table": "public.workspace_revisions",
+                    "columns": {
+                        "id": "id", "node_id": "file_id",
+                        "base_revision_id": "base_revision_id", "storage": "storage",
+                        "content_text": "content", "content_key": "object_key",
+                        "content_hash": "content_hash", "size_bytes": "size",
+                        "mime_type": "mime", "status": "commit_status",
+                        "actor": "actor", "created_at": "created_at"
+                    }
+                },
+                "revision_metadata": {
+                    "table": "public.workspace_revision_provenance",
+                    "columns": {
+                        "revision_id": "revision_id",
+                        "integrity_status": "integrity_status",
+                        "content_ownership": "content_ownership",
+                        "created_at": "created_at"
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn layout_json_reaches_fs_config() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = memory_config("postgres://localhost/holtfs".to_string());
+        config.database_layout = Some(bound_layout_json());
+        let fs_config = config.to_fs_config().map_err(|e| format!("{e:?}"))?;
+        assert_eq!(fs_config.db.layout.mode, holtfs::LayoutMode::Bound);
+        let graph = fs_config.db.layout.file_graph.as_ref().expect("file_graph");
+        assert_eq!(graph.nodes.columns.name, "basename");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_layout_json_is_stable_error_without_echo() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = memory_config("postgres://localhost/holtfs".to_string());
+        config.database_layout = Some("{\"mode\":\"bound\",\"surprise\":1}".to_string());
+        let error = config
+            .to_fs_config()
+            .expect_err("unknown key must fail");
+        assert_eq!(error.constraint.as_deref(), Some("database_layout"));
+        assert!(!error.message.contains("surprise"));
+        // 布局合法但 identifier 非法：layout_invalid 与 constraint 路径穿透 FFI。
+        config.database_layout = Some(bound_layout_json().replace("basename", "has space"));
+        let error = config
+            .to_fs_config()
+            .expect_err("bad identifier must fail");
+        assert_eq!(error.code, holtfs::ErrorCode::LayoutInvalid.as_str());
+        Ok(())
     }
 
     #[test]
