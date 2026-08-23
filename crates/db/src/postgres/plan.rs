@@ -328,7 +328,7 @@ impl PgSqlPlan {
         let node_sql = &nodes;
         let nodes_from = node_sql.from();
         let nodes_proj = node_sql.projection(acc, None);
-        let (id, ws, parent, name, kind, cur_rev, deleted, created, modified) = cols9(node_sql);
+        let (id, ws, parent, name, _kind, cur_rev, deleted, created, modified) = cols9(node_sql);
         let _ = created;
 
         // ---- nodes ----
@@ -379,23 +379,20 @@ impl PgSqlPlan {
             &["parent_id", "name", "modified_at"],
         );
         node_sql.record(acc, UseContext::Select, &["id", "deleted_at"]);
-        let nodes_cas_read = format!(
-            "SELECT {cur_rev}, {ws}, {kind} FROM {nodes_from} WHERE {id}=$1 AND {deleted} IS NULL \
-             FOR UPDATE"
-        );
-        node_sql.record(
+        let cas_projection = node_sql.partial_projection(
             acc,
-            UseContext::Select,
-            &[
-                "current_revision_id",
-                "workspace_id",
-                "kind",
-                "id",
-                "deleted_at",
-            ],
+            None,
+            &["current_revision_id", "workspace_id", "kind"],
         );
-        let nodes_kind_ws =
-            format!("SELECT {kind}, {ws} FROM {nodes_from} WHERE {id}=$1 AND {deleted} IS NULL");
+        let nodes_cas_read = format!(
+            "SELECT {cas_projection} FROM {nodes_from} WHERE {id}=$1 AND {deleted} IS NULL FOR \
+             UPDATE"
+        );
+        node_sql.record(acc, UseContext::Select, &["id", "deleted_at"]);
+        let kind_ws_projection = node_sql.partial_projection(acc, None, &["kind", "workspace_id"]);
+        let nodes_kind_ws = format!(
+            "SELECT {kind_ws_projection} FROM {nodes_from} WHERE {id}=$1 AND {deleted} IS NULL"
+        );
         let nodes_count_children = format!(
             "SELECT count(*) AS c FROM {nodes_from} WHERE {parent}=$1 AND {deleted} IS NULL"
         );
@@ -406,13 +403,10 @@ impl PgSqlPlan {
         );
         node_sql.record(acc, UseContext::Update, &["deleted_at"]);
         node_sql.record(acc, UseContext::Select, &["id"]);
+        let path_projection = node_sql.partial_projection(acc, None, &["name", "parent_id"]);
         let nodes_path_step =
-            format!("SELECT {name}, {parent} FROM {nodes_from} WHERE {id}=$1 AND {ws}=$2");
-        node_sql.record(
-            acc,
-            UseContext::Select,
-            &["name", "parent_id", "id", "workspace_id"],
-        );
+            format!("SELECT {path_projection} FROM {nodes_from} WHERE {id}=$1 AND {ws}=$2");
+        node_sql.record(acc, UseContext::Select, &["id", "workspace_id"]);
         let nodes_resolve_root_live = format!(
             "SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$1 AND {parent} IS NULL AND \
              {name}=$2 AND {deleted} IS NULL"
@@ -464,17 +458,15 @@ impl PgSqlPlan {
                AND {name} LIKE $4 ESCAPE '\\' AND {id} IN (SELECT {id} FROM sub)
                ORDER BY name,id LIMIT $5"
         );
-        let nodes_ws_of = format!("SELECT {ws} FROM {nodes_from} WHERE {id}=$1");
-        node_sql.record(acc, UseContext::Select, &["workspace_id", "id"]);
+        let ws_projection = node_sql.partial_projection(acc, None, &["workspace_id"]);
+        let nodes_ws_of = format!("SELECT {ws_projection} FROM {nodes_from} WHERE {id}=$1");
+        node_sql.record(acc, UseContext::Select, &["id"]);
+        let parent_projection = node_sql.partial_projection(acc, None, &["workspace_id", "kind"]);
         let nodes_parent_for_update = format!(
-            "SELECT {ws}, {kind} FROM {nodes_from}
+            "SELECT {parent_projection} FROM {nodes_from}
               WHERE {id}=$1 AND {deleted} IS NULL FOR UPDATE"
         );
-        node_sql.record(
-            acc,
-            UseContext::Select,
-            &["workspace_id", "kind", "id", "deleted_at"],
-        );
+        node_sql.record(acc, UseContext::Select, &["id", "deleted_at"]);
         let nodes_count_ws = format!("SELECT COUNT(*) FROM {nodes_from} WHERE {ws}=$1");
         node_sql.record(acc, UseContext::Select, &["workspace_id"]);
         let nodes_move_cycle_exists = format!(

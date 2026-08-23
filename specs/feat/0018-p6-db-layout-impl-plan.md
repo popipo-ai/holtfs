@@ -1,6 +1,6 @@
 # 0018-p6-db-layout-impl-plan —— `DbLayout` 实施计划
 
-Status: Draft · Owner: holtfs 团队 · Last updated: 2026-08-23
+Status: Implemented · Owner: holtfs 团队 · Last updated: 2026-08-23
 Depends on: [0014-db-layout-design](./0014-db-layout-design.md)（设计 SSOT）、[0017-db-layout-review](./0017-db-layout-review.md)（F1–F7 与进入门槛）、[ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)、[schema/0004-layout-control-contract](../schema/0004-layout-control-contract.md)
 
 ## 1. 范围与顺序

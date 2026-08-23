@@ -62,6 +62,46 @@ ALTER DEFAULT PRIVILEGES FOR ROLE holtfs_migrator IN SCHEMA holtfs
 执行读、写、列举和删除；presign GET/PUT 仍受该身份权限约束。SQLite 场景用文件权限隔离数据库和
 local storage root。
 
+## Bound layout 的安全模型（`database.layout`，ADR-0011）
+
+`managed`（默认）下 HoltFS 只读写自己的 schema，runtime role 的授权边界如上文所示。
+`bound`（仅 PostgreSQL）把逻辑表/列绑定到宿主既有合约兼容表，安全承诺以**列粒度**
+继续由权限系统强制执行——不是约定，是 `GRANT`：
+
+1. **per-column manifest GRANT**：GRANT 模板由 contract descriptor 的语句注册表机械生成
+   （`holtfs doctor` 的 `layout_privileges` 检查按它验证；`holtfs_schema::fixture::BoundFixture::grant_sql`
+   可为 fixture/示例生成同形 SQL）。形态要点：
+   - `revisions` / `revision_metadata`（immutable / append-only）只 `SELECT + INSERT`——
+     DB 层即无 UPDATE/DELETE 可能；
+   - `nodes` 的 `id` / `workspace_id` / `created_at` / `kind` 无 `UPDATE`（身份与创建事实不可改写）；
+   - 未映射的业务列（Asset 名、租户标签、历史 path 等）**零授权**。
+   PG 语法注意：列清单按 privilege 逐个给出（`GRANT SELECT (cols…), INSERT (cols…), UPDATE (cols…) ON …`），
+   不能用一个列清单共享多个 privilege。
+2. **fail-closed 门禁**：bound open 逐项硬校验（`layout_contract_violation`），不存在
+   「warning 但能用」的形态——runtime role 是 superuser 或表 owner、持有表级权限
+   （直接/继承/PUBLIC）、对未映射列有任何权限、映射列不满足 manifest、表上有
+   trigger/rule、非 ordinary relkind、启用 RLS、约束类型超出 allowlist、未映射列
+   NOT NULL 无 default/generated、fingerprint 缺失或不一致，一律拒绝 open。
+   `holtfs doctor` 的 layout 分支（catalog/privileges/constraints/data_invariants/
+   write_probes）给出完整证据与 provenance。
+3. **single writer**：bound 表的映射字段只有 HoltFS 一个 mutation authority。宿主侧写
+   映射字段的 RPC/trigger/任务必须在 flip 后下线；迁移窗口的 transition projector
+   只能短期、可删除，禁止演变为长期双写。
+4. **trigger 禁令**：bound v1 不接受 bound 表上任何非 internal trigger/rule（包括
+   「只填业务列」的形态）；宿主 trigger 填充业务列的需求另立 ADR 评估。
+5. **RLS 与 Data API 暴露**：bound 表启用 RLS 即 open 拒绝；表位于 exposed schema 时，
+   宿主以 RLS 之外的机制（GRANT 回收、schema exposure 配置）管理 Data API 面——
+   layout 配置本身不改变任何权限。
+6. **fingerprint 运维**（schema 契约 v4 `holtfs.control`）：`holtfs migrate up`（携带
+   bound 配置的迁移角色）是唯一的 claim/轮换动作；open 与 doctor 只读比对。布局变更
+   后以同一命令重跑即可轮换；`layout_contract_violation` 的 mismatch 消息含期望/实际
+   指纹各前 12 hex。
+
+宿主业务表可以对 bound 的 node/revision 物理表建 FK（含 `(workspace_id, id)` 复合 FK，
+需在 bound 表上加可引用的唯一键）；HoltFS 不感知这些 FK，也不依赖它们做授权。
+完整接入示例（baseline → doctor 投票 → conformance → claim → 验收）见
+`examples/legacy-adoption/`。
+
 ## 事务能力
 
 | 能力 | Rust in-process | Go / Node.js / Python |

@@ -39,6 +39,42 @@ test-contract:
 	@cargo test -p holtfs --test layout_gates --all-features --locked -- --ignored --nocapture
 	@cargo test -p holtfs-cli --test doctor_contract --all-features --locked -- --ignored --nocapture
 
+# legacy-adoption 示例的端到端回归（0018 Phase 7；与 README 步骤等价，逐项断言）。
+# 覆盖：baseline → doctor 投票 FAIL → migrate claim → 原地合约化 → doctor PASS →
+# bound 只读既有行 + 写入/移动/审计代表流程。
+example-legacy-adoption:
+	-docker rm -f holtfs-legacy-example 2>/dev/null
+	docker run --rm -d --name holtfs-legacy-example \
+		-e POSTGRES_PASSWORD=postgres -p 55432:5432 postgres:17.6-alpine >/dev/null
+	@for i in $$(seq 1 30); do \
+		docker exec holtfs-legacy-example pg_isready -U postgres >/dev/null 2>&1 && exit 0; \
+		sleep 1; \
+	done; \
+	echo "PostgreSQL did not become ready" >&2; exit 1
+	docker exec -i holtfs-legacy-example psql -U postgres -v ON_ERROR_STOP=1 \
+		< examples/legacy-adoption/sql/legacy_baseline.sql >/dev/null
+	@out=$$(cargo run -q -p holtfs-cli -- doctor --config examples/legacy-adoption/holtfs.yaml 2>&1 || true); \
+	echo "$$out"; \
+	echo "$$out" | grep -q "FAIL] layout_catalog"; \
+	echo "$$out" | grep -q "FAIL] layout_fingerprint"
+	cargo run -q -p holtfs-cli -- migrate up --config examples/legacy-adoption/holtfs.migrate.yaml
+	docker exec -i holtfs-legacy-example psql -U postgres -v ON_ERROR_STOP=1 \
+		< examples/legacy-adoption/sql/additive_conformance.sql >/dev/null
+	@out=$$(cargo run -q -p holtfs-cli -- doctor --config examples/legacy-adoption/holtfs.yaml 2>&1); \
+	echo "$$out"; \
+	echo "$$out" | grep -q "PASS] layout_catalog"; \
+	echo "$$out" | grep -q "PASS] layout_constraints"; \
+	echo "$$out" | grep -q "PASS] layout_privileges"; \
+	echo "$$out" | grep -q "PASS] layout_write_probes"
+	@out=$$(cargo run -q -p holtfs-cli -- sh --config examples/legacy-adoption/holtfs.yaml \
+		--workspace aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa \
+		-c "ls -- / && mkdir -p -- /docs && echo adopted > /docs/a.md && mv -- /docs/a.md /docs/b.md && cat -- /docs/b.md && log --last 3" 2>&1); \
+	echo "$$out"; \
+	echo "$$out" | grep -q "cover.png"; \
+	echo "$$out" | grep -q "adopted"
+	docker rm -f holtfs-legacy-example >/dev/null
+	@echo "example-legacy-adoption: OK"
+
 fmt:
 	@cargo +nightly fmt
 
@@ -491,4 +527,4 @@ test-package-sdk: package-sdk
 		 /tmp/venv/bin/pip install --no-index --find-links=/packages holtfs==$(SDK_VERSION) >/dev/null && \
 		 /tmp/venv/bin/python /package_smoke.py'
 
-.PHONY: build check test test-contract fmt fmt-check clippy clippy-strict doc audit deny typos error-redaction-lint run changelog prepare-release release sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev test-sdk-go test-sdk-go-musl test-sdk-go-contract sdk-node-install sdk-node-build test-sdk-node sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk sdk-version-check sdk-package-reset package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk sdk-artifact-audit test-package-sdk
+.PHONY: build check test test-contract example-legacy-adoption fmt fmt-check clippy clippy-strict doc audit deny typos error-redaction-lint run changelog prepare-release release sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev test-sdk-go test-sdk-go-musl test-sdk-go-contract sdk-node-install sdk-node-build test-sdk-node sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk sdk-version-check sdk-package-reset package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk sdk-artifact-audit test-package-sdk

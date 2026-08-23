@@ -1,6 +1,6 @@
 # Schema Contract v4 —— layout control 表
 
-Status: Draft · Contract version: **4** · Supersedes: none（对 [v1](./0001-contract.md)–[v3](./0003-name-integrity-contract.md) 纯 additive，既有表形状不变）
+Status: Implemented · Contract version: **4** · Supersedes: none（对 [v1](./0001-contract.md)–[v3](./0003-name-integrity-contract.md) 纯 additive，既有表形状不变）
 
 唯一事实源。`holtfs-schema` crate 的 DDL 必须与本文件逐字一致；runtime（`holtfs-db` / `holtfs-core`）按本文件假设表形状，永不执行 DDL。动机与门禁语义：[`feat/0014-db-layout-design`](../feat/0014-db-layout-design.md) 与 [ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md) §Decision 5（F7）。
 

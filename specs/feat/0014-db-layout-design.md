@@ -1,6 +1,6 @@
 # 0014-db-layout-design —— 逻辑契约与物理布局：`DbLayout`
 
-Status: Draft · Owner: holtfs 团队 · Last updated: 2026-08-23
+Status: Implemented · Owner: holtfs 团队 · Last updated: 2026-08-23
 Depends on: [0001-holtfs-design](./0001-holtfs-design.md)（§2 硬约束 6、§5、§6）、[ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)、[schema/0001-contract](../schema/0001-contract.md)、[schema/0002-staging-contract](../schema/0002-staging-contract.md)、[schema/0003-name-integrity-contract](../schema/0003-name-integrity-contract.md)、[schema/0004-layout-control-contract](../schema/0004-layout-control-contract.md)
 Evidence: [study-legacy-workspace-native-oss-integration](../../docs/research/study-legacy-workspace-native-oss-integration.md)
 Reviewed by: [0017-db-layout-review](./0017-db-layout-review.md)（F1–F7 已按本版修订关闭）
