@@ -276,7 +276,7 @@ pub async fn read_content(
             mime_type: rev.mime_type.clone(),
             inline: true,
         }),
-        RevisionContent::External { content_key } => {
+        RevisionContent::External { .. } => {
             let revision_size = u64::try_from(rev.size_bytes).map_err(|_| {
                 FsError::new(
                     ErrorCode::Internal,
@@ -289,7 +289,13 @@ pub async fn read_content(
                     "failed to construct a non-zero revision read limit",
                 )
             })?;
-            let data = storage.get(content_key, None, max_bytes).await?;
+            let locator = rev.content.locator(rev.content_ownership)?.ok_or_else(|| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    "external revision has no content locator",
+                )
+            })?;
+            let data = storage.get(&locator, None, max_bytes).await?;
             Ok(FileContent {
                 data,
                 mime_type: rev.mime_type.clone(),
@@ -320,14 +326,20 @@ pub async fn read_url(
             format!("{} is inline; use `read` instead of `read_url`", node.name),
         )
         .with_hint("inline content lives in the DB; call `read`")),
-        RevisionContent::External { content_key } => {
+        RevisionContent::External { .. } => {
             if !storage.capabilities().presign_get {
                 return Err(FsError::unsupported(
                     "read_url (presign GET)",
                     "current storage backend",
                 ));
             }
-            storage.presign_get(content_key, ttl).await
+            let locator = rev.content.locator(rev.content_ownership)?.ok_or_else(|| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    "external revision has no content locator",
+                )
+            })?;
+            storage.presign_get(&locator, ttl).await
         }
     }
 }
@@ -379,7 +391,11 @@ pub async fn write(
         db.acquire_object_lease(lease, lease_context).await?;
         // hash 先行：先写终态 key（对象级原子、重复写幂等），再提交 DB。
         storage
-            .put(content_key, content, &revision.mime_type)
+            .put(
+                &crate::ObjectLocator::managed(content_key.clone())?,
+                content,
+                &revision.mime_type,
+            )
             .await?;
         Some(lease_id)
     } else {

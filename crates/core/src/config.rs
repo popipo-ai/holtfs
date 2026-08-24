@@ -165,8 +165,11 @@ pub struct StorageConfig {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum StorageBackend {
-    /// S3 兼容（AWS/R2/MinIO/OSS/Supabase Storage）。
+    /// S3 兼容（AWS/R2/MinIO/Supabase Storage；0015 起不再宣称覆盖 OSS——
+    /// 阿里云 OSS 请用原生 [`StorageBackend::Oss`]）。
     S3(S3Config),
+    /// 原生阿里云 OSS（0015：双 endpoint、virtual-hosted addressing、可选 STS）。
+    Oss(OssConfig),
     /// 宿主本地文件系统（开发用；presign 返回结构化 unsupported）。
     LocalFs {
         /// 根目录。
@@ -213,6 +216,88 @@ impl std::fmt::Debug for S3Config {
             .field("secret_access_key", &"<redacted>")
             .field("path_style", &self.path_style)
             .field("prefix", &self.prefix)
+            .finish()
+    }
+}
+
+/// OSS addressing style（0015；OSS 原生访问要求 virtual-hosted 域名）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OssAddressingStyle {
+    /// virtual-hosted（默认，OSS 原生要求）。
+    #[default]
+    Virtual,
+    /// path-style。
+    Path,
+    /// 自定义域名（CNAME）。
+    Cname,
+}
+
+impl OssAddressingStyle {
+    /// OpenDAL 配置串。
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Virtual => "virtual",
+            Self::Path => "path",
+            Self::Cname => "cname",
+        }
+    }
+}
+
+/// 原生阿里云 OSS 配置（0015）。
+///
+/// 双 endpoint 是一等配置（D3）：`endpoint` 走服务端请求（BFF 在 VPC 内给 internal
+/// endpoint），`presign_endpoint` 只用于生成浏览器可达的 presign URL。
+#[derive(Clone, Serialize, Deserialize, TypedBuilder)]
+#[non_exhaustive]
+pub struct OssConfig {
+    /// 服务端请求 endpoint。
+    #[builder(setter(into))]
+    pub endpoint: String,
+    /// presign endpoint（浏览器可达公网）；缺省回落 `endpoint`。
+    #[builder(default)]
+    pub presign_endpoint: Option<String>,
+    /// bucket 名。
+    #[builder(setter(into))]
+    pub bucket: String,
+    /// access key id。
+    #[builder(setter(into))]
+    pub access_key_id: String,
+    /// access key secret（Debug 脱敏）。
+    #[builder(setter(into))]
+    pub access_key_secret: String,
+    /// 可选 STS security token（Debug 脱敏）。长驻进程推荐改用环境变量 / RAM role
+    /// 由 credential loader 刷新——不要把即将过期的 token 固化进 client 生命周期。
+    #[builder(default)]
+    pub security_token: Option<String>,
+    /// managed 对象的物理前缀（borrowed 对象永不叠加；默认 `holtfs`）。
+    #[builder(default = "holtfs".to_string(), setter(into))]
+    pub managed_prefix: String,
+    /// 服务端请求 addressing style（默认 virtual）。
+    #[builder(default)]
+    pub addressing_style: OssAddressingStyle,
+    /// presign addressing style；缺省回落 `addressing_style`。
+    #[builder(default)]
+    pub presign_addressing_style: Option<OssAddressingStyle>,
+}
+
+impl std::fmt::Debug for OssConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OssConfig")
+            .field("endpoint", &self.endpoint)
+            .field("presign_endpoint", &self.presign_endpoint)
+            .field("bucket", &self.bucket)
+            .field("access_key_id", &self.access_key_id)
+            .field("access_key_secret", &"<redacted>")
+            .field(
+                "security_token",
+                &self.security_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("managed_prefix", &self.managed_prefix)
+            .field("addressing_style", &self.addressing_style)
+            .field("presign_addressing_style", &self.presign_addressing_style)
             .finish()
     }
 }

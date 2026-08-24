@@ -100,6 +100,124 @@ impl fmt::Display for ContentOwnership {
     }
 }
 
+/// 对象在存储后端的定位符（0015）。core 由 revision 的 [`ContentOwnership`] 重建；
+/// adapter 不得按字符串前缀猜测所有权。
+///
+/// 物理映射（各 adapter 内唯一的 key 组装点）：
+/// - `Managed` 逻辑 key 叠加后端前缀（S3 `prefix` / OSS `managed_prefix`）；
+/// - `Borrowed` 原始 key 永不叠加前缀、永不 delete（见 [`ObjectLocator::ensure_mutable`]）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ObjectLocator {
+    /// HoltFS 管理的逻辑 key（`content/<sha256>` 或 `staging/<ws>/<upload-id>`）。
+    Managed {
+        /// 逻辑 key（不含后端前缀）。
+        logical_key: String,
+    },
+    /// 宿主 bucket 内既有对象的原始 key（borrowed adopt）。
+    Borrowed {
+        /// bucket 内原始 key。
+        object_key: String,
+    },
+}
+
+impl ObjectLocator {
+    /// 保留前缀（managed 命名空间）：borrowed key 禁止使用。
+    pub const RESERVED_PREFIXES: [&'static str; 2] = ["content/", "staging/"];
+
+    /// 构造 managed locator：逻辑 key 必须合法且带保留前缀（构造即校验）。
+    pub fn managed(logical_key: impl Into<String>) -> Result<Self, FsError> {
+        let logical_key = logical_key.into();
+        validate_locator_key(&logical_key)?;
+        if !Self::RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| logical_key.starts_with(prefix))
+        {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                format!("managed object key must start with content/ or staging/: {logical_key:?}"),
+            ));
+        }
+        Ok(Self::Managed { logical_key })
+    }
+
+    /// 构造 borrowed locator：原始 key 必须合法且不带保留前缀（与 adopt 校验同一规则，
+    /// 裸 `content`/`staging` 同样拒绝——避免与 managed 命名空间产生任何歧义）。
+    pub fn borrowed(object_key: impl Into<String>) -> Result<Self, FsError> {
+        let object_key = object_key.into();
+        validate_locator_key(&object_key)?;
+        let reserved = Self::RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| object_key.starts_with(prefix))
+            || object_key == "content"
+            || object_key == "staging";
+        if reserved {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                "borrowed content cannot use the reserved content/ or staging/ prefix",
+            ));
+        }
+        Ok(Self::Borrowed { object_key })
+    }
+
+    /// 不含后端前缀的 key（managed 的逻辑 key / borrowed 的原始 key）。
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Managed { logical_key } => logical_key,
+            Self::Borrowed { object_key } => object_key,
+        }
+    }
+
+    /// 是否 managed（GC/写路径判别用；adapter 据此叠加后端前缀）。
+    #[must_use]
+    pub fn is_managed(&self) -> bool {
+        matches!(self, Self::Managed { .. })
+    }
+
+    /// 0015 §2.4 防线：`delete` / `put` / `copy` 等变更操作只允许 managed 对象。
+    pub fn ensure_mutable(&self, operation: &str) -> Result<(), FsError> {
+        if self.is_managed() {
+            return Ok(());
+        }
+        Err(FsError::new(
+            ErrorCode::InvalidInput,
+            format!("{operation} is not allowed on a borrowed object"),
+        )
+        .with_constraint("borrowed_object_immutable"))
+    }
+
+    /// 0015 §2.4 防线：`presign_put` 只授权 managed 的 staging 逻辑 key。
+    pub fn ensure_staging(&self, operation: &str) -> Result<(), FsError> {
+        self.ensure_mutable(operation)?;
+        if self.key().starts_with("staging/") {
+            return Ok(());
+        }
+        Err(FsError::new(
+            ErrorCode::InvalidInput,
+            format!("{operation} is only allowed on a staging object key"),
+        )
+        .with_constraint("presign_put_staging_only"))
+    }
+}
+
+/// locator key 语法校验（与 `is_valid_object_key` 同一规则；错误结构化返回而非 bool）。
+fn validate_locator_key(key: &str) -> Result<(), FsError> {
+    if key.is_empty()
+        || key.starts_with('/')
+        || key.contains('\0')
+        || key
+            .split('/')
+            .any(|segment| segment.is_empty() || matches!(segment, "." | ".."))
+    {
+        return Err(FsError::new(
+            ErrorCode::InvalidPath,
+            format!("invalid object key: {key:?}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Verification policy for registering an existing external object.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -764,5 +882,108 @@ mod tests {
             .expect_err("oversized DB reference batches must fail");
         assert_eq!(error.code, ErrorCode::InvalidInput);
         assert_eq!(error.constraint.as_deref(), Some("gc_batch_size"));
+    }
+
+    #[test]
+    fn locator_construction_enforces_reserved_prefix_boundaries() {
+        use crate::ObjectLocator;
+        // managed 必须带保留前缀。
+        assert!(ObjectLocator::managed("content/abc").is_ok());
+        assert!(ObjectLocator::managed("staging/ws/u1").is_ok());
+        for key in ["prod/a.png", "content", "staging", "contents/x", ""] {
+            assert!(
+                ObjectLocator::managed(key).is_err(),
+                "managed must reject {key:?}"
+            );
+        }
+        // borrowed 禁止保留前缀（裸 content/staging 同拒）。
+        assert!(ObjectLocator::borrowed("prod/a.png").is_ok());
+        assert!(ObjectLocator::borrowed("contents/x").is_ok());
+        for key in ["content/abc", "staging/ws/u1", "content", "staging"] {
+            assert!(
+                ObjectLocator::borrowed(key).is_err(),
+                "borrowed must reject {key:?}"
+            );
+        }
+        // 路径语法：两类同规。
+        for key in ["/abs", "../esc", "a/./b", "a//b", "nul\0k"] {
+            assert!(ObjectLocator::managed(key).is_err(), "managed path {key:?}");
+            assert!(
+                ObjectLocator::borrowed(key).is_err(),
+                "borrowed path {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn locator_defense_helpers_pin_mutation_boundaries() {
+        use crate::ObjectLocator;
+        let managed_content = ObjectLocator::managed("content/abc").expect("managed");
+        let managed_staging = ObjectLocator::managed("staging/ws/u1").expect("managed");
+        let borrowed = ObjectLocator::borrowed("prod/a.png").expect("borrowed");
+        // mutable 防线：borrowed 拒绝 delete/put/copy。
+        borrowed
+            .ensure_mutable("delete")
+            .expect_err("borrowed delete");
+        let error = borrowed.ensure_mutable("put").expect_err("borrowed put");
+        assert_eq!(
+            error.constraint.as_deref(),
+            Some("borrowed_object_immutable")
+        );
+        managed_content
+            .ensure_mutable("delete")
+            .expect("managed mutable");
+        // staging 防线：presign_put 只允许 managed staging。
+        managed_staging
+            .ensure_staging("presign_put")
+            .expect("staging ok");
+        let error = managed_content
+            .ensure_staging("presign_put")
+            .expect_err("content key is not staging");
+        assert_eq!(
+            error.constraint.as_deref(),
+            Some("presign_put_staging_only")
+        );
+        borrowed
+            .ensure_staging("presign_put")
+            .expect_err("borrowed presign_put");
+    }
+
+    #[test]
+    fn revision_content_rebuilds_locator_from_ownership() {
+        use crate::{ContentOwnership, RevisionContent};
+        let external = RevisionContent::External {
+            content_key: "content/abc".to_string(),
+        };
+        let locator = external
+            .locator(ContentOwnership::Managed)
+            .expect("managed locator")
+            .expect("external has locator");
+        assert!(locator.is_managed());
+        assert_eq!(locator.key(), "content/abc");
+        let external = RevisionContent::External {
+            content_key: "prod/a.png".to_string(),
+        };
+        let locator = external
+            .locator(ContentOwnership::Borrowed)
+            .expect("borrowed locator")
+            .expect("external has locator");
+        assert!(!locator.is_managed());
+        assert_eq!(locator.key(), "prod/a.png");
+        // inline 无 locator。
+        let inline = RevisionContent::Inline {
+            text: "hello".to_string(),
+        };
+        assert!(
+            inline
+                .locator(ContentOwnership::Managed)
+                .expect("inline ok")
+                .is_none()
+        );
+        // ownership 与 key 形状矛盾（DB 行损坏）→ 构造失败而非静默误路由。
+        let corrupt = RevisionContent::External {
+            content_key: "content/abc".to_string(),
+        };
+        assert!(corrupt.locator(ContentOwnership::Borrowed).is_err());
     }
 }

@@ -26,8 +26,8 @@ pub mod types;
 mod undo;
 
 pub use config::{
-    DbConfig, FsConfig, Limits, RuntimeOptions, S3Config, StorageBackend, StorageConfig,
-    database_dialect, validate_schema_name,
+    DbConfig, FsConfig, Limits, OssAddressingStyle, OssConfig, RuntimeOptions, S3Config,
+    StorageBackend, StorageConfig, database_dialect, validate_schema_name,
 };
 pub use contract::{
     Bindability, ColumnUse, LAYOUT_CONTRACT_VERSION, LOGICAL_TABLES, LogicalColumn, LogicalTable,
@@ -45,8 +45,8 @@ pub use ports::{ByteStream, DbAdapter, ObjectInfoStream, StorageAdapter, Storage
 pub use types::{
     Actor, AdoptMode, ConflictPolicy, ContentDigest, ContentOwnership, DbReadCtx, Dialect,
     GcFailure, GcOptions, GcReport, GrepHit, IntegrityStatus, MAX_REFERENCE_KEY_BATCH, NewRevision,
-    NewUpload, Node, NodeEntry, NodeKind, ObjectInfo, ObjectLease, OpCtx, OpEntry, OpFilter,
-    OpKind, OpLogWrite, RevertedOp, Revision, RevisionContent, RevisionStatus, Savepoint,
+    NewUpload, Node, NodeEntry, NodeKind, ObjectInfo, ObjectLease, ObjectLocator, OpCtx, OpEntry,
+    OpFilter, OpKind, OpLogWrite, RevertedOp, Revision, RevisionContent, RevisionStatus, Savepoint,
     StagedCommit, StagedOp, StagedOpRecord, StagedOpResult, StagingSessionInfo, StagingStatus,
     Storage, UndoConflict, UndoOpts, UndoReport, UploadCommit, UploadRequest, UploadStatus,
     UploadTicket,

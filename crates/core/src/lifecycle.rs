@@ -23,9 +23,9 @@ use crate::{
     path::WorkspacePath,
     types::{
         AdoptMode, ContentOwnership, DbReadCtx, GcFailure, GcOptions, GcReport, IntegrityStatus,
-        NewRevision, NewUpload, Node, ObjectLease, OpCtx, RevisionContent, RevisionStatus,
-        StagedCommit, StagedOp, StagedOpRecord, StagingSessionInfo, StagingStatus, UploadRequest,
-        UploadStatus, UploadTicket,
+        NewRevision, NewUpload, Node, ObjectLease, ObjectLocator, OpCtx, RevisionContent,
+        RevisionStatus, StagedCommit, StagedOp, StagedOpRecord, StagingSessionInfo, StagingStatus,
+        UploadRequest, UploadStatus, UploadTicket,
     },
 };
 
@@ -201,7 +201,11 @@ impl StagingSession {
                 .await?;
             self.fs
                 .storage
-                .put(content_key, content, &revision.mime_type)
+                .put(
+                    &ObjectLocator::managed(content_key.clone())?,
+                    content,
+                    &revision.mime_type,
+                )
                 .await?;
             Some(lease_id)
         } else {
@@ -428,9 +432,10 @@ impl WorkspaceFs {
         }
         let request = self.db.create_upload(upload, context).await?;
         let remaining = remaining_ttl(request.expires_at, Utc::now(), "upload_ttl")?;
+        let staging_locator = ObjectLocator::managed(request.staging_key.clone())?;
         let url = self
             .storage
-            .presign_put(&request.staging_key, remaining)
+            .presign_put(&staging_locator, remaining)
             .await?;
         Ok(UploadTicket::new(
             request.id,
@@ -479,7 +484,8 @@ impl WorkspaceFs {
     }
 
     async fn verify_upload_object(&self, request: &UploadRequest) -> Result<String, FsError> {
-        let object = self.storage.head(&request.staging_key).await?;
+        let staging_locator = ObjectLocator::managed(request.staging_key.clone())?;
+        let object = self.storage.head(&staging_locator).await?;
         if object.size_bytes != request.expected_size {
             return Err(FsError::new(
                 ErrorCode::Conflict,
@@ -490,7 +496,7 @@ impl WorkspaceFs {
             )
             .with_constraint("expected_size"));
         }
-        let stream = self.storage.get_stream(&request.staging_key).await?;
+        let stream = self.storage.get_stream(&staging_locator).await?;
         let digest = ops::digest_stream(stream, stream_limit(request.expected_size)).await?;
         if digest.size_bytes != request.expected_size {
             return Err(FsError::new(
@@ -529,7 +535,9 @@ impl WorkspaceFs {
                 OpCtx::autonomous(self.actor.clone()),
             )
             .await?;
-        if let Err(error) = self.storage.copy(&request.staging_key, &content_key).await {
+        let staging_locator = ObjectLocator::managed(request.staging_key.clone())?;
+        let content_locator = ObjectLocator::managed(content_key.clone())?;
+        if let Err(error) = self.storage.copy(&staging_locator, &content_locator).await {
             let recovered = self.recover_upload_race(request.id, error).await;
             if recovered.is_ok() {
                 self.release_upload_lease(lease_id).await;
@@ -558,7 +566,7 @@ impl WorkspaceFs {
             .commit_upload(request.id, revision, self.write_context())
             .await?;
         self.release_upload_lease(lease_id).await;
-        if let Err(error) = self.storage.delete(&request.staging_key).await {
+        if let Err(error) = self.storage.delete(&staging_locator).await {
             tracing::warn!(
                 upload_id = %request.id,
                 staging_key = %request.staging_key,
@@ -580,14 +588,14 @@ impl WorkspaceFs {
         opts: WriteOpts,
     ) -> Result<Node, FsError> {
         mode.validate()?;
-        reject_reserved_borrowed_key(key)?;
+        let borrowed_locator = ObjectLocator::borrowed(key.to_string())?;
 
         let mut context = self.write_context();
         if let Some(idempotency_key) = opts.idempotency_key.clone() {
             context = context.with_idempotency_key(idempotency_key);
         }
         let target = ops::resolve_write_target(&*self.db, self.ws, path, &mut context).await?;
-        let object = self.storage.head(key).await?;
+        let object = self.storage.head(&borrowed_locator).await?;
         if object.size_bytes > self.options.max_file_size().get() {
             return Err(FsError::new(
                 ErrorCode::QuotaExceeded,
@@ -608,7 +616,7 @@ impl WorkspaceFs {
         })?;
         let (hash, size_bytes, integrity) = match mode {
             AdoptMode::Verify => {
-                let stream = self.storage.get_stream(key).await?;
+                let stream = self.storage.get_stream(&borrowed_locator).await?;
                 let digest = ops::digest_stream(stream, self.options.max_file_size()).await?;
                 if digest.size_bytes != object.size_bytes {
                     return Err(FsError::new(
@@ -741,10 +749,13 @@ impl WorkspaceFs {
                     checked_increment(state.protected_objects, "GC protected count")?;
             } else if options.dry_run {
                 state.would_delete_keys.push(key);
-            } else if let Err(error) = self.storage.delete(&key).await {
-                state.failures.push(GcFailure::new(key, error));
             } else {
-                state.deleted_keys.push(key);
+                let locator = ObjectLocator::managed(key.clone())?;
+                if let Err(error) = self.storage.delete(&locator).await {
+                    state.failures.push(GcFailure::new(key, error));
+                } else {
+                    state.deleted_keys.push(key);
+                }
             }
         }
         Ok(())
@@ -869,20 +880,6 @@ fn remaining_ttl(
 
 fn stream_limit(expected_size: u64) -> NonZeroU64 {
     NonZeroU64::new(expected_size).unwrap_or(NonZeroU64::MIN)
-}
-
-fn reject_reserved_borrowed_key(key: &str) -> Result<(), FsError> {
-    if key == "content"
-        || key.starts_with("content/")
-        || key == "staging"
-        || key.starts_with("staging/")
-    {
-        return Err(FsError::new(
-            ErrorCode::InvalidInput,
-            "adopt key cannot use the reserved content/ or staging/ prefix",
-        ));
-    }
-    Ok(())
 }
 
 fn checked_increment(value: u64, subject: &'static str) -> Result<u64, FsError> {

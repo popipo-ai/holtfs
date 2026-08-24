@@ -12,8 +12,8 @@ use std::{any::Any, fmt, num::NonZeroU64};
 use chrono::{DateTime, Utc};
 pub use objects::{
     AdoptMode, ContentDigest, ContentOwnership, GcFailure, GcOptions, GcReport, IntegrityStatus,
-    MAX_REFERENCE_KEY_BATCH, NewUpload, ObjectInfo, ObjectLease, UploadCommit, UploadRequest,
-    UploadStatus, UploadTicket,
+    MAX_REFERENCE_KEY_BATCH, NewUpload, ObjectInfo, ObjectLease, ObjectLocator, UploadCommit,
+    UploadRequest, UploadStatus, UploadTicket,
 };
 use serde::{Deserialize, Serialize};
 pub use staging::{
@@ -193,6 +193,21 @@ impl RevisionContent {
         match self {
             Self::Inline { .. } => Storage::Inline,
             Self::External { .. } => Storage::External,
+        }
+    }
+
+    /// 0015：由 ownership 重建 storage [`ObjectLocator`]（inline 返回 `None`）。
+    /// 这是 core 内唯一的 locator 重建点——adapter 与调用方都不得按字符串猜所有权。
+    pub fn locator(
+        &self,
+        ownership: ContentOwnership,
+    ) -> Result<Option<crate::ObjectLocator>, FsError> {
+        match self {
+            Self::Inline { .. } => Ok(None),
+            Self::External { content_key } => Ok(Some(match ownership {
+                ContentOwnership::Managed => crate::ObjectLocator::managed(content_key.clone())?,
+                ContentOwnership::Borrowed => crate::ObjectLocator::borrowed(content_key.clone())?,
+            })),
         }
     }
 }

@@ -31,8 +31,8 @@ use crate::{
     path::WorkspacePath,
     types::{
         DbReadCtx, Dialect, GrepHit, NewRevision, NewUpload, Node, NodeEntry, NodeKind, ObjectInfo,
-        ObjectLease, OpEntry, OpFilter, Revision, StagedCommit, StagedOp, StagedOpRecord,
-        StagingSessionInfo, UploadCommit, UploadRequest,
+        ObjectLease, ObjectLocator, OpEntry, OpFilter, Revision, StagedCommit, StagedOp,
+        StagedOpRecord, StagingSessionInfo, UploadCommit, UploadRequest,
     },
 };
 
@@ -336,46 +336,53 @@ impl StorageCaps {
 /// 对象存储 adapter：内容字节的存取端口。
 ///
 /// 实现约束：全异步；**presign 无能力的后端返回结构化 `unsupported` 错误，
-/// 不得返回 `file://` 等伪装 URL**（暴露宿主路径且绕过访问边界）。对象 key 是
-/// 不带前导 `/` 的相对 key，禁止空段、`.`、`..` 与 NUL；`list` 返回去除后端配置
-/// 前缀后的同一逻辑 key，三种后端语义必须一致。
+/// 不得返回 `file://` 等伪装 URL**（暴露宿主路径且绕过访问边界）。对象经
+/// [`ObjectLocator`] 定位（0015）：`Managed` 逻辑 key 由 adapter 叠加后端前缀，
+/// `Borrowed` 原始 key 永不叠加前缀、永不 delete/put/copy/presign_put
+/// （[`ObjectLocator::ensure_mutable`] / [`ObjectLocator::ensure_staging`] 防线，
+/// 各 adapter 必须自行执行，不得依赖调用方自觉）。`list`/`list_stream` 语义为
+/// 「managed 命名空间内的逻辑前缀」，返回去除后端前缀后的逻辑 key，borrowed
+/// 对象永不被列举；各后端语义必须一致。
 #[async_trait]
 pub trait StorageAdapter: Send + Sync {
     /// 后端能力声明。
     fn capabilities(&self) -> StorageCaps;
 
-    /// 写入对象。
-    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError>;
+    /// 写入对象（仅 managed；borrowed 拒绝）。
+    async fn put(&self, locator: &ObjectLocator, data: Bytes, mime: &str) -> Result<(), FsError>;
 
     /// 有界聚合读取对象（可选字节范围）。选中范围超过 `max_bytes` 时返回
     /// `quota_exceeded`，不得先分配或读取超限正文。
     async fn get(
         &self,
-        key: &str,
+        locator: &ObjectLocator,
         range: Option<Range<u64>>,
         max_bytes: NonZeroU64,
     ) -> Result<Bytes, FsError>;
 
     /// 读取对象元数据，不下载正文。
-    async fn head(&self, key: &str) -> Result<ObjectInfo, FsError>;
+    async fn head(&self, locator: &ObjectLocator) -> Result<ObjectInfo, FsError>;
 
     /// 流式读取完整对象。返回值拥有底层读取状态，不借用 adapter。
-    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError>;
+    async fn get_stream(&self, locator: &ObjectLocator) -> Result<ByteStream, FsError>;
 
-    /// 流式列举对象元数据。参数错误和遍历错误作为 stream item 返回。
+    /// 流式列举 managed 命名空间内的对象元数据（逻辑前缀）。参数错误和遍历错误作为
+    /// stream item 返回。
     fn list_stream(&self, prefix: &str) -> ObjectInfoStream;
 
-    /// 在同一后端内复制对象，目标存在时覆盖；源不存在返回 `not_found`。
-    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError>;
+    /// 在同一后端内复制对象（仅 managed → managed），目标存在时覆盖；源不存在返回
+    /// `not_found`。
+    async fn copy(&self, from: &ObjectLocator, to: &ObjectLocator) -> Result<(), FsError>;
 
-    /// 生成 presign GET URL（时限 `ttl`）。
-    async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
+    /// 生成 presign GET URL（时限 `ttl`；managed 与 borrowed 均允许——borrowed 读是
+    /// adopt 的正当路径）。
+    async fn presign_get(&self, locator: &ObjectLocator, ttl: Duration) -> Result<String, FsError>;
 
-    /// 生成 presign PUT URL（时限 `ttl`）。
-    async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
+    /// 生成 presign PUT URL（时限 `ttl`；仅 managed 的 staging 逻辑 key）。
+    async fn presign_put(&self, locator: &ObjectLocator, ttl: Duration) -> Result<String, FsError>;
 
-    /// 删除对象。
-    async fn delete(&self, key: &str) -> Result<(), FsError>;
+    /// 删除对象（仅 managed；borrowed 永不可删）。
+    async fn delete(&self, locator: &ObjectLocator) -> Result<(), FsError>;
 
     /// 有界聚合列举逻辑对象 key。孤儿 GC 必须直接消费 [`Self::list_stream`]。
     async fn list(&self, prefix: &str, limit: NonZeroUsize) -> Result<Vec<String>, FsError> {
