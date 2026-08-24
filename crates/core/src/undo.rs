@@ -77,8 +77,11 @@ pub async fn undo_to(
             }
             if let Some(report_value) = entry.detail.get("report") {
                 let report: UndoReport =
-                    serde_json::from_value(report_value.clone()).map_err(|e| {
-                        FsError::new(ErrorCode::Internal, format!("decode undo report: {e}"))
+                    serde_json::from_value(report_value.clone()).map_err(|_| {
+                        FsError::new(
+                            ErrorCode::Internal,
+                            "undo replay record holds an undecodable report",
+                        )
                     })?;
                 return Ok(report);
             }
@@ -576,14 +579,14 @@ mod tests {
 
     #[test]
     fn compensated_sources_parses_only_derived_keys() {
-        let source = Uuid::now_v7();
+        let source_id = Uuid::now_v7();
         let mut comp = entry(OpKind::Delete, Some(Uuid::now_v7()), None);
-        comp.idempotency_key = Some(format!("batch-1:undo-comp:{source}"));
+        comp.idempotency_key = Some(format!("batch-1:undo-comp:{source_id}"));
         let mut caller_keyed = entry(OpKind::Write, Some(Uuid::now_v7()), None);
         caller_keyed.idempotency_key = Some("caller-key".to_string());
         let plain = entry(OpKind::Write, Some(Uuid::now_v7()), None);
         let set = compensated_sources(&[comp, caller_keyed, plain]);
-        assert!(set.contains(&source));
+        assert!(set.contains(&source_id));
         assert_eq!(set.len(), 1);
     }
 
