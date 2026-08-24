@@ -11,7 +11,7 @@ use std::{num::NonZeroU32, sync::Arc};
 pub use holtfs_core::*;
 pub use holtfs_db::{PostgresAdapter, SqliteAdapter};
 pub use holtfs_shell::*;
-pub use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
+pub use holtfs_storage::{LocalFsAdapter, MemoryAdapter, OssAdapter, S3Adapter};
 use sqlx::Connection as _;
 
 /// Open a workspace after a read-only schema v2 contract check.
@@ -174,6 +174,10 @@ pub fn build_storage(config: &StorageConfig) -> Result<Arc<dyn StorageAdapter>, 
         StorageBackend::LocalFs { root } => Arc::new(LocalFsAdapter::new(root)),
         StorageBackend::S3(s3) => Arc::new(S3Adapter::new(s3).map_err(|error| {
             FsError::new(error.code, "invalid S3 storage configuration")
+                .with_retryable(error.retryable)
+        })?),
+        StorageBackend::Oss(oss) => Arc::new(OssAdapter::new(oss).map_err(|error| {
+            FsError::new(error.code, "invalid OSS storage configuration")
                 .with_retryable(error.retryable)
         })?),
         _ => {

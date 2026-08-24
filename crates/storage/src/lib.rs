@@ -1,8 +1,9 @@
 //! holtfs-storage — 对象存储 adapter。
 //!
-//! 职责（设计文档 §7）：`holtfs_core::ports::StorageAdapter` 的三个实现：
-//! - **s3**：基于 `object_store` 包装（AWS/R2/MinIO/OSS/Supabase Storage 全覆盖， S3 兼容端点一律
+//! 职责（设计文档 §7）：`holtfs_core::ports::StorageAdapter` 的四个实现：
+//! - **s3**：基于 `object_store` 包装（AWS/R2/MinIO/Supabase Storage，S3 兼容端点一律
 //!   path-style，见 spike-object-store-presign）
+//! - **oss**：原生阿里云 OSS（0015，基于 OpenDAL `services-oss`；双 endpoint + STS）
 //! - **local-fs**：开发用（`file://` 根目录直读直写；presign 返回结构化 `unsupported`，不伪装
 //!   URL——评审修订，防暴露宿主路径）
 //! - **memory**：测试用（同上）
@@ -17,10 +18,12 @@ use holtfs_core::{ErrorCode, FsError};
 
 pub mod local_fs;
 pub mod memory;
+pub mod oss;
 pub mod s3;
 
 pub use local_fs::LocalFsAdapter;
 pub use memory::MemoryAdapter;
+pub use oss::OssAdapter;
 pub use s3::S3Adapter;
 
 /// 校验逻辑对象 key。所有后端共享同一语法，避免 local-fs 接受绝对路径而 S3
@@ -56,10 +59,6 @@ fn validate_key(key: &str, allow_empty: bool, allow_trailing_slash: bool) -> Res
         }
     }
     Ok(())
-}
-
-fn validate_object_key(key: &str) -> Result<(), FsError> {
-    validate_key(key, false, false)
 }
 
 fn validate_prefix(prefix: &str) -> Result<(), FsError> {
