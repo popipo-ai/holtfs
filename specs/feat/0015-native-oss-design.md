@@ -1,6 +1,6 @@
 # 0015 — 原生 OSS adapter 与 typed ObjectLocator（设计）
 
-> 状态：Draft
+> 状态：Implemented（2026-08-25：locator port、OssAdapter、配置贯穿、矩阵 oss 列全部落地并通过验证）
 > 上游：[0001-holtfs-design](./0001-holtfs-design.md) §12 P6（「原生 OSS adapter 与 typed object locator」）
 > 依据调研：[docs/research/study-legacy-workspace-native-oss-integration.md](../../docs/research/study-legacy-workspace-native-oss-integration.md) §8（本 spec 把其中的建议固化为决策；下文简称 study）
 > 同族决策：[ADR-0010](../../docs/adr/0010-logical-contract-physical-layout.md) / [ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)——0014 绑定的是 DB 侧物理命名，本 spec 绑定的是对象存储侧物理命名。

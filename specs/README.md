@@ -32,7 +32,7 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | [feat/0012-security-policy-design](./feat/0012-security-policy-design.md) | Design | Draft | 安全策略体系：威胁模型、R1..R10 安全契约、脱敏金丝雀注入测试（G1）与源码门禁（G2）、THREAT_MODEL.md 成文与发布物接线 |
 | [feat/0013-savepoint-session-undo-design](./feat/0013-savepoint-session-undo-design.md) | Design | Implemented | P5：savepoint（op_log 水位）与会话级 undo（前滚补偿 + 冲突报告）；op_log detail 增补 from_parent/from_name |
 | [feat/0014-db-layout-design](./feat/0014-db-layout-design.md) | Design | Implemented | P6：`DbLayout` managed/bound 两模式——逻辑契约固定、物理命名可绑定宿主既有表（仅 PG、identifier-only、列级 GRANT）；adapter 显式投影与 bound-layout doctor |
-| [feat/0015-native-oss-design](./feat/0015-native-oss-design.md) | Design | Draft | P6：原生 OSS adapter（OpenDAL services-oss、双 endpoint presign、STS）与 typed `ObjectLocator`（Managed/Borrowed 进 storage port）；S3 borrowed prefix 兼容修复；矩阵 storage 维加 oss |
+| [feat/0015-native-oss-design](./feat/0015-native-oss-design.md) | Design | Implemented | P6：原生 OSS adapter（OpenDAL services-oss、双 endpoint presign、STS）与 typed `ObjectLocator`（Managed/Borrowed 进 storage port）；S3 borrowed prefix 兼容修复；矩阵 storage 维加 oss |
 | [feat/0017-db-layout-review](./feat/0017-db-layout-review.md) | Review | Draft | 0014 实施前复审：开源市场对照、关系闭包与逻辑字段 SSOT blocker、权限/trigger fail-closed 门禁、P6 进入判据与项目前景 |
 | [feat/0018-p6-db-layout-impl-plan](./feat/0018-p6-db-layout-impl-plan.md) | Impl-plan | Implemented | P6 实施计划：contract descriptor → layout 模型 → compiled SQL plan/PG 重构 → bound 三门禁 → 九组合矩阵 → doctor 分支 → legacy-adoption 验收，含退出判据 |
 | [feat/0019-bound-capability-profiles-design](./feat/0019-bound-capability-profiles-design.md) | Design | Draft | bound 能力档位：`revision_chain: full | current_only`——语义对不齐的 legacy 表单表承载、逐方法降级矩阵、capabilities() 发现 API；安全门禁不降档（ADR-0012） |
