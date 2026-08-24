@@ -2,13 +2,13 @@
 
 **Embedded workspace filesystem for agents** — the workspace file tree as a first-class citizen in *your own* database.
 
-> ⚠️ **Early stage — P4 implemented.** The Rust API, restricted shell/CLI, Go, Node.js, and Python SDKs, native package matrix, and release provenance pipeline are implemented. The project remains alpha and should be validated against your target PostgreSQL/S3-compatible deployment before production use.
+> ⚠️ **Early stage — P4 complete, P6 `DbLayout` implemented.** The Rust API, restricted shell/CLI, Go, Node.js, and Python SDKs, native package matrix, and release provenance pipeline are implemented, as is bound layout — binding the logical contract onto tables you already have in PostgreSQL. The project remains alpha and should be validated against your target PostgreSQL/S3-compatible deployment before production use.
 
 ## What is this
 
 HoltFS is a library (not a service, not a mount) that gives your agent a workspace filesystem on infrastructure you already own:
 
-- **File tree in your database** — a fixed, versioned schema (PostgreSQL or SQLite) holding directories, files, and an immutable revision chain
+- **File tree in your database** — a fixed, versioned *logical contract* (PostgreSQL or SQLite) holding directories, files, and an immutable revision chain; the physical layout is either HoltFS-owned canonical tables or, on PostgreSQL, tables you already have bound in place
 - **Bytes in your object storage** — large/binary content lives in S3-compatible storage, indexed in the DB, delivered via presigned URLs
 - **Layered API** — op primitives, semantic Rust methods (`read`/`write`/`move`/`grep`…), and a registry-dispatched restricted shell
 - **Auditable by default** — every write lands in an op log with actor (session/turn), idempotency key, and CAS conflict detection
@@ -28,11 +28,13 @@ The real baseline is the table every team writes in a day: `files(id, path, cont
 
 If none of these matter to you, a `files` table is the right answer.
 
+And if some of them do, you don't have to give up the table you already wrote. On PostgreSQL, `bound` layout maps the logical contract onto your existing tables by identifier: no migration, no row copying, no dual writes, and your own extension columns stay yours. `holtfs doctor` tells you column by column whether a table is bindable before you commit to it — see [examples/legacy-adoption](examples/legacy-adoption/README.md).
+
 ## What only HoltFS does
 
 Three structural capabilities that mount-based platforms (S3 Files, `@cloudflare/computer`, Vercel Drives, JuiceFS) cannot offer:
 
-1. **Same transaction as your business data** — "write the order row + produce the receipt file" commits atomically, or not at all
+1. **Same transaction as your business data** — "write the order row + produce the receipt file" commits atomically, or not at all; under `bound` layout it can even be the same table
 2. **Row-level multi-tenancy** — 100k workspaces are rows in one table; cross-workspace queries, reporting, and per-tenant quotas are plain SQL
 3. **No sandbox required** — HoltFS runs inside your application process (`sandbox in agent`, not `agent in sandbox`); safety comes from never executing code, enforced by your DB's permission system
 
@@ -73,7 +75,7 @@ cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db sh --workspace "$WORKSPA
 cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db sh --workspace "$WORKSPACE_ID"
 ```
 
-`migrate`, `doctor`, and `demo` support `--json`. Shell stdout remains raw bytes so `cat` is binary-safe; shell failures always use one `FsError` JSON line on stderr and a non-zero exit code. Command-line flags override `HOLTFS_*` environment variables, which override YAML configuration. PostgreSQL deployments should provision the target schema for the runtime role before migration; `doctor` reports schema drift, endpoint failures, optional index warnings, storage behavior, and excessive privileges without exposing credentials.
+`migrate`, `doctor`, and `demo` support `--json`. Shell stdout remains raw bytes so `cat` is binary-safe; shell failures always use one `FsError` JSON line on stderr and a non-zero exit code. Command-line flags override `HOLTFS_*` environment variables, which override YAML configuration. PostgreSQL deployments should provision the target schema for the runtime role before migration; `doctor` reports schema drift, endpoint failures, optional index warnings, storage behavior, and excessive privileges without exposing credentials, and for bound layouts it votes on catalog shape, contract constraints, per-column privileges, and the layout fingerprint.
 
 ## Restricted shell surface
 
@@ -104,21 +106,22 @@ We'd rather lose you here than in production:
 - You're already all-in on AWS with data in S3 and no need for transactional co-location with a business DB
 - Single-tenant, local-first agent with modest file needs
 
-Current limits are intentional: memory and local storage do not issue browser-facing presigned URLs; direct browser upload requires S3-compatible storage. HoltFS does not mount a filesystem, execute user code, provide full POSIX semantics, or silently fall back to a host shell. External language SDKs do not share a transaction with a host-language database driver; use staging as the documented compensating workflow.
+Current limits are intentional: memory and local storage do not issue browser-facing presigned URLs; direct browser upload requires S3-compatible storage. HoltFS does not mount a filesystem, execute user code, provide full POSIX semantics, or silently fall back to a host shell. External language SDKs do not share a transaction with a host-language database driver; use staging as the documented compensating workflow. Bound layout is PostgreSQL-only and binds identifiers only — SQLite always uses HoltFS-owned canonical tables, and no layout mode ever accepts arbitrary SQL expressions or host callbacks.
 
 ## Security model
 
-HoltFS executes no code — it is a capability sandbox, not an execution sandbox. An agent can only perform four write operations (overwrite, append, soft-delete, move) inside one workspace, the database role needs rights to the `holtfs` schema only, and every rejection is a structured error that says what was refused and what to do instead. The full threat model — who can do damage, what they can do, and where each line of defense is enforced and tested — lives in [THREAT_MODEL.md](THREAT_MODEL.md).
+HoltFS executes no code — it is a capability sandbox, not an execution sandbox. An agent can only perform four write operations (overwrite, append, soft-delete, move) inside one workspace, the database role only ever needs rights to the columns HoltFS actually maps — the `holtfs` schema alone under the default layout, or exactly the named columns of your bound tables, with your business columns on those same tables granted nothing at all (column-level `GRANT`, enforced by your database rather than by HoltFS's good behavior) — and every rejection is a structured error that says what was refused and what to do instead. The full threat model — who can do damage, what they can do, and where each line of defense is enforced and tested — lives in [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ## Status & docs
 
-- **Current milestone**: P0–P4 complete; Rust, Go, Node.js, and Python surfaces share the versioned SDK parity contract, and release packages pass clean-consumer tests
+- **Current milestone**: P0–P4 complete and P6 `DbLayout` (managed/bound) implemented; Rust, Go, Node.js, and Python surfaces share the versioned SDK parity contract, and release packages pass clean-consumer tests
 - **Design spec**: [specs/feat/0001-holtfs-design.md](specs/feat/0001-holtfs-design.md) — positioning, architecture, data model, phased plan
 - **P1 implementation plan**: [specs/feat/0002-p1-core-impl-plan.md](specs/feat/0002-p1-core-impl-plan.md) — implemented deliverables and exit gates
 - **P2 implementation and verification**: [specs/feat/0003-p2-staging-cli-impl-plan.md](specs/feat/0003-p2-staging-cli-impl-plan.md), [specs/feat/0004-p2-verification-plan.md](specs/feat/0004-p2-verification-plan.md)
 - **P3 shell implementation and verification**: [specs/feat/0005-p3-shell-impl-plan.md](specs/feat/0005-p3-shell-impl-plan.md), [specs/feat/0006-p3-shell-verification-plan.md](specs/feat/0006-p3-shell-verification-plan.md)
 - **P4 SDK implementation and verification**: [specs/feat/0007-p4-sdk-release-impl-plan.md](specs/feat/0007-p4-sdk-release-impl-plan.md), [specs/feat/0008-p4-sdk-release-verification-plan.md](specs/feat/0008-p4-sdk-release-verification-plan.md)
-- **ADRs**: [docs/adr/](docs/adr/README.md) — why a library not a mount, why direct use not sync, table ownership boundary
+- **P6 `DbLayout` design, implementation, and review**: [specs/feat/0014-db-layout-design.md](specs/feat/0014-db-layout-design.md), [specs/feat/0018-p6-db-layout-impl-plan.md](specs/feat/0018-p6-db-layout-impl-plan.md), [specs/feat/0020-p6-db-layout-review.md](specs/feat/0020-p6-db-layout-review.md)
+- **ADRs**: [docs/adr/](docs/adr/README.md) — why a library not a mount, why direct use not sync, field-level table ownership, the `file_graph` closure with fail-closed bound gates, capability profiles
 - **Research**: [docs/research/](docs/index.md#research) — competitive landscape survey and design spikes
 - **Specs index**: [specs/README.md](specs/README.md)
 
