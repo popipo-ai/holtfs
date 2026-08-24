@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use bytes::Bytes;
 use holtfs_core::{
     Actor, AdoptMode, DbAdapter, ErrorCode, Limits, RuntimeOptions, StorageAdapter, WorkspaceFs,
@@ -15,9 +15,10 @@ use crate::support::*;
 pub(crate) async fn l1_limits_contract(
     db: Arc<dyn DbAdapter>,
     storage: Arc<dyn StorageAdapter>,
+    host_seed: &HostSeed,
     label: &str,
 ) -> Result<()> {
-    l1_file_and_direct_node_limits(db.clone(), storage.clone(), label).await?;
+    l1_file_and_direct_node_limits(db.clone(), storage.clone(), host_seed, label).await?;
     l1_staged_node_limit(db.clone(), storage.clone(), label).await?;
     l1_search_limits(db, storage, label).await
 }
@@ -65,6 +66,7 @@ pub(crate) async fn l1_concurrent_node_limit_contract(
 pub(crate) async fn l1_file_and_direct_node_limits(
     db: Arc<dyn DbAdapter>,
     storage: Arc<dyn StorageAdapter>,
+    host_seed: &HostSeed,
     label: &str,
 ) -> Result<()> {
     let file_limits = Limits::builder()
@@ -122,9 +124,10 @@ pub(crate) async fn l1_file_and_direct_node_limits(
         "{label}: upload request did not enforce max_file_size"
     );
     let borrowed_key = format!("borrowed/limit-{}", Uuid::new_v4());
-    storage
-        .put(&borrowed_key, oversized, "application/octet-stream")
-        .await?;
+    host_seed
+        .put(&borrowed_key, oversized)
+        .await
+        .context("host-seed oversized borrowed object")?;
     let error = limited
         .adopt(
             &path("/borrowed.bin")?,

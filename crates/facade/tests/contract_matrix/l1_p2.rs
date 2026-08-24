@@ -225,15 +225,15 @@ pub(crate) async fn l1_adopt_error_contract(
 
 pub(crate) async fn l1_adopt_contract(
     fs: &WorkspaceFs,
-    storage: &dyn StorageAdapter,
+    host_seed: &HostSeed,
     label: &str,
 ) -> Result<String> {
     let borrowed_key = format!("imports/{}/existing.bin", Uuid::new_v4());
     let body = Bytes::from_static(b"matrix borrowed bytes");
-    storage
-        .put(&borrowed_key, body.clone(), "application/octet-stream")
+    host_seed
+        .put(&borrowed_key, body.clone())
         .await
-        .context("put L1 borrowed object")?;
+        .context("host-seed L1 borrowed object")?;
     let body_size = u64::try_from(body.len()).context("borrowed object length")?;
     l1_adopt_replay_and_cas_contract(fs, &borrowed_key, body_size, label).await?;
     ensure!(
@@ -471,7 +471,7 @@ pub(crate) async fn l1_expired_upload_gc_contract(
     .await
     .context("create expired L1 upload")?;
     storage
-        .put(&staging_key, body, "application/octet-stream")
+        .put(&managed(&staging_key), body, "application/octet-stream")
         .await
         .context("put expired L1 upload object")?;
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -502,6 +502,29 @@ pub(crate) async fn l1_expired_upload_gc_contract(
         "{label}: GC did not delete expired upload staging data"
     );
     Ok(())
+}
+
+/// 种一批 managed content 孤儿对象（GC 分批删除用例的夹具）。
+async fn seed_orphan_batch(
+    storage: &dyn StorageAdapter,
+    label: &str,
+    count: usize,
+) -> Result<Vec<String>> {
+    let mut orphan_keys = Vec::with_capacity(count);
+    for index in 0..count {
+        let orphan_body = format!("cleanup-orphan-{label}-{index}-{}", Uuid::new_v4());
+        let key = format!("content/{}", migration_checksum(&orphan_body));
+        storage
+            .put(
+                &managed(&key),
+                Bytes::from(orphan_body),
+                "application/octet-stream",
+            )
+            .await
+            .context("put multi-batch orphan")?;
+        orphan_keys.push(key);
+    }
+    Ok(orphan_keys)
 }
 
 pub(crate) async fn l1_cleanup_failure_gc_contract(
@@ -542,7 +565,11 @@ pub(crate) async fn l1_cleanup_failure_gc_contract(
     .await
     .context("create cleanup-failure upload")?;
     storage
-        .put(&staging_key, body.clone(), "application/octet-stream")
+        .put(
+            &managed(&staging_key),
+            body.clone(),
+            "application/octet-stream",
+        )
         .await
         .context("put cleanup-failure upload")?;
     fs.finalize_upload(upload_id)
@@ -557,20 +584,11 @@ pub(crate) async fn l1_cleanup_failure_gc_contract(
         "{label}: cleanup failure changed committed upload data"
     );
     storage
-        .head(&staging_key)
+        .head(&managed(&staging_key))
         .await
         .context("staging cleanup failure did not retain its object")?;
 
-    let mut orphan_keys = Vec::with_capacity(5);
-    for index in 0..5 {
-        let orphan_body = format!("cleanup-orphan-{label}-{index}-{}", Uuid::new_v4());
-        let key = format!("content/{}", migration_checksum(&orphan_body));
-        storage
-            .put(&key, Bytes::from(orphan_body), "application/octet-stream")
-            .await
-            .context("put multi-batch orphan")?;
-        orphan_keys.push(key);
-    }
+    let orphan_keys = seed_orphan_batch(&*storage, label, 5).await?;
     let first_report = fs
         .gc_orphans(GcOptions::new(
             Duration::from_nanos(1),
@@ -611,6 +629,7 @@ pub(crate) async fn l1_cleanup_failure_gc_contract(
 pub(crate) async fn l1_gc_contract(
     fs: &WorkspaceFs,
     storage: &dyn StorageAdapter,
+    host_seed: &HostSeed,
     borrowed_key: &str,
     pending_staging_key: Option<&str>,
     label: &str,
@@ -620,20 +639,19 @@ pub(crate) async fn l1_gc_contract(
     let unmanaged_key = format!("unmanaged/{}", Uuid::new_v4());
     storage
         .put(
-            &orphan_key,
+            &managed(&orphan_key),
             Bytes::from(orphan_body),
             "application/octet-stream",
         )
         .await
         .context("put L1 orphan object")?;
-    storage
+    host_seed
         .put(
             &unmanaged_key,
             Bytes::from_static(b"outside managed prefixes"),
-            "application/octet-stream",
         )
         .await
-        .context("put unmanaged-prefix object")?;
+        .context("host-seed unmanaged-prefix object")?;
     let too_young = fs
         .gc_orphans(GcOptions::new(
             Duration::from_mins(1),
@@ -647,7 +665,7 @@ pub(crate) async fn l1_gc_contract(
         "{label}: L1 GC deleted an object inside its grace period"
     );
     storage
-        .head(&orphan_key)
+        .head(&managed(&orphan_key))
         .await
         .context("L1 grace check deleted its young orphan")?;
     let dry_run = fs
@@ -663,7 +681,7 @@ pub(crate) async fn l1_gc_contract(
         "{label}: L1 GC dry run missed an orphan"
     );
     storage
-        .head(&orphan_key)
+        .head(&managed(&orphan_key))
         .await
         .context("L1 dry run deleted its orphan")?;
     let report = fs
@@ -680,23 +698,23 @@ pub(crate) async fn l1_gc_contract(
     );
     ensure!(
         storage
-            .head(&orphan_key)
+            .head(&managed(&orphan_key))
             .await
             .is_err_and(|error| error.code == ErrorCode::NotFound),
         "{label}: L1 GC orphan still exists"
     );
     storage
-        .head(borrowed_key)
+        .head(&borrowed(borrowed_key))
         .await
         .context("L1 GC deleted borrowed content")?;
     if let Some(staging_key) = pending_staging_key {
         storage
-            .head(staging_key)
+            .head(&managed(staging_key))
             .await
             .context("L1 GC deleted a pending upload")?;
     }
     storage
-        .head(&unmanaged_key)
+        .head(&borrowed(&unmanaged_key))
         .await
         .context("L1 GC deleted an object outside managed prefixes")?;
     fs.read(&path("/p2-atomic/data.bin")?)
@@ -709,16 +727,18 @@ pub(crate) async fn l1_p2_contract(
     fs: &WorkspaceFs,
     db: Arc<dyn DbAdapter>,
     storage: Arc<dyn StorageAdapter>,
+    host_seed: &HostSeed,
     label: &str,
 ) -> Result<()> {
     l1_staging_contract(fs, label).await?;
-    let borrowed_key = l1_adopt_contract(fs, &*storage, label).await?;
+    let borrowed_key = l1_adopt_contract(fs, host_seed, label).await?;
     l1_expired_upload_gc_contract(fs, &*db, &*storage, label).await?;
     let pending_staging_key = l1_upload_contract(fs, db.clone(), storage.clone(), label).await?;
     l1_cleanup_failure_gc_contract(db, storage.clone(), label).await?;
     l1_gc_contract(
         fs,
         &*storage,
+        host_seed,
         &borrowed_key,
         pending_staging_key.as_deref(),
         label,

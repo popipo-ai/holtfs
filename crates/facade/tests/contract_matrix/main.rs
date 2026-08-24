@@ -17,6 +17,7 @@ mod support;
 mod undo;
 
 use anyhow::{Context as _, Result};
+use holtfs_core::OssConfig;
 use testcontainers_modules::{
     minio::MinIO,
     postgres::Postgres,
@@ -32,7 +33,7 @@ use crate::{
     storage::storage_contract,
     support::{
         DbKind, MINIO_PORT, POSTGRES_PORT, S3_ACCESS_KEY, S3_SECRET_KEY, StorageKind,
-        create_minio_bucket, open_db, open_storage, verify_postgres_v1_upgrade,
+        create_minio_bucket, open_db, open_storage, oss_test_config, verify_postgres_v1_upgrade,
     },
     undo::undo_contract,
 };
@@ -42,12 +43,13 @@ async fn run_case(
     storage_kind: StorageKind,
     postgres_url: &str,
     minio_endpoint: &str,
+    oss_config: Option<&OssConfig>,
 ) -> Result<()> {
     let label = format!("{db_kind}+{storage_kind}");
     let db = open_db(db_kind, postgres_url)
         .await
         .with_context(|| format!("{label}: provision database"))?;
-    let storage = open_storage(storage_kind, minio_endpoint, Uuid::new_v4())
+    let storage = open_storage(storage_kind, minio_endpoint, oss_config, Uuid::new_v4())
         .with_context(|| format!("{label}: provision storage"))?;
     db_contract(&*db.adapter)
         .await
@@ -61,9 +63,14 @@ async fn run_case(
     host_transaction_contract(db_kind, &db, &label)
         .await
         .with_context(|| format!("{label}: host transaction contract"))?;
-    l1_contract(db.adapter.clone(), storage.adapter.clone(), &label)
-        .await
-        .with_context(|| format!("{label}: L1 contract"))?;
+    l1_contract(
+        db.adapter.clone(),
+        storage.adapter.clone(),
+        &storage.host_seed,
+        &label,
+    )
+    .await
+    .with_context(|| format!("{label}: L1 contract"))?;
     undo_contract(db.adapter.clone(), storage.adapter.clone(), &label)
         .await
         .with_context(|| format!("{label}: undo contract"))?;
@@ -112,7 +119,20 @@ async fn all_nine_adapter_combinations() -> Result<()> {
 
     for db_kind in [DbKind::Sqlite, DbKind::Postgres, DbKind::PostgresBound] {
         for storage_kind in [StorageKind::Memory, StorageKind::Local, StorageKind::S3] {
-            run_case(db_kind, storage_kind, &postgres_url, &minio_endpoint).await?;
+            run_case(db_kind, storage_kind, &postgres_url, &minio_endpoint, None).await?;
+        }
+    }
+    // 0015 D6：真实 OSS 凭证列——无凭证环境显式跳过（oss_test_config 已 log 原因）。
+    if let Some(oss) = oss_test_config() {
+        for db_kind in [DbKind::Sqlite, DbKind::Postgres, DbKind::PostgresBound] {
+            run_case(
+                db_kind,
+                StorageKind::Oss,
+                &postgres_url,
+                &minio_endpoint,
+                Some(&oss),
+            )
+            .await?;
         }
     }
     Ok(())

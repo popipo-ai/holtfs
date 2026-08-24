@@ -21,11 +21,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt as _;
 use holtfs_core::{
-    Actor, ByteStream, DbAdapter, ErrorCode, FsError, ObjectInfoStream, OpCtx, S3Config,
-    StorageAdapter, StorageCaps, WorkspacePath,
+    Actor, ByteStream, DbAdapter, ErrorCode, FsError, ObjectInfoStream, ObjectLocator, OpCtx,
+    OssConfig, S3Config, StorageAdapter, StorageCaps, WorkspacePath,
 };
 use holtfs_db::{PostgresAdapter, SqliteAdapter};
-use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
+use holtfs_storage::{LocalFsAdapter, MemoryAdapter, OssAdapter, S3Adapter};
 use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
 use sha2::{Digest as _, Sha256};
 use sqlx::{ConnectOptions as _, Executor as _, Row as _};
@@ -62,6 +62,8 @@ pub(crate) enum StorageKind {
     Memory,
     Local,
     S3,
+    /// 0015 D6：真实 OSS 凭证列（无 HOLTFS_TEST_OSS_* 环境时整列跳过）。
+    Oss,
 }
 
 impl fmt::Display for StorageKind {
@@ -70,13 +72,74 @@ impl fmt::Display for StorageKind {
             Self::Memory => f.write_str("memory"),
             Self::Local => f.write_str("local"),
             Self::S3 => f.write_str("s3"),
+            Self::Oss => f.write_str("oss"),
         }
     }
 }
 
 pub(crate) struct StorageFixture {
     pub(crate) adapter: Arc<dyn StorageAdapter>,
+    pub(crate) host_seed: HostSeed,
     pub(crate) _local_root: Option<TempDir>,
+}
+
+/// 宿主视角的种子写入（0015）：borrowed 命名空间的对象由宿主自有渠道写入，
+/// 不经 HoltFS storage port（port 对 borrowed 拒绝写——防线的另一面）。
+pub(crate) enum HostSeed {
+    Memory(MemoryAdapter),
+    Local(std::path::PathBuf),
+    S3 {
+        endpoint: String,
+    },
+    /// OSS 宿主侧种子：裸 OpenDAL operator（宿主自有 client，不经 port）。
+    Oss(opendal::Operator),
+}
+
+impl HostSeed {
+    pub(crate) async fn put(&self, key: &str, data: Bytes) -> Result<()> {
+        match self {
+            Self::Memory(adapter) => {
+                adapter
+                    .host_put(key, data, "application/octet-stream")
+                    .await;
+                Ok(())
+            }
+            Self::Local(root) => {
+                let path = root.join(key);
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .context("create host seed parent")?;
+                }
+                tokio::fs::write(&path, &data)
+                    .await
+                    .context("write host seed object")
+            }
+            Self::S3 { endpoint } => {
+                let endpoint = endpoint.parse().context("parse MinIO endpoint")?;
+                let bucket = Bucket::new(endpoint, UrlStyle::Path, S3_BUCKET, S3_REGION)
+                    .context("build host seed bucket request")?;
+                let credentials = Credentials::new(S3_ACCESS_KEY, S3_SECRET_KEY);
+                let action = bucket.put_object(Some(&credentials), key);
+                let url = action.sign(Duration::from_mins(1));
+                let response = reqwest::Client::new()
+                    .put(url)
+                    .body(data.to_vec())
+                    .send()
+                    .await
+                    .context("send host seed PUT")?;
+                if !response.status().is_success() {
+                    bail!("host seed PUT failed with {}", response.status());
+                }
+                Ok(())
+            }
+            Self::Oss(operator) => operator
+                .write(key, data.to_vec())
+                .await
+                .map(|_metadata| ())
+                .map_err(|_error| anyhow::anyhow!("oss host seed PUT failed")),
+        }
+    }
 }
 
 /// Fault-injection boundary for proving post-commit cleanup and GC convergence.
@@ -102,52 +165,60 @@ impl StorageAdapter for DeleteFailureStorage {
         self.inner.capabilities()
     }
 
-    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError> {
-        self.inner.put(key, data, mime).await
+    async fn put(&self, locator: &ObjectLocator, data: Bytes, mime: &str) -> Result<(), FsError> {
+        self.inner.put(locator, data, mime).await
     }
 
     async fn get(
         &self,
-        key: &str,
+        locator: &ObjectLocator,
         range: Option<Range<u64>>,
         max_bytes: NonZeroU64,
     ) -> Result<Bytes, FsError> {
-        self.inner.get(key, range, max_bytes).await
+        self.inner.get(locator, range, max_bytes).await
     }
 
-    async fn head(&self, key: &str) -> Result<holtfs_core::ObjectInfo, FsError> {
-        self.inner.head(key).await
+    async fn head(&self, locator: &ObjectLocator) -> Result<holtfs_core::ObjectInfo, FsError> {
+        self.inner.head(locator).await
     }
 
-    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError> {
-        self.inner.get_stream(key).await
+    async fn get_stream(&self, locator: &ObjectLocator) -> Result<ByteStream, FsError> {
+        self.inner.get_stream(locator).await
     }
 
     fn list_stream(&self, prefix: &str) -> ObjectInfoStream {
         self.inner.list_stream(prefix)
     }
 
-    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError> {
+    async fn copy(&self, from: &ObjectLocator, to: &ObjectLocator) -> Result<(), FsError> {
         self.inner.copy(from, to).await
     }
 
-    async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
-        self.inner.presign_get(key, ttl).await
+    async fn presign_get(&self, locator: &ObjectLocator, ttl: Duration) -> Result<String, FsError> {
+        self.inner.presign_get(locator, ttl).await
     }
 
-    async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
-        self.inner.presign_put(key, ttl).await
+    async fn presign_put(&self, locator: &ObjectLocator, ttl: Duration) -> Result<String, FsError> {
+        self.inner.presign_put(locator, ttl).await
     }
 
-    async fn delete(&self, key: &str) -> Result<(), FsError> {
-        if key == self.failed_key && self.enabled.load(Ordering::Relaxed) {
+    async fn delete(&self, locator: &ObjectLocator) -> Result<(), FsError> {
+        if locator.key() == self.failed_key && self.enabled.load(Ordering::Relaxed) {
             return Err(FsError::new(
                 ErrorCode::Backend,
                 "injected storage delete failure",
             ));
         }
-        self.inner.delete(key).await
+        self.inner.delete(locator).await
     }
+}
+
+pub(crate) fn managed(key: &str) -> ObjectLocator {
+    ObjectLocator::managed(key).expect("valid managed locator")
+}
+
+pub(crate) fn borrowed(key: &str) -> ObjectLocator {
+    ObjectLocator::borrowed(key).expect("valid borrowed locator")
 }
 
 pub(crate) fn path(value: &str) -> Result<WorkspacePath> {
@@ -570,21 +641,52 @@ pub(crate) async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle
     }
 }
 
+/// 0015 D6：真实 OSS 凭证（CI secret；缺任一必填项则整列跳过）。
+pub(crate) fn oss_test_config() -> Option<OssConfig> {
+    let read = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let (Some(endpoint), Some(bucket), Some(access_key_id), Some(access_key_secret)) = (
+        read("HOLTFS_TEST_OSS_ENDPOINT"),
+        read("HOLTFS_TEST_OSS_BUCKET"),
+        read("HOLTFS_TEST_OSS_ACCESS_KEY_ID"),
+        read("HOLTFS_TEST_OSS_ACCESS_KEY_SECRET"),
+    ) else {
+        eprintln!("matrix oss column skipped: HOLTFS_TEST_OSS_* credentials are not fully set");
+        return None;
+    };
+    Some(
+        OssConfig::builder()
+            .endpoint(endpoint)
+            .bucket(bucket)
+            .access_key_id(access_key_id)
+            .access_key_secret(access_key_secret)
+            .presign_endpoint(read("HOLTFS_TEST_OSS_PRESIGN_ENDPOINT"))
+            .security_token(read("HOLTFS_TEST_OSS_SECURITY_TOKEN"))
+            .managed_prefix("holtfs-matrix".to_string())
+            .build(),
+    )
+}
+
 pub(crate) fn open_storage(
     kind: StorageKind,
     minio_endpoint: &str,
+    oss_config: Option<&OssConfig>,
     case_id: Uuid,
 ) -> Result<StorageFixture> {
     match kind {
-        StorageKind::Memory => Ok(StorageFixture {
-            adapter: Arc::new(MemoryAdapter::new()),
-            _local_root: None,
-        }),
+        StorageKind::Memory => {
+            let adapter = MemoryAdapter::new();
+            Ok(StorageFixture {
+                adapter: Arc::new(adapter.clone()),
+                host_seed: HostSeed::Memory(adapter),
+                _local_root: None,
+            })
+        }
         StorageKind::Local => {
             let root = tempfile::tempdir().context("create local storage contract root")?;
             let adapter = LocalFsAdapter::new(root.path());
             Ok(StorageFixture {
                 adapter: Arc::new(adapter),
+                host_seed: HostSeed::Local(root.path().to_path_buf()),
                 _local_root: Some(root),
             })
         }
@@ -600,6 +702,31 @@ pub(crate) fn open_storage(
             let adapter = S3Adapter::new(&config).context("build S3 contract adapter")?;
             Ok(StorageFixture {
                 adapter: Arc::new(adapter),
+                host_seed: HostSeed::S3 {
+                    endpoint: minio_endpoint.to_string(),
+                },
+                _local_root: None,
+            })
+        }
+        StorageKind::Oss => {
+            let base = oss_config.context("oss column requires HOLTFS_TEST_OSS_* env")?;
+            let config = OssConfig::builder()
+                .endpoint(base.endpoint.clone())
+                .bucket(base.bucket.clone())
+                .access_key_id(base.access_key_id.clone())
+                .access_key_secret(base.access_key_secret.clone())
+                .presign_endpoint(base.presign_endpoint.clone())
+                .security_token(base.security_token.clone())
+                .managed_prefix(format!("{}/{case_id}", base.managed_prefix))
+                .addressing_style(base.addressing_style)
+                .presign_addressing_style(base.presign_addressing_style)
+                .build();
+            let adapter = OssAdapter::new(&config).context("build OSS contract adapter")?;
+            let host_operator = holtfs_storage::oss::build_raw_oss_operator(&config)
+                .context("build OSS host channel")?;
+            Ok(StorageFixture {
+                adapter: Arc::new(adapter),
+                host_seed: HostSeed::Oss(host_operator),
                 _local_root: None,
             })
         }

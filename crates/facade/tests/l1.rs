@@ -316,10 +316,10 @@ async fn l1_staging_is_invisible_atomic_and_replayable() {
 async fn prepare_borrowed_object(fs: &WorkspaceFs, storage: &MemoryAdapter) -> &'static str {
     let borrowed_key = "imports/existing.bin";
     let borrowed = Bytes::from_static(b"borrowed bytes");
+    // 宿主侧种子：borrowed 对象经宿主自有渠道写入（0015 port 防线不经 port）。
     storage
-        .put(borrowed_key, borrowed.clone(), "application/octet-stream")
-        .await
-        .expect("put borrowed fixture");
+        .host_put(borrowed_key, borrowed.clone(), "application/octet-stream")
+        .await;
     fs.adopt(
         &p("/borrowed.bin"),
         borrowed_key,
@@ -377,7 +377,7 @@ async fn l1_adopt_and_gc_preserve_owned_and_borrowed_references() {
     let orphan_key = format!("content/{}", sha256(b"orphan bytes"));
     storage
         .put(
-            &orphan_key,
+            &holtfs_core::ObjectLocator::managed(orphan_key.clone()).expect("managed locator"),
             Bytes::from_static(b"orphan bytes"),
             "application/octet-stream",
         )
@@ -394,7 +394,7 @@ async fn l1_adopt_and_gc_preserve_owned_and_borrowed_references() {
     assert!(dry_run.would_delete_keys.contains(&orphan_key));
     assert!(dry_run.protected_objects >= 2);
     storage
-        .head(&orphan_key)
+        .head(&holtfs_core::ObjectLocator::managed(orphan_key.clone()).expect("managed locator"))
         .await
         .expect("dry run preserves orphan");
 
@@ -408,14 +408,16 @@ async fn l1_adopt_and_gc_preserve_owned_and_borrowed_references() {
     assert!(report.deleted_keys.contains(&orphan_key));
     assert_eq!(
         storage
-            .head(&orphan_key)
+            .head(
+                &holtfs_core::ObjectLocator::managed(orphan_key.clone()).expect("managed locator")
+            )
             .await
             .expect_err("orphan must be deleted")
             .code,
         ErrorCode::NotFound
     );
     storage
-        .head(borrowed_key)
+        .head(&holtfs_core::ObjectLocator::borrowed(borrowed_key).expect("borrowed locator"))
         .await
         .expect("borrowed key must remain outside managed GC prefixes");
     fs.read(&p("/managed.bin"))

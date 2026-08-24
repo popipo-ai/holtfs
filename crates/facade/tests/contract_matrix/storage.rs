@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
 use futures::TryStreamExt as _;
-use holtfs_core::{ErrorCode, StorageAdapter};
+use holtfs_core::{ErrorCode, ObjectLocator, StorageAdapter};
 use uuid::Uuid;
 
 use crate::support::*;
@@ -17,31 +17,32 @@ pub(crate) async fn storage_read_contract(
     label: &str,
     key: &str,
 ) -> Result<Bytes> {
+    let locator = managed(key);
     storage
         .put(
-            key,
+            &locator,
             Bytes::from_static(b"0123456789"),
             "application/octet-stream",
         )
         .await
         .with_context(|| format!("{label}: put object"))?;
     let full = storage
-        .get(key, None, byte_limit(64))
+        .get(&locator, None, byte_limit(64))
         .await
         .with_context(|| format!("{label}: get object"))?;
     ensure!(&full[..] == b"0123456789", "{label}: full read mismatch");
     let range = storage
-        .get(key, Some(2..6), byte_limit(4))
+        .get(&locator, Some(2..6), byte_limit(4))
         .await
         .with_context(|| format!("{label}: range read"))?;
     ensure!(&range[..] == b"2345", "{label}: range read mismatch");
-    let bounded = storage.get(key, None, byte_limit(9)).await;
+    let bounded = storage.get(&locator, None, byte_limit(9)).await;
     ensure!(
         bounded.is_err_and(|error| error.code == ErrorCode::QuotaExceeded),
         "{label}: bounded get did not return quota_exceeded"
     );
     let head = storage
-        .head(key)
+        .head(&locator)
         .await
         .with_context(|| format!("{label}: head object"))?;
     ensure!(head.key == key, "{label}: head returned wrong logical key");
@@ -52,7 +53,7 @@ pub(crate) async fn storage_read_contract(
     );
     let streamed = collect_storage_bytes(
         storage
-            .get_stream(key)
+            .get_stream(&locator)
             .await
             .with_context(|| format!("{label}: open byte stream"))?,
     )
@@ -70,26 +71,28 @@ pub(crate) async fn storage_copy_and_list_contract(
 ) -> Result<()> {
     storage
         .put(
-            copy_key,
+            &managed(copy_key),
             Bytes::from_static(b"old"),
             "application/octet-stream",
         )
         .await
         .with_context(|| format!("{label}: seed copy destination"))?;
     storage
-        .copy(key, copy_key)
+        .copy(&managed(key), &managed(copy_key))
         .await
         .with_context(|| format!("{label}: copy object"))?;
     let copied = storage
-        .get(copy_key, None, byte_limit(64))
+        .get(&managed(copy_key), None, byte_limit(64))
         .await
         .with_context(|| format!("{label}: read copied object"))?;
     ensure!(copied == source, "{label}: copied bytes mismatch");
     storage
-        .copy(key, key)
+        .copy(&managed(key), &managed(key))
         .await
         .with_context(|| format!("{label}: same-key copy"))?;
-    let missing_copy = storage.copy(&format!("{key}.missing"), copy_key).await;
+    let missing_copy = storage
+        .copy(&managed(&format!("{key}.missing")), &managed(copy_key))
+        .await;
     ensure!(
         missing_copy.is_err_and(|error| error.code == ErrorCode::NotFound),
         "{label}: missing copy source did not return not_found"
@@ -143,28 +146,79 @@ pub(crate) async fn storage_boundary_contract(
     key: &str,
     copy_key: &str,
 ) -> Result<()> {
+    // 非法 key 在 locator 构造边界即被拒绝（类型即校验，adapter 永远见不到它们）。
     for invalid in ["/absolute", "../escape", "a/./b", "a//b", "nul\0key"] {
-        let Err(error) = storage
-            .put(
-                invalid,
-                Bytes::from_static(b"x"),
-                "application/octet-stream",
-            )
-            .await
-        else {
-            bail!("{label}: invalid key {invalid:?} unexpectedly succeeded");
-        };
         ensure!(
-            error.code == ErrorCode::InvalidPath,
-            "{label}: invalid key returned {}",
-            error.code
+            ObjectLocator::managed(invalid).is_err() && ObjectLocator::borrowed(invalid).is_err(),
+            "{label}: invalid key {invalid:?} unexpectedly constructed a locator"
         );
     }
 
-    let presign = storage.presign_get(key, Duration::from_mins(1)).await;
+    // 0015 §2.4 防线：borrowed 拒绝变更类操作；只读路径是正当的。
+    let borrowed_locator = borrowed("prod/legacy/existing.bin");
+    for (operation, outcome) in [
+        ("delete", storage.delete(&borrowed_locator).await),
+        (
+            "put",
+            storage
+                .put(
+                    &borrowed_locator,
+                    Bytes::from_static(b"x"),
+                    "application/octet-stream",
+                )
+                .await,
+        ),
+    ] {
+        let Err(error) = outcome else {
+            bail!("{label}: {operation} on borrowed unexpectedly succeeded");
+        };
+        ensure!(
+            error.code == ErrorCode::InvalidInput
+                && error.constraint.as_deref() == Some("borrowed_object_immutable"),
+            "{label}: {operation} on borrowed returned {} ({:?})",
+            error.code,
+            error.constraint
+        );
+    }
+    let copy_from_borrowed = storage.copy(&borrowed_locator, &managed(key)).await;
+    ensure!(
+        copy_from_borrowed.is_err_and(|error| error.code == ErrorCode::InvalidInput),
+        "{label}: copy from borrowed did not return invalid_input"
+    );
+    let presign_put_borrowed = storage
+        .presign_put(&borrowed_locator, Duration::from_mins(1))
+        .await;
+    ensure!(
+        presign_put_borrowed.is_err_and(|error| error.code == ErrorCode::InvalidInput),
+        "{label}: presign_put on borrowed did not return invalid_input"
+    );
+    // presign_put 只允许 staging 逻辑 key（即使 managed）。
+    let presign_put_content = storage
+        .presign_put(
+            &managed("content/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            Duration::from_mins(1),
+        )
+        .await;
+    ensure!(
+        presign_put_content.is_err_and(|error| error.code == ErrorCode::InvalidInput),
+        "{label}: presign_put on content key did not return invalid_input"
+    );
+
+    let presign = storage
+        .presign_get(&managed(key), Duration::from_mins(1))
+        .await;
     if storage.capabilities().presign_get {
         let url = presign.with_context(|| format!("{label}: presign GET"))?;
         ensure!(url.starts_with("http"), "{label}: malformed presign URL");
+        // borrowed 读的 presign 同样是正当路径（adopt 场景）。
+        let borrowed_url = storage
+            .presign_get(&borrowed_locator, Duration::from_mins(1))
+            .await
+            .with_context(|| format!("{label}: presign GET for borrowed"))?;
+        ensure!(
+            borrowed_url.starts_with("http"),
+            "{label}: malformed borrowed presign URL"
+        );
     } else {
         let Err(error) = presign else {
             bail!("{label}: presign unexpectedly succeeded");
@@ -177,22 +231,25 @@ pub(crate) async fn storage_boundary_contract(
     }
 
     storage
-        .delete(key)
+        .delete(&managed(key))
         .await
         .with_context(|| format!("{label}: delete object"))?;
     ensure!(
-        storage.get(key, None, byte_limit(64)).await.is_err(),
+        storage
+            .get(&managed(key), None, byte_limit(64))
+            .await
+            .is_err(),
         "{label}: deleted object remained readable"
     );
     storage
-        .delete(copy_key)
+        .delete(&managed(copy_key))
         .await
         .with_context(|| format!("{label}: delete copied object"))?;
     Ok(())
 }
 
 pub(crate) async fn storage_contract(storage: &dyn StorageAdapter, label: &str) -> Result<()> {
-    let key = format!("contract/{}/payload.bin", Uuid::new_v4());
+    let key = format!("staging/contract/{}/payload.bin", Uuid::new_v4());
     let copy_key = key.replace("payload.bin", "payload-copy.bin");
     let source = storage_read_contract(storage, label, &key).await?;
     storage_copy_and_list_contract(storage, label, &key, &copy_key, &source).await?;

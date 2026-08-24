@@ -37,6 +37,7 @@ bytes.workspace = true
 chrono.workspace = true
 anyhow.workspace = true
 futures.workspace = true
+opendal.workspace = true
 reqwest.workspace = true
 rusty-s3.workspace = true
 serde.workspace = true

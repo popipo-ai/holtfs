@@ -219,6 +219,7 @@ pub(crate) async fn l1_error_contract(fs: &WorkspaceFs, label: &str) -> Result<(
 pub(crate) async fn l1_contract(
     db: Arc<dyn DbAdapter>,
     storage: Arc<dyn StorageAdapter>,
+    host_seed: &HostSeed,
     label: &str,
 ) -> Result<()> {
     let workspace_id = Uuid::new_v4();
@@ -234,6 +235,6 @@ pub(crate) async fn l1_contract(
     l1_external_contract(&fs, &*storage, label).await?;
     l1_search_move_and_audit_contract(&fs, label).await?;
     l1_error_contract(&fs, label).await?;
-    l1_limits_contract(db.clone(), storage.clone(), label).await?;
-    l1_p2_contract(&fs, db, storage, label).await
+    l1_limits_contract(db.clone(), storage.clone(), host_seed, label).await?;
+    l1_p2_contract(&fs, db, storage, host_seed, label).await
 }
