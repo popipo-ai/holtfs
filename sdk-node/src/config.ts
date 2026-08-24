@@ -77,6 +77,23 @@ export type StorageConfig =
       readonly secretAccessKey: string;
       readonly pathStyle?: boolean;
       readonly prefix?: string;
+    }
+  | {
+      /** Native Aliyun OSS (spec 0015): dual endpoints and optional STS. */
+      readonly kind: "oss";
+      /** Server-request endpoint; use the internal endpoint inside the VPC. */
+      readonly endpoint: string;
+      /** Browser-reachable endpoint used only for presigned URLs. */
+      readonly presignEndpoint?: string;
+      readonly bucket: string;
+      readonly accessKeyId: string;
+      readonly accessKeySecret: string;
+      /** STS token; long-lived processes should prefer environment/role refresh. */
+      readonly securityToken?: string;
+      /** Physical prefix for HoltFS-managed objects; defaults to `holtfs`. */
+      readonly managedPrefix?: string;
+      readonly addressingStyle?: "virtual" | "path" | "cname";
+      readonly presignAddressingStyle?: "virtual" | "path" | "cname";
     };
 
 export interface Limits {
@@ -118,6 +135,15 @@ interface NativeConfig {
   s3SecretAccessKey: string | null;
   s3PathStyle: boolean;
   s3Prefix: string;
+  ossEndpoint: string | null;
+  ossPresignEndpoint: string | null;
+  ossBucket: string | null;
+  ossAccessKeyId: string | null;
+  ossAccessKeySecret: string | null;
+  ossSecurityToken: string | null;
+  ossManagedPrefix: string;
+  ossAddressingStyle: string;
+  ossPresignAddressingStyle: string | null;
   inlineThreshold: number;
   maxFileSize: number;
   maxNodesPerWorkspace: number;
@@ -189,6 +215,15 @@ export function encodeConfig(config: Config): { readonly json: string; readonly 
     s3SecretAccessKey: null,
     s3PathStyle: true,
     s3Prefix: "",
+    ossEndpoint: null,
+    ossPresignEndpoint: null,
+    ossBucket: null,
+    ossAccessKeyId: null,
+    ossAccessKeySecret: null,
+    ossSecurityToken: null,
+    ossManagedPrefix: "holtfs",
+    ossAddressingStyle: "virtual",
+    ossPresignAddressingStyle: null,
     inlineThreshold: positiveInteger(config.inlineThreshold ?? DEFAULTS.inlineThreshold, "inline_threshold"),
     maxFileSize: positiveInteger(limits.maxFileSize ?? DEFAULTS.maxFileSize, "max_file_size"),
     maxNodesPerWorkspace: positiveInteger(limits.maxNodesPerWorkspace ?? DEFAULTS.maxNodesPerWorkspace, "max_nodes_per_workspace"),
@@ -236,11 +271,46 @@ export function encodeConfig(config: Config): { readonly json: string; readonly 
     native.s3SecretAccessKey = storage.secretAccessKey;
     native.s3PathStyle = storage.pathStyle ?? true;
     native.s3Prefix = storage.prefix ?? "";
+  } else if (storage.kind === "oss") {
+    const required: ReadonlyArray<readonly [string, unknown]> = [
+      ["oss_endpoint", storage.endpoint],
+      ["oss_bucket", storage.bucket],
+      ["oss_access_key_id", storage.accessKeyId],
+      ["oss_access_key_secret", storage.accessKeySecret],
+    ];
+    for (const [constraint, value] of required) {
+      if (typeof value !== "string" || value.trim() === "") {
+        throw invalidInput("required OSS configuration is empty", constraint);
+      }
+    }
+    const addressingStyle = storage.addressingStyle ?? "virtual";
+    ossAddressingStyle(addressingStyle, "oss_addressing_style");
+    if (storage.presignAddressingStyle !== undefined) {
+      ossAddressingStyle(storage.presignAddressingStyle, "oss_presign_addressing_style");
+    }
+    optionalString(storage.presignEndpoint, "oss_presign_endpoint");
+    optionalString(storage.securityToken, "oss_security_token");
+    optionalString(storage.managedPrefix, "oss_managed_prefix");
+    native.ossEndpoint = storage.endpoint;
+    native.ossPresignEndpoint = storage.presignEndpoint ?? null;
+    native.ossBucket = storage.bucket;
+    native.ossAccessKeyId = storage.accessKeyId;
+    native.ossAccessKeySecret = storage.accessKeySecret;
+    native.ossSecurityToken = storage.securityToken ?? null;
+    native.ossManagedPrefix = storage.managedPrefix ?? "holtfs";
+    native.ossAddressingStyle = addressingStyle;
+    native.ossPresignAddressingStyle = storage.presignAddressingStyle ?? null;
   } else {
-    throw invalidInput("storage kind must be memory, local, or s3", "storage_kind");
+    throw invalidInput("storage kind must be memory, local, s3, or oss", "storage_kind");
   }
   optionalBoolean(config.migrate, "migrate");
   return { json: JSON.stringify(native), maxFileSize: native.maxFileSize };
+}
+
+function ossAddressingStyle(value: string, constraint: string): void {
+  if (value !== "virtual" && value !== "path" && value !== "cname") {
+    throw invalidInput("OSS addressing style must be virtual, path, or cname", constraint);
+  }
 }
 
 /** Render the DbLayout JSON document in holtfs-core's serde shape. */

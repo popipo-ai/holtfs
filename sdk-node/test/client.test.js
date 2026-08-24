@@ -400,3 +400,80 @@ test("adopt, GC, and unsupported upload preserve storage ownership", async (t) =
   await assert.rejects(access(path.join(storageRoot, ...fixture.orphan_key.split("/"))), { code: "ENOENT" });
   assert.deepEqual([...(await client.read(fixture.borrowed_path)).data], fixture.borrowed_content_bytes);
 });
+
+test("oss storage config parity (0015)", async (t) => {
+  const oss = fixture.oss_storage_config;
+  // Full-shape config opens a client: backend construction performs no network I/O.
+  const client = await openClient(t, undefined, {
+    kind: "oss",
+    endpoint: oss.endpoint,
+    presignEndpoint: oss.presign_endpoint,
+    bucket: oss.bucket,
+    accessKeyId: oss.access_key_id,
+    accessKeySecret: oss.access_key_secret,
+    securityToken: oss.security_token,
+    managedPrefix: oss.managed_prefix,
+    addressingStyle: oss.addressing_style,
+    presignAddressingStyle: oss.presign_addressing_style,
+  });
+  await client.close();
+
+  // Missing a required field fails at the boundary with the stable constraint.
+  await assert.rejects(
+    Client.open(
+      {
+        database: { url: "sqlite://oss-missing.db" },
+        storage: { kind: "oss", bucket: oss.bucket, accessKeyId: oss.access_key_id, accessKeySecret: oss.access_key_secret },
+      },
+      fixture.workspace_id,
+      "agent:node/oss-missing",
+    ),
+    (error) => error instanceof HoltFsError && error.constraint === "oss_endpoint",
+  );
+
+  // Unknown addressing styles are rejected without echoing the rejected value.
+  await assert.rejects(
+    Client.open(
+      {
+        database: { url: "sqlite://oss-style.db" },
+        storage: {
+          kind: "oss",
+          endpoint: oss.endpoint,
+          bucket: oss.bucket,
+          accessKeyId: oss.access_key_id,
+          accessKeySecret: oss.access_key_secret,
+          addressingStyle: "dns-magic",
+        },
+      },
+      fixture.workspace_id,
+      "agent:node/oss-style",
+    ),
+    (error) =>
+      error instanceof HoltFsError &&
+      error.constraint === "oss_addressing_style" &&
+      !error.message.includes("dns-magic"),
+  );
+
+  // A native-side failure must not render the credentials (0012 redaction).
+  await assert.rejects(
+    Client.open(
+      {
+        database: { url: "sqlite://oss-redaction.db" },
+        storage: {
+          kind: "oss",
+          endpoint: oss.endpoint,
+          bucket: oss.bucket,
+          accessKeyId: oss.access_key_id,
+          accessKeySecret: oss.access_key_secret,
+          managedPrefix: "/absolute",
+        },
+      },
+      fixture.workspace_id,
+      "agent:node/oss-redaction",
+    ),
+    (error) =>
+      error instanceof HoltFsError &&
+      !error.message.includes(oss.access_key_secret) &&
+      !error.message.includes(oss.access_key_id),
+  );
+});

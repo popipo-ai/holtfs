@@ -46,6 +46,17 @@ type sdkContractFixture struct {
 	UndoContent       []byte   `json:"undo_content_bytes"`
 	UndoReplacement   []byte   `json:"undo_replacement_bytes"`
 	UndoRevertedCount int      `json:"undo_reverted_count"`
+	OssStorageConfig  struct {
+		Endpoint               string `json:"endpoint"`
+		PresignEndpoint        string `json:"presign_endpoint"`
+		Bucket                 string `json:"bucket"`
+		AccessKeyID            string `json:"access_key_id"`
+		AccessKeySecret        string `json:"access_key_secret"`
+		SecurityToken          string `json:"security_token"`
+		ManagedPrefix          string `json:"managed_prefix"`
+		AddressingStyle        string `json:"addressing_style"`
+		PresignAddressingStyle string `json:"presign_addressing_style"`
+	} `json:"oss_storage_config"`
 }
 
 func TestVerticalFacade(t *testing.T) {
@@ -404,6 +415,101 @@ func TestConfigurationDiagnosticsRedactSecrets(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestOssStorageConfigParity pins the shared fixture's oss_storage_config across
+// every SDK: encoding must emit the identical FFI shape, diagnostics must redact
+// credentials, and missing required fields must fail at the boundary.
+func TestOssStorageConfigParity(t *testing.T) {
+	fixture := loadSDKContractFixture(t).OssStorageConfig
+	config := Config{
+		Database: DatabaseConfig{URL: "sqlite://oss-parity.db"},
+		Storage: StorageConfig{
+			Kind: StorageOSS,
+			Oss: &OssConfig{
+				Endpoint:               fixture.Endpoint,
+				PresignEndpoint:        fixture.PresignEndpoint,
+				Bucket:                 fixture.Bucket,
+				AccessKeyID:            fixture.AccessKeyID,
+				AccessKeySecret:        fixture.AccessKeySecret,
+				SecurityToken:          fixture.SecurityToken,
+				ManagedPrefix:          fixture.ManagedPrefix,
+				AddressingStyle:        fixture.AddressingStyle,
+				PresignAddressingStyle: fixture.PresignAddressingStyle,
+			},
+		},
+	}
+	ffiConfig, err := config.bindingConfig()
+	if err != nil {
+		t.Fatalf("encode OSS config: %v", err)
+	}
+	checks := map[string]string{
+		"endpoint":                 dereference(ffiConfig.OssEndpoint),
+		"presign_endpoint":         dereference(ffiConfig.OssPresignEndpoint),
+		"bucket":                   dereference(ffiConfig.OssBucket),
+		"access_key_id":            dereference(ffiConfig.OssAccessKeyId),
+		"access_key_secret":        dereference(ffiConfig.OssAccessKeySecret),
+		"security_token":           dereference(ffiConfig.OssSecurityToken),
+		"managed_prefix":           ffiConfig.OssManagedPrefix,
+		"addressing_style":         ffiConfig.OssAddressingStyle,
+		"presign_addressing_style": dereference(ffiConfig.OssPresignAddressingStyle),
+	}
+	for field, actual := range checks {
+		expected := map[string]string{
+			"endpoint":                 fixture.Endpoint,
+			"presign_endpoint":         fixture.PresignEndpoint,
+			"bucket":                   fixture.Bucket,
+			"access_key_id":            fixture.AccessKeyID,
+			"access_key_secret":        fixture.AccessKeySecret,
+			"security_token":           fixture.SecurityToken,
+			"managed_prefix":           fixture.ManagedPrefix,
+			"addressing_style":         fixture.AddressingStyle,
+			"presign_addressing_style": fixture.PresignAddressingStyle,
+		}[field]
+		if actual != expected {
+			t.Fatalf("oss field %s mismatch: %q != %q", field, actual, expected)
+		}
+	}
+
+	// Diagnostics must never render credentials.
+	rendered := fmt.Sprintf("%#v", *config.Storage.Oss)
+	for _, secret := range []string{fixture.AccessKeySecret, fixture.SecurityToken, fixture.AccessKeyID} {
+		if bytes.Contains([]byte(rendered), []byte(secret)) {
+			t.Fatalf("OssConfig diagnostics leaked a credential: %s", rendered)
+		}
+	}
+
+	// Missing a required field fails at the SDK boundary with the stable constraint.
+	missing := Config{
+		Database: DatabaseConfig{URL: "sqlite://oss-missing.db"},
+		Storage:  StorageConfig{Kind: StorageOSS, Oss: &OssConfig{Bucket: "b", AccessKeyID: "i", AccessKeySecret: "s"}},
+	}
+	if _, err := missing.bindingConfig(); err == nil {
+		t.Fatal("missing oss endpoint must fail")
+	} else {
+		var fsErr *FsError
+		if !errors.As(err, &fsErr) || fsErr.Constraint == nil || *fsErr.Constraint != "oss_endpoint" {
+			t.Fatalf("missing-field constraint mismatch: %v", err)
+		}
+	}
+
+	// Unknown addressing styles fail before reaching the FFI.
+	badStyle := config
+	bad := *config.Storage.Oss
+	bad.AddressingStyle = "dns-magic"
+	badStyle.Storage.Oss = &bad
+	if _, err := badStyle.bindingConfig(); err == nil {
+		t.Fatal("unknown addressing style must fail")
+	} else if strings.Contains(err.Error(), "dns-magic") {
+		t.Fatalf("error echoed the rejected input: %v", err)
+	}
+}
+
+func dereference(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }
 
 func openTestClient(t *testing.T) *Client {

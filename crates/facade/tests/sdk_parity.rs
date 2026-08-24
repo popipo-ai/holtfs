@@ -40,6 +40,8 @@ struct ContractFixture {
     undo_content_bytes: Vec<u8>,
     undo_replacement_bytes: Vec<u8>,
     undo_reverted_count: usize,
+    /// 0015：OSS storage config parity（各 SDK encode 同一 FFI 形状；sdk-ffi 测试逐字段断言）。
+    oss_storage_config: serde_json::Value,
 }
 
 fn fixture() -> ContractFixture {
@@ -55,6 +57,21 @@ fn path(value: &str) -> WorkspacePath {
 async fn shared_sdk_facade_contract() {
     let fixture = fixture();
     assert_eq!(fixture.version, 1);
+    // 0015：OSS storage config 块在四语言 runner 中均被断言（sdk-ffi 测试逐字段
+    // roundtrip 经 FFI 到 FsConfig）；此处钉住 fixture 必填键，防止 fixture 漂移。
+    for required in [
+        "endpoint",
+        "bucket",
+        "access_key_id",
+        "access_key_secret",
+        "managed_prefix",
+        "addressing_style",
+    ] {
+        assert!(
+            fixture.oss_storage_config.get(required).is_some(),
+            "fixture oss_storage_config is missing {required}"
+        );
+    }
     let database_url = format!(
         "sqlite:file:holtfs_sdk_parity_{}?mode=memory&cache=shared",
         Uuid::new_v4().simple()

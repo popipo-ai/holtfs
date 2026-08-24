@@ -24,8 +24,8 @@ use bytes::Bytes;
 use dashmap::{DashMap, mapref::entry::Entry};
 use holtfs::{
     Actor, AdoptMode, ConflictPolicy, DbConfig, DbLayout, ErrorCode, FsConfig, FsError, GcOptions,
-    Limits, NodeStat, S3Config, Savepoint, Shell, StagingSession, StorageBackend, StorageConfig,
-    UndoOpts, WorkspaceFs, WorkspacePath, WriteOpts,
+    Limits, NodeStat, OssAddressingStyle, OssConfig, S3Config, Savepoint, Shell, StagingSession,
+    StorageBackend, StorageConfig, UndoOpts, WorkspaceFs, WorkspacePath, WriteOpts,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Runtime, sync::Notify, task::JoinError};
@@ -69,6 +69,24 @@ pub struct FfiConfig {
     pub s3_path_style: bool,
     /// Prefix applied to managed object keys.
     pub s3_prefix: String,
+    /// OSS server-request endpoint (0015; use the internal endpoint inside the VPC).
+    pub oss_endpoint: Option<String>,
+    /// OSS endpoint used only for presigned URLs (browser-reachable public endpoint).
+    pub oss_presign_endpoint: Option<String>,
+    /// OSS bucket.
+    pub oss_bucket: Option<String>,
+    /// OSS access key id.
+    pub oss_access_key_id: Option<String>,
+    /// OSS access key secret.
+    pub oss_access_key_secret: Option<String>,
+    /// OSS STS security token.
+    pub oss_security_token: Option<String>,
+    /// Physical prefix applied to HoltFS-managed OSS object keys.
+    pub oss_managed_prefix: String,
+    /// OSS addressing style for server requests: `virtual`, `path`, or `cname`.
+    pub oss_addressing_style: String,
+    /// OSS addressing style for presigned URLs (defaults to the server style).
+    pub oss_presign_addressing_style: Option<String>,
     /// Inline content threshold in bytes.
     pub inline_threshold: u64,
     /// Maximum whole-file size.
@@ -143,6 +161,27 @@ impl std::fmt::Debug for FfiConfig {
             )
             .field("s3_path_style", &self.s3_path_style)
             .field("s3_prefix", &self.s3_prefix)
+            .field("oss_endpoint", &self.oss_endpoint)
+            .field("oss_presign_endpoint", &self.oss_presign_endpoint)
+            .field("oss_bucket", &self.oss_bucket)
+            .field(
+                "oss_access_key_id",
+                &self.oss_access_key_id.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "oss_access_key_secret",
+                &self.oss_access_key_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "oss_security_token",
+                &self.oss_security_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("oss_managed_prefix", &self.oss_managed_prefix)
+            .field("oss_addressing_style", &self.oss_addressing_style)
+            .field(
+                "oss_presign_addressing_style",
+                &self.oss_presign_addressing_style,
+            )
             .field("inline_threshold", &self.inline_threshold)
             .field("max_file_size", &self.max_file_size)
             .field("max_nodes_per_workspace", &self.max_nodes_per_workspace)
@@ -209,9 +248,37 @@ impl FfiConfig {
                     .prefix(self.s3_prefix.clone())
                     .build(),
             ),
+            "oss" => StorageBackend::Oss(
+                OssConfig::builder()
+                    .endpoint(required_config(self.oss_endpoint.as_ref(), "oss_endpoint")?)
+                    .bucket(required_config(self.oss_bucket.as_ref(), "oss_bucket")?)
+                    .access_key_id(required_config(
+                        self.oss_access_key_id.as_ref(),
+                        "oss_access_key_id",
+                    )?)
+                    .access_key_secret(required_config(
+                        self.oss_access_key_secret.as_ref(),
+                        "oss_access_key_secret",
+                    )?)
+                    .presign_endpoint(nonempty_config(self.oss_presign_endpoint.as_ref()))
+                    .security_token(nonempty_config(self.oss_security_token.as_ref()))
+                    .managed_prefix(self.oss_managed_prefix.clone())
+                    .addressing_style(oss_addressing_style(
+                        &self.oss_addressing_style,
+                        "oss_addressing_style",
+                    )?)
+                    .presign_addressing_style(
+                        nonempty_config(self.oss_presign_addressing_style.as_ref())
+                            .map(|style| {
+                                oss_addressing_style(&style, "oss_presign_addressing_style")
+                            })
+                            .transpose()?,
+                    )
+                    .build(),
+            ),
             _ => {
                 return Err(FfiError::invalid_input(
-                    "storage kind must be memory, local, or s3",
+                    "storage kind must be memory, local, s3, or oss",
                     "storage_kind",
                 ));
             }
@@ -1734,6 +1801,27 @@ fn adopt_mode(
     }
 }
 
+/// OSS addressing style 字符串 → core 枚举（错误不回显输入值——0012 G2）。
+fn oss_addressing_style(
+    value: &str,
+    constraint: &'static str,
+) -> Result<OssAddressingStyle, FfiError> {
+    match value {
+        "virtual" => Ok(OssAddressingStyle::Virtual),
+        "path" => Ok(OssAddressingStyle::Path),
+        "cname" => Ok(OssAddressingStyle::Cname),
+        _ => Err(FfiError::invalid_input(
+            "OSS addressing style must be virtual, path, or cname",
+            constraint,
+        )),
+    }
+}
+
+/// Optional 字符串字段：空白视为未设置。
+fn nonempty_config(value: Option<&String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty()).cloned()
+}
+
 fn required_config(value: Option<&String>, constraint: &'static str) -> Result<String, FfiError> {
     value
         .filter(|value| !value.trim().is_empty())
@@ -1775,6 +1863,15 @@ mod tests {
             .s3_secret_access_key(None)
             .s3_path_style(true)
             .s3_prefix(String::new())
+            .oss_endpoint(None)
+            .oss_presign_endpoint(None)
+            .oss_bucket(None)
+            .oss_access_key_id(None)
+            .oss_access_key_secret(None)
+            .oss_security_token(None)
+            .oss_managed_prefix("holtfs".to_string())
+            .oss_addressing_style("virtual".to_string())
+            .oss_presign_addressing_style(None)
             .inline_threshold(64 * 1024)
             .migrate(true)
             .build()
@@ -1887,12 +1984,100 @@ mod tests {
         let mut config = memory_config("postgres://user:database-secret@localhost/db".to_string());
         config.s3_access_key_id = Some("storage-access-key".to_string());
         config.s3_secret_access_key = Some("storage-secret".to_string());
+        config.oss_access_key_id = Some("oss-access-key".to_string());
+        config.oss_access_key_secret = Some("oss-secret".to_string());
+        config.oss_security_token = Some("oss-token".to_string());
         let debug = format!("{config:?}");
-        if debug.contains("database-secret")
-            || debug.contains("storage-access-key")
-            || debug.contains("storage-secret")
+        for secret in [
+            "database-secret",
+            "storage-access-key",
+            "storage-secret",
+            "oss-access-key",
+            "oss-secret",
+            "oss-token",
+        ] {
+            if debug.contains(secret) {
+                return Err("FFI config Debug leaked a secret".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// 0015：共享 fixture 的 oss storage config 在四语言断言同一形状——
+    /// Rust 侧经 FFI JSON 边界重建 `StorageBackend::Oss` 并逐字段核对。
+    #[test]
+    fn oss_storage_config_fixture_roundtrips_through_ffi() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../sdk-contract/fixture-v1.json"))?;
+        let oss = fixture
+            .get("oss_storage_config")
+            .ok_or("fixture is missing oss_storage_config")?;
+        let read = |key: &str| -> Result<String, Box<dyn std::error::Error>> {
+            Ok(oss
+                .get(key)
+                .and_then(|value| value.as_str())
+                .ok_or("fixture oss field missing")?
+                .to_string())
+        };
+        let mut config = memory_config("sqlite://oss-fixture.db".to_string());
+        config.storage_kind = "oss".to_string();
+        config.oss_endpoint = Some(read("endpoint")?);
+        config.oss_presign_endpoint = Some(read("presign_endpoint")?);
+        config.oss_bucket = Some(read("bucket")?);
+        config.oss_access_key_id = Some(read("access_key_id")?);
+        config.oss_access_key_secret = Some(read("access_key_secret")?);
+        config.oss_security_token = Some(read("security_token")?);
+        config.oss_managed_prefix = read("managed_prefix")?;
+        config.oss_addressing_style = read("addressing_style")?;
+        config.oss_presign_addressing_style = Some(read("presign_addressing_style")?);
+        let fs_config = config
+            .to_fs_config()
+            .map_err(|error| format!("{error:?}"))?;
+        let StorageBackend::Oss(oss_config) = &fs_config.storage.backend else {
+            return Err("oss storage kind did not select the OSS backend".into());
+        };
+        if oss_config.endpoint != read("endpoint")?
+            || oss_config.presign_endpoint.as_deref() != Some(read("presign_endpoint")?.as_str())
+            || oss_config.bucket != read("bucket")?
+            || oss_config.access_key_id != read("access_key_id")?
+            || oss_config.access_key_secret != read("access_key_secret")?
+            || oss_config.security_token.as_deref() != Some(read("security_token")?.as_str())
+            || oss_config.managed_prefix != read("managed_prefix")?
+            || oss_config.addressing_style != OssAddressingStyle::Virtual
+            || oss_config.presign_addressing_style != Some(OssAddressingStyle::Path)
         {
-            return Err("FFI config Debug leaked a secret".into());
+            return Err("oss fixture fields did not survive the FFI boundary".into());
+        }
+        // core 侧 Debug 同样不得泄漏 secret（0012）。
+        let debug = format!("{oss_config:?}");
+        if debug.contains("parity-access-secret") || debug.contains("parity-security-token") {
+            return Err("core OssConfig Debug leaked a secret".into());
+        }
+        // 缺必填字段 → invalid_input + constraint，错误不回显输入。
+        let mut missing = memory_config("sqlite://oss-missing.db".to_string());
+        missing.storage_kind = "oss".to_string();
+        let error = missing
+            .to_fs_config()
+            .expect_err("missing oss endpoint must fail");
+        if error.constraint.as_deref() != Some("oss_endpoint") {
+            return Err(format!("missing-field constraint mismatch: {error:?}").into());
+        }
+        // 非法 addressing style → invalid_input。
+        let mut bad_style = memory_config("sqlite://oss-style.db".to_string());
+        bad_style.storage_kind = "oss".to_string();
+        bad_style.oss_endpoint = Some("https://oss.invalid".to_string());
+        bad_style.oss_bucket = Some("bucket".to_string());
+        bad_style.oss_access_key_id = Some("id".to_string());
+        bad_style.oss_access_key_secret = Some("secret".to_string());
+        bad_style.oss_addressing_style = "dns-magic".to_string();
+        let error = bad_style
+            .to_fs_config()
+            .expect_err("unknown addressing style must fail");
+        if error.constraint.as_deref() != Some("oss_addressing_style")
+            || error.message.contains("dns-magic")
+        {
+            return Err(format!("addressing-style error mismatch: {error:?}").into());
         }
         Ok(())
     }
@@ -1956,6 +2141,15 @@ mod tests {
             .s3_secret_access_key(Some("minioadmin".to_string()))
             .s3_path_style(true)
             .s3_prefix("sdk-go-contract/0123456789abcdef".to_string())
+            .oss_endpoint(None)
+            .oss_presign_endpoint(None)
+            .oss_bucket(None)
+            .oss_access_key_id(None)
+            .oss_access_key_secret(None)
+            .oss_security_token(None)
+            .oss_managed_prefix("holtfs".to_string())
+            .oss_addressing_style("virtual".to_string())
+            .oss_presign_addressing_style(None)
             .inline_threshold(8)
             .migrate(true)
             .build();

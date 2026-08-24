@@ -54,6 +54,7 @@ class ContractFixture(TypedDict):
     undo_content_bytes: list[int]
     undo_replacement_bytes: list[int]
     undo_reverted_count: int
+    oss_storage_config: dict[str, str]
 
 
 CONTRACT_FIXTURE = cast(
@@ -421,6 +422,80 @@ class ConfigurationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(absent.exception.code, "not_found")
             finally:
                 await client.close()
+
+    async def test_oss_storage_config_parity(self) -> None:
+        """0015: fixture 的 oss_storage_config 经 encode_config 产出同一 FFI 形状。"""
+        from holtfs.config import OssStorage, encode_config
+
+        oss = CONTRACT_FIXTURE["oss_storage_config"]
+        config = Config(
+            database=DatabaseConfig(url="sqlite://oss-parity.db"),
+            storage=OssStorage(
+                endpoint=oss["endpoint"],
+                presign_endpoint=oss["presign_endpoint"],
+                bucket=oss["bucket"],
+                access_key_id=oss["access_key_id"],
+                access_key_secret=oss["access_key_secret"],
+                security_token=oss["security_token"],
+                managed_prefix=oss["managed_prefix"],
+                addressing_style=oss["addressing_style"],
+                presign_addressing_style=oss["presign_addressing_style"],
+            ),
+        )
+        payload, _max_file_size = encode_config(config)
+        native = json.loads(payload)
+        for field, expected in (
+            ("ossEndpoint", oss["endpoint"]),
+            ("ossPresignEndpoint", oss["presign_endpoint"]),
+            ("ossBucket", oss["bucket"]),
+            ("ossAccessKeyId", oss["access_key_id"]),
+            ("ossAccessKeySecret", oss["access_key_secret"]),
+            ("ossSecurityToken", oss["security_token"]),
+            ("ossManagedPrefix", oss["managed_prefix"]),
+            ("ossAddressingStyle", oss["addressing_style"]),
+            ("ossPresignAddressingStyle", oss["presign_addressing_style"]),
+        ):
+            self.assertEqual(native[field], expected, field)
+        self.assertEqual(native["storageKind"], "oss")
+
+        # repr 不得泄漏凭证（0012）。
+        rendered = repr(config)
+        for secret in (oss["access_key_secret"], oss["security_token"], oss["access_key_id"]):
+            self.assertNotIn(secret, rendered)
+
+        # 缺必填字段 → invalid_input + constraint。
+        from holtfs.errors import HoltFsError
+
+        with self.assertRaises(HoltFsError) as missing:
+            encode_config(
+                Config(
+                    database=DatabaseConfig(url="sqlite://oss-missing.db"),
+                    storage=OssStorage(
+                        endpoint="",
+                        bucket=oss["bucket"],
+                        access_key_id=oss["access_key_id"],
+                        access_key_secret=oss["access_key_secret"],
+                    ),
+                )
+            )
+        self.assertEqual(missing.exception.constraint, "oss_endpoint")
+
+        # 非法 addressing style → invalid_input，且不回显被拒值。
+        with self.assertRaises(HoltFsError) as bad_style:
+            encode_config(
+                Config(
+                    database=DatabaseConfig(url="sqlite://oss-style.db"),
+                    storage=OssStorage(
+                        endpoint=oss["endpoint"],
+                        bucket=oss["bucket"],
+                        access_key_id=oss["access_key_id"],
+                        access_key_secret=oss["access_key_secret"],
+                        addressing_style="dns-magic",
+                    ),
+                )
+            )
+        self.assertEqual(bad_style.exception.constraint, "oss_addressing_style")
+        self.assertNotIn("dns-magic", bad_style.exception.message)
 
     async def test_configuration_repr_redacts_credentials(self) -> None:
         config = Config(

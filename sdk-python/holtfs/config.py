@@ -135,7 +135,35 @@ class S3Storage:
         )
 
 
-StorageConfig = MemoryStorage | LocalStorage | S3Storage
+@dataclass(frozen=True, slots=True, repr=False)
+class OssStorage:
+    """Native Aliyun OSS storage (spec 0015): dual endpoints, optional STS."""
+
+    endpoint: str
+    bucket: str
+    access_key_id: str
+    access_key_secret: str
+    presign_endpoint: str | None = None
+    security_token: str | None = None
+    managed_prefix: str = "holtfs"
+    addressing_style: str = "virtual"
+    presign_addressing_style: str | None = None
+    kind: str = field(default="oss", init=False)
+
+    def __repr__(self) -> str:
+        return (
+            "OssStorage("
+            f"endpoint={self.endpoint!r}, presign_endpoint={self.presign_endpoint!r}, "
+            f"bucket={self.bucket!r}, "
+            "access_key_id=<redacted>, access_key_secret=<redacted>, "
+            "security_token=<redacted>, "
+            f"managed_prefix={self.managed_prefix!r}, "
+            f"addressing_style={self.addressing_style!r}, "
+            f"presign_addressing_style={self.presign_addressing_style!r})"
+        )
+
+
+StorageConfig = MemoryStorage | LocalStorage | S3Storage | OssStorage
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +225,15 @@ def encode_config(config: object) -> tuple[str, int]:
         "s3SecretAccessKey": None,
         "s3PathStyle": True,
         "s3Prefix": "",
+        "ossEndpoint": None,
+        "ossPresignEndpoint": None,
+        "ossBucket": None,
+        "ossAccessKeyId": None,
+        "ossAccessKeySecret": None,
+        "ossSecurityToken": None,
+        "ossManagedPrefix": "holtfs",
+        "ossAddressingStyle": "virtual",
+        "ossPresignAddressingStyle": None,
         "inlineThreshold": _positive_int(config.inline_threshold, "inline_threshold"),
         "maxFileSize": _positive_int(limits.max_file_size, "max_file_size"),
         "maxNodesPerWorkspace": _positive_int(limits.max_nodes_per_workspace, "max_nodes_per_workspace"),
@@ -217,6 +254,39 @@ def encode_config(config: object) -> tuple[str, int]:
     if isinstance(storage, LocalStorage):
         payload["localRoot"] = _nonempty_string(
             storage.root, "local_root", "local storage root must not be empty"
+        )
+    elif isinstance(storage, OssStorage):
+        required = {
+            "oss_endpoint": storage.endpoint,
+            "oss_bucket": storage.bucket,
+            "oss_access_key_id": storage.access_key_id,
+            "oss_access_key_secret": storage.access_key_secret,
+        }
+        validated = {
+            constraint: _nonempty_string(value, constraint, "required OSS configuration is empty")
+            for constraint, value in required.items()
+        }
+        _oss_addressing_style(storage.addressing_style, "oss_addressing_style")
+        if storage.presign_addressing_style is not None:
+            _oss_addressing_style(
+                storage.presign_addressing_style, "oss_presign_addressing_style"
+            )
+        payload.update(
+            {
+                "ossEndpoint": validated["oss_endpoint"],
+                "ossPresignEndpoint": _optional_string(
+                    storage.presign_endpoint, "oss_presign_endpoint"
+                ),
+                "ossBucket": validated["oss_bucket"],
+                "ossAccessKeyId": validated["oss_access_key_id"],
+                "ossAccessKeySecret": validated["oss_access_key_secret"],
+                "ossSecurityToken": _optional_string(
+                    storage.security_token, "oss_security_token"
+                ),
+                "ossManagedPrefix": _string(storage.managed_prefix, "oss_managed_prefix"),
+                "ossAddressingStyle": storage.addressing_style,
+                "ossPresignAddressingStyle": storage.presign_addressing_style,
+            }
         )
     elif isinstance(storage, S3Storage):
         required = {
@@ -242,6 +312,13 @@ def encode_config(config: object) -> tuple[str, int]:
             }
         )
     return json.dumps(payload, separators=(",", ":")), limits.max_file_size
+
+
+def _oss_addressing_style(value: str, constraint: str) -> None:
+    if value not in ("virtual", "path", "cname"):
+        raise invalid_input(
+            "OSS addressing style must be virtual, path, or cname", constraint
+        )
 
 
 def _encode_layout(layout: DatabaseLayout | None) -> str | None:
@@ -375,7 +452,7 @@ def _database_config(value: object) -> DatabaseConfig:
 
 
 def _storage_config(value: object) -> StorageConfig:
-    if not isinstance(value, (MemoryStorage, LocalStorage, S3Storage)):
+    if not isinstance(value, (MemoryStorage, LocalStorage, S3Storage, OssStorage)):
         raise invalid_input("storage configuration type is unsupported", "storage")
     return value
 
@@ -397,6 +474,12 @@ def _nonempty_string(value: object, constraint: str, message: str) -> str:
     if not text.strip():
         raise invalid_input(message, constraint)
     return text
+
+
+def _optional_string(value: object, constraint: str) -> str | None:
+    if value is None:
+        return None
+    return _string(value, constraint)
 
 
 def _boolean(value: object, constraint: str) -> bool:
