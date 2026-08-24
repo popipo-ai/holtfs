@@ -9,7 +9,7 @@
 HoltFS is a library (not a service, not a mount) that gives your agent a workspace filesystem on infrastructure you already own:
 
 - **File tree in your database** — a fixed, versioned *logical contract* (PostgreSQL or SQLite) holding directories, files, and an immutable revision chain; the physical layout is either HoltFS-owned canonical tables or, on PostgreSQL, tables you already have bound in place
-- **Bytes in your object storage** — large/binary content lives in S3-compatible storage, indexed in the DB, delivered via presigned URLs
+- **Bytes in your object storage** — large/binary content lives in S3-compatible storage or natively in Aliyun OSS, indexed in the DB, delivered via presigned URLs
 - **Layered API** — op primitives, semantic Rust methods (`read`/`write`/`move`/`grep`…), and a registry-dispatched restricted shell
 - **Auditable by default** — every write lands in an op log with actor (session/turn), idempotency key, and CAS conflict detection
 
@@ -38,7 +38,7 @@ Three structural capabilities that mount-based platforms (S3 Files, `@cloudflare
 2. **Row-level multi-tenancy** — 100k workspaces are rows in one table; cross-workspace queries, reporting, and per-tenant quotas are plain SQL
 3. **No sandbox required** — HoltFS runs inside your application process (`sandbox in agent`, not `agent in sandbox`); safety comes from never executing code, enforced by your DB's permission system
 
-Platform-independent: Supabase + R2, self-hosted PG + MinIO, or local SQLite + in-memory storage all work.
+Platform-independent: Supabase + R2, self-hosted PG + MinIO, PG + Aliyun OSS (native adapter with separate internal/presign endpoints), or local SQLite + in-memory storage all work.
 
 ## Language SDKs
 
@@ -106,7 +106,7 @@ We'd rather lose you here than in production:
 - You're already all-in on AWS with data in S3 and no need for transactional co-location with a business DB
 - Single-tenant, local-first agent with modest file needs
 
-Current limits are intentional: memory and local storage do not issue browser-facing presigned URLs; direct browser upload requires S3-compatible storage. HoltFS does not mount a filesystem, execute user code, provide full POSIX semantics, or silently fall back to a host shell. External language SDKs do not share a transaction with a host-language database driver; use staging as the documented compensating workflow. Bound layout is PostgreSQL-only and binds identifiers only — SQLite always uses HoltFS-owned canonical tables, and no layout mode ever accepts arbitrary SQL expressions or host callbacks.
+Current limits are intentional: memory and local storage do not issue browser-facing presigned URLs; direct browser upload requires S3-compatible or OSS storage. HoltFS does not mount a filesystem, execute user code, provide full POSIX semantics, or silently fall back to a host shell. External language SDKs do not share a transaction with a host-language database driver; use staging as the documented compensating workflow. Bound layout is PostgreSQL-only and binds identifiers only — SQLite always uses HoltFS-owned canonical tables, and no layout mode ever accepts arbitrary SQL expressions or host callbacks.
 
 ## Security model
 
