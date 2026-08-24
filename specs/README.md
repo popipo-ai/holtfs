@@ -69,3 +69,4 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 18. `feat/0018-p6-db-layout-impl-plan.md` — P6 实施计划（含 descriptor SSOT 与门禁机制决策）
 19. `feat/0019-bound-capability-profiles-design.md` — bound 能力档位（`revision_chain`）与迁移路线移除
 20. `feat/0020-p6-db-layout-review.md` — P6 bound 实现评审（发现处置、取证、延后项去向）
+21. `feat/0015-native-oss-design.md` — P6 原生 OSS adapter 与 typed `ObjectLocator`（对象存储侧的物理命名绑定，与 0014 的 DB 侧同族）
