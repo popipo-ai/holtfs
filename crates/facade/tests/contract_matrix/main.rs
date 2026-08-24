@@ -14,6 +14,7 @@ mod l1_p2;
 mod shell;
 mod storage;
 mod support;
+mod undo;
 
 use anyhow::{Context as _, Result};
 use testcontainers_modules::{
@@ -33,6 +34,7 @@ use crate::{
         DbKind, MINIO_PORT, POSTGRES_PORT, S3_ACCESS_KEY, S3_SECRET_KEY, StorageKind,
         create_minio_bucket, open_db, open_storage, verify_postgres_v1_upgrade,
     },
+    undo::undo_contract,
 };
 
 async fn run_case(
@@ -62,6 +64,9 @@ async fn run_case(
     l1_contract(db.adapter.clone(), storage.adapter.clone(), &label)
         .await
         .with_context(|| format!("{label}: L1 contract"))?;
+    undo_contract(db.adapter.clone(), storage.adapter.clone(), &label)
+        .await
+        .with_context(|| format!("{label}: undo contract"))?;
     shell_contract(db.adapter, storage.adapter.clone(), &label)
         .await
         .with_context(|| format!("{label}: shell contract"))?;
@@ -70,7 +75,7 @@ async fn run_case(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker; run `make test-contract`"]
-async fn all_six_adapter_combinations() -> Result<()> {
+async fn all_nine_adapter_combinations() -> Result<()> {
     let postgres = Postgres::default()
         .with_tag("17.6-alpine")
         .start()
@@ -105,7 +110,7 @@ async fn all_six_adapter_combinations() -> Result<()> {
     let minio_endpoint = format!("http://{minio_host}:{minio_port}");
     create_minio_bucket(&minio_endpoint).await?;
 
-    for db_kind in [DbKind::Sqlite, DbKind::Postgres] {
+    for db_kind in [DbKind::Sqlite, DbKind::Postgres, DbKind::PostgresBound] {
         for storage_kind in [StorageKind::Memory, StorageKind::Local, StorageKind::S3] {
             run_case(db_kind, storage_kind, &postgres_url, &minio_endpoint).await?;
         }

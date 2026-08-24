@@ -3,6 +3,8 @@
 Status: active · Contract version: **1** · Supersedes: none
 唯一事实源（single source of truth）。`holtfs-schema` crate 的 DDL 必须与本文件逐字一致；runtime（`holtfs-db`/`holtfs-core`）按本文件假设表形状，永不执行 DDL。锚点：`specs/feat/0001-holtfs-design.md` §5/§6。
 
+**逻辑契约 vs canonical managed DDL**（2026-08-23，ADR-0010/0011）：本文件固定的是**逻辑字段、关系与值语义**（列、类型、nullability、约束、不变量）——这是 `DbLayout` 两种物理布局共享的逻辑契约。其中给出的 `holtfs.nodes` 等规范表名是 **canonical managed profile**（HoltFS 自有表的物理形态）；`bound` 布局（仅 PostgreSQL）可把逻辑表/列绑定到宿主既有合约兼容标识符，物理命名由 `DbLayout` 声明而语义不变（见 [`feat/0014-db-layout-design`](../feat/0014-db-layout-design.md)）。
+
 ## 1. 版本规则
 
 - 契约版本为单调递增整数，本版为 **1**。runtime `open()` 要求 `SELECT max(version) FROM <schema>.schema_migrations` ≥ 其编译期 `SCHEMA_VERSION`，否则报结构化错误 `schema_version_too_old`（或 `schema_missing`，当表不存在且未关闭检查时）。
@@ -195,6 +197,8 @@ CREATE INDEX op_log_node_idx  ON holtfs_op_log (node_id, created_at DESC);
 ```
 
 **语义不变量**：`op_log` 只插不改不删（append-only）；唯一索引 `(workspace_id, idempotency_key)` 是 at-most-once 的物理保证——重复键冲突时读回首次条目返回。
+
+**detail 增补（2026-08-23，0013 §3.1）**：`move` 的 detail 必记 `from_parent` / `from_name`（会话级 undo 的逆映射数据源；既有行的这两个字段缺省为 null，兼容读取——缺失时 move 不可补偿，按冲突如实报告）。JSONB additive 字段，无 DDL。
 
 ### 3.5 `schema_migrations` — 迁移记账 + runtime 只读检查
 

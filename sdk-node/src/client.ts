@@ -12,10 +12,13 @@ import type {
   NodeStat,
   OpEntry,
   Revision,
+  Savepoint,
   ShellResult,
   StagedCommit,
   StagedOpRecord,
   StagingSessionInfo,
+  UndoOptions,
+  UndoReport,
   UploadOptions,
   UploadTicket,
   WriteOptions,
@@ -158,6 +161,29 @@ export class Client {
   async undo(path: string, revisionId: string, signal?: AbortSignal): Promise<Revision> {
     return this.#json(signal, (operationId) =>
       this.#native.undo(operationId, path, revisionId),
+    );
+  }
+
+  /** Read the current op-log watermark as a serializable savepoint token (spec 0013). */
+  async savepoint(signal?: AbortSignal): Promise<Savepoint> {
+    return this.#json(signal, (operationId) => this.#native.savepoint(operationId));
+  }
+
+  /** Session-level undo: forward-compensate every write after the watermark. */
+  async undoTo(
+    savepoint: Savepoint,
+    options: UndoOptions = {},
+    signal?: AbortSignal,
+  ): Promise<UndoReport> {
+    return this.#json(signal, (operationId) =>
+      this.#native.undoTo(
+        operationId,
+        JSON.stringify(savepoint),
+        JSON.stringify({
+          idempotencyKey: options.idempotencyKey,
+          onConflict: options.onConflict,
+        }),
+      ),
     );
   }
 

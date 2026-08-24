@@ -18,13 +18,16 @@
 |-----|--------|-------|
 | [0001](./adr/0001-library-not-mount.md) | Accepted | 交付为进程内库，而非可挂载文件系统 |
 | [0002](./adr/0002-direct-use-not-sync.md) | Accepted | 业务侧直接使用 HoltFS，不与外部文件系统做同步 |
-| [0003](./adr/0003-table-ownership-boundary.md) | Accepted | 表所有权边界——HoltFS 只碰 `holtfs` schema |
+| [0003](./adr/0003-table-ownership-boundary.md) | Superseded by 0010 | 表所有权边界——HoltFS 只碰 `holtfs` schema |
 | [0004](./adr/0004-shell-layer-reuse-strategy.md) | Accepted | L2 shell 层的复用策略（Rust `brush-parser` + Node just-bash `IFileSystem`） |
 | [0005](./adr/0005-adjacency-tree-immutable-revisions.md) | Accepted | 邻接树与不可变 revision 链作为权威数据模型 |
 | [0006](./adr/0006-layered-api-restricted-writes.md) | Accepted | 三层 API 与受限写操作集 |
 | [0007](./adr/0007-db-authority-external-bytes.md) | Accepted | 数据库持有权威元数据，对象存储只持有外部字节 |
 | [0008](./adr/0008-schema-contract-migration-ownership.md) | Accepted | Schema 契约独立于迁移机制 |
 | [0009](./adr/0009-native-binding-generated-unsafe-boundary.md) | Accepted | Native binding 的生成 unsafe 边界 |
+| [0010](./adr/0010-logical-contract-physical-layout.md) | Superseded by 0011 | 逻辑契约与物理布局分离——`DbLayout` 与字段级表所有权 |
+| [0011](./adr/0011-file-graph-closure-and-fail-closed-gates.md) | Accepted | `file_graph` 关系闭包与 fail-closed bound 门禁 |
+| [0012](./adr/0012-capability-profiles-not-migration-tools.md) | Accepted | 能力档位——可降级的是能力，不是安全（移除迁移工具路线） |
 
 P0 架构决策已冻结；P1–P4 已实现。PostgreSQL 17 + MinIO testcontainers 六组合契约矩阵、
 四语言 parity 与 native package consumer matrix 纳入 CI。
@@ -35,6 +38,7 @@ P0 架构决策已冻结；P1–P4 已实现。PostgreSQL 17 + MinIO testcontain
 
 | Memo | Date | Topic |
 |------|------|-------|
+| [study-legacy-workspace-native-oss-integration](./research/study-legacy-workspace-native-oss-integration.md) | 2026-08-23 | 既有 workspace 产品接入 HoltFS 的完整调研：logical contract/physical `DbLayout`、原地 DB 接管、原生 OSS、Asset 文件语义与 no-copy 迁移 |
 | [study-tigerfs-just-bash-agentfs](./research/2026-08-15-tigerfs-just-bash-agentfs-research.md) | 2026-08-15 | 三个参考项目的深度调研：TigerFS / just-bash / AgentFS 的设计借鉴与回避 |
 | [survey-agent-workspace-landscape-2026-08](./research/survey-agent-workspace-landscape-2026-08.md) | 2026-08-15 | 竞争格局重校准：S3 Files / `@cloudflare/computer` / Vercel Drives 进场后，HoltFS 仅剩三条结构性独占能力（同事务域、行级多租户、无沙箱库形态） |
 | [spike-external-transaction-handle](./research/spike-external-transaction-handle.md) | 2026-08-15 | GO-with-amendments：`OpCtx.tx: Option<&mut (dyn Any + Send)>` 可在保住 `Arc<dyn DbAdapter>` 的前提下让宿主事务贯穿回滚；泛型 executor 触发 E0038；SDK 侧拿不到同事务域 |

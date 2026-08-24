@@ -77,6 +77,10 @@ pub trait DbAdapter: Send + Sync {
     /// 按 id 取节点。
     async fn get_node(&self, ws: Uuid, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Node, FsError>;
 
+    /// 按 id 取节点，包含已软删除（0013 undo_to 的 delete/restore 冲突检测需要看到
+    /// 删除标记）。
+    async fn get_node_any(&self, ws: Uuid, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Node, FsError>;
+
     /// 列出某目录的直接子节点（未软删除）。`parent: None` 表示 workspace 根。
     async fn list_children(
         &self,
@@ -265,6 +269,27 @@ pub trait DbAdapter: Send + Sync {
         filter: OpFilter,
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<OpEntry>, FsError>;
+
+    /// 开启一个方言原生批次事务（类型擦除句柄），供多 op 协调器（0013 `undo_to`
+    /// 的 Abort 策略）把一批 op 放进同一事务边界。ops 经 `OpCtx.tx` 复用该句柄；
+    /// 方言不匹配仍返回 `dialect_mismatch`。**句柄被 Drop 而未 commit = 回滚**
+    ///（sqlx `Transaction` 的默认行为），协调器无需兜底。
+    async fn begin_batch(&self) -> Result<Box<dyn std::any::Any + Send>, FsError>;
+
+    /// 提交批次事务句柄。
+    async fn commit_batch(&self, handle: Box<dyn std::any::Any + Send>) -> Result<(), FsError>;
+
+    /// 回滚批次事务句柄。
+    async fn rollback_batch(&self, handle: Box<dyn std::any::Any + Send>) -> Result<(), FsError>;
+
+    /// 写一条 op_log 记录（审计 marker；0013 的 undo 批次标记等核心编排场景）。
+    /// 返回新行的 `log_id`。
+    async fn log_operation(
+        &self,
+        ws: Uuid,
+        record: crate::types::OpLogWrite,
+        ctx: crate::types::OpCtx<'_>,
+    ) -> Result<Uuid, FsError>;
 }
 
 /// 存储后端能力声明。L1 的 `read_url` 等只在对应能力为真时开放。

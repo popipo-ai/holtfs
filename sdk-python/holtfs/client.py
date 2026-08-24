@@ -26,10 +26,13 @@ from .types import (
     NodeStat,
     OpEntry,
     Revision,
+    Savepoint,
     ShellResult,
     StagedCommit,
     StagedOpRecord,
     StagingSessionInfo,
+    UndoOptions,
+    UndoReport,
     UploadOptions,
     UploadTicket,
     WriteOptions,
@@ -177,6 +180,30 @@ class Client:
     async def undo(self, path: str, revision_id: str) -> Revision:
         return await self._json(
             lambda operation_id: self._native.undo(operation_id, path, revision_id)
+        )
+
+    async def savepoint(self) -> Savepoint:
+        """Read the current op-log watermark as a serializable token (spec 0013)."""
+        return await self._json(lambda operation_id: self._native.savepoint(operation_id))
+
+    async def undo_to(
+        self,
+        savepoint: Savepoint,
+        options: UndoOptions = UndoOptions(),
+    ) -> UndoReport:
+        """Session-level undo: forward-compensate every write after the watermark."""
+        return await self._json(
+            lambda operation_id: self._native.undo_to(
+                operation_id,
+                json.dumps(savepoint, separators=(",", ":")),
+                json.dumps(
+                    {
+                        "idempotencyKey": options.idempotency_key,
+                        "onConflict": options.on_conflict,
+                    },
+                    separators=(",", ":"),
+                ),
+            )
         )
 
     async def stage(

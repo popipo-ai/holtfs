@@ -1479,6 +1479,7 @@ version = "0.1.0"
 dependencies = [
  "holtfs-core",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "sqlx",
  "tokio",
@@ -1490,6 +1491,7 @@ name = "holtfs-sdk-ffi"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "chrono",
  "dashmap",
  "holtfs",
  "serde",

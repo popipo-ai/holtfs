@@ -13,6 +13,7 @@
 mod adapter;
 mod conn;
 mod locks;
+mod plan;
 mod row;
 
 pub use adapter::PostgresAdapter;

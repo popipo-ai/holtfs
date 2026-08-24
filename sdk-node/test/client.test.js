@@ -139,6 +139,55 @@ test("complete tree, history, staging, bytes, and lifecycle contract", async (t)
   await assert.rejects(client.mkdir("/after-close"), ClientClosedError);
 });
 
+test("savepoint, session undo, and report shape parity", async (t) => {
+  const client = await openClient(t);
+  await client.mkdir(fixture.directory, true);
+  await client.write(fixture.file, Buffer.from(fixture.content_bytes), {
+    mimeType: fixture.mime_type,
+  });
+
+  const savepoint = await client.savepoint();
+  assert.equal(savepoint.workspace, fixture.workspace_id);
+  assert.ok(savepoint.watermark);
+
+  await client.write(fixture.undo_path, Buffer.from(fixture.undo_content_bytes), {
+    mimeType: fixture.mime_type,
+  });
+  await client.write(fixture.undo_path, Buffer.from(fixture.undo_replacement_bytes), {
+    mimeType: fixture.mime_type,
+  });
+
+  const options = { idempotencyKey: "node-undo-parity" };
+  const report = await client.undoTo(savepoint, options);
+  assert.equal(report.completed, true);
+  assert.deepEqual(report.conflicts, []);
+  assert.equal(report.reverted.length, fixture.undo_reverted_count);
+  for (const reverted of report.reverted) {
+    assert.ok(reverted.source_log_id);
+    assert.ok(reverted.op);
+    assert.ok(reverted.node_id);
+    assert.ok(reverted.compensation_idempotency_key.startsWith("node-undo-parity:undo-comp:"));
+  }
+
+  const replayed = await client.undoTo(savepoint, options);
+  assert.deepEqual(replayed, report);
+
+  await assert.rejects(
+    client.read(fixture.undo_path),
+    (error) => error instanceof HoltFsError && error.code === fixture.not_found_code,
+  );
+  assert.deepEqual([...(await client.read(fixture.file)).data], fixture.content_bytes);
+
+  await assert.rejects(
+    client.undoTo(savepoint, { onConflict: "merge" }),
+    (error) => error instanceof HoltFsError && error.code === fixture.invalid_input_code,
+  );
+  await assert.rejects(
+    client.undoTo({ workspace: "not-a-uuid", watermark: "x", created_at: "y" }),
+    (error) => error instanceof HoltFsError && error.code === fixture.invalid_input_code,
+  );
+});
+
 test("structured errors and pre-aborted operations preserve invariants", async (t) => {
   const client = await openClient(t);
   await assert.rejects(

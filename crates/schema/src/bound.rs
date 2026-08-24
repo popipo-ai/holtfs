@@ -1,0 +1,805 @@
+//! bound layout 的 open 门禁（`specs/feat/0014-db-layout-design.md` §7.1，ADR-0011 §Decision
+//! 2/3/5）。
+//!
+//! 只读 catalog 探测（红线 4：本 crate 是唯一允许 DDL 的地方，但这里**不执行任何 DDL**）：
+//! fingerprint（`holtfs.control`）、catalog（表/列/类型/nullability/relkind/RLS/trigger/rule/
+//! 约束 allowlist/extra-column insertability）、privilege（superuser/owner/表级授权/
+//! 未映射列权限/manifest 缺口）。任一不过即 `layout_contract_violation`——fail-closed，
+//! 不存在 warning 灰色带。
+//!
+//! 探测（SQL）与判定（纯函数）分离：判定函数直接单测，集成测试覆盖真实 PG 探测路径。
+
+use holtfs_core::{
+    ErrorCode, FsError,
+    contract::{self, LogicalTable, UseContext},
+    layout::{ValidatedLayout, ValidatedTable},
+    validate_schema_name,
+};
+use sqlx::{AnyConnection, Row as _};
+
+use crate::backend_err;
+
+/// `holtfs.control` 中 layout fingerprint 的键（schema/0004 §3）。
+pub const LAYOUT_FINGERPRINT_KEY: &str = "layout_fingerprint";
+
+/// bound open 的三门硬校验。`managed_schema` 为 HoltFS managed 命名空间（control 表所在）。
+///
+/// # Errors
+/// `layout_contract_violation`：任一门禁不过，message 精确到 table/column/privilege。
+pub async fn check_bound_open_gates(
+    conn: &mut AnyConnection,
+    layout: &ValidatedLayout,
+    managed_schema: &str,
+) -> Result<(), FsError> {
+    let Some(file_graph) = layout.file_graph() else {
+        return Ok(());
+    };
+    check_fingerprint(conn, managed_schema, layout.fingerprint()).await?;
+    let nodes = BoundTable::try_new("nodes", file_graph.nodes())?;
+    let revisions = BoundTable::try_new("revisions", file_graph.revisions())?;
+    let metadata = BoundTable::try_new("revision_metadata", file_graph.revision_metadata())?;
+    check_one_table(conn, &nodes).await?;
+    check_one_table(conn, &revisions).await?;
+    check_one_table(conn, &metadata).await
+}
+
+/// 单张 bound 表的校验输入（descriptor 逻辑定义 + 宿主物理绑定）。
+struct BoundTable<'a, C> {
+    logical: &'static LogicalTable,
+    physical: &'a ValidatedTable<C>,
+    mapped: Vec<(&'static str, &'a str)>,
+}
+
+impl<'a, C> BoundTable<'a, C> {
+    fn try_new(logical_name: &'static str, physical: &'a ValidatedTable<C>) -> Result<Self, FsError>
+    where
+        C: BoundEntries,
+    {
+        // descriptor 静态常量必含该表（一致性测试钉死）；缺失即编译期违约，报 internal 而非 panic。
+        let logical = contract::table(logical_name).ok_or_else(|| {
+            FsError::new(
+                ErrorCode::Internal,
+                format!("contract descriptor is missing logical table {logical_name}"),
+            )
+        })?;
+        Ok(Self {
+            logical,
+            physical,
+            mapped: physical.columns().bound_entries(),
+        })
+    }
+}
+
+/// 绑定列结构的通用视图（避免泛型参数进入判定函数）。
+trait BoundEntries {
+    fn bound_entries(&self) -> Vec<(&'static str, &str)>;
+}
+impl BoundEntries for holtfs_core::layout::NodeColumns {
+    fn bound_entries(&self) -> Vec<(&'static str, &str)> {
+        self.entries().to_vec()
+    }
+}
+impl BoundEntries for holtfs_core::layout::RevisionColumns {
+    fn bound_entries(&self) -> Vec<(&'static str, &str)> {
+        self.entries().to_vec()
+    }
+}
+impl BoundEntries for holtfs_core::layout::MetadataColumns {
+    fn bound_entries(&self) -> Vec<(&'static str, &str)> {
+        self.entries().to_vec()
+    }
+}
+
+fn violation(message: impl Into<String>) -> FsError {
+    FsError::new(ErrorCode::LayoutContractViolation, message.into())
+}
+
+/// privilege 类失败的教学 hint（D-impl-6：role owner 也会触发表级拒绝，必须教会 GRANT 形态）。
+fn privilege_violation(message: impl Into<String>) -> FsError {
+    violation(message).with_hint(
+        "bound tables require per-column grants and nothing more: GRANT SELECT (cols…), INSERT \
+         (cols…), UPDATE (cols…) ON <table> TO <role>. Table-level privileges, ownership and \
+         superuser are rejected by design (ADR-0011); see docs/sdk.md",
+    )
+}
+
+// ---------- fingerprint 门 ----------
+
+/// fingerprint 门（doctor 复用为 `layout_fingerprint` 检查）。
+///
+/// # Errors
+/// `layout_contract_violation`：控制行缺失或 fingerprint 不一致。
+pub async fn check_fingerprint(
+    conn: &mut AnyConnection,
+    managed_schema: &str,
+    expected: &str,
+) -> Result<(), FsError> {
+    // schema 名进 SQL 无法参数化绑定，公开入口自校验（与 `crate::ensure_schema`、
+    // `PostgresAdapter::connect` 同做法）——纵深防御不因「调用方已校验」而省略。
+    validate_schema_name(managed_schema)?;
+    let query = format!("SELECT value->>'sha256' AS fp FROM {managed_schema}.control WHERE key=$1");
+    let row = sqlx::query(query.as_str())
+        .bind(LAYOUT_FINGERPRINT_KEY)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| backend_err("read layout fingerprint", e))?;
+    let Some(row) = row else {
+        return Err(
+            violation("layout fingerprint is not claimed for this database").with_hint(
+                "run `holtfs migrate up` with the intended bound layout config to claim it",
+            ),
+        );
+    };
+    let actual: Option<String> = row
+        .try_get("fp")
+        .map_err(|e| backend_err("decode layout fingerprint", e))?;
+    let Some(actual) = actual else {
+        return Err(violation("layout fingerprint control row is malformed"));
+    };
+    if actual != expected {
+        let shorten = |fp: &str| fp.chars().take(12).collect::<String>();
+        return Err(violation(format!(
+            "layout fingerprint mismatch: open config {}… vs claimed {}…",
+            shorten(expected),
+            shorten(&actual)
+        ))
+        .with_hint(
+            "another layout claimed this database; if the layout change is intended, re-claim \
+             with `holtfs migrate up`, otherwise restore the previous layout config",
+        ));
+    }
+    Ok(())
+}
+
+// ---------- catalog 门 ----------
+
+/// information_schema 的一行物理列（探测层与判定层的边界）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PhysicalColumn {
+    name: String,
+    data_type: String,
+    nullable: bool,
+    has_default: bool,
+    generated: bool,
+}
+
+/// pg_class 的表级事实。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TableFacts {
+    relkind: String,
+    rls_enabled: bool,
+    rls_forced: bool,
+    trigger_count: i64,
+    rule_count: i64,
+    constraint_types: Vec<String>,
+}
+
+/// catalog 门全集（doctor 复用为 `layout_catalog` 检查）。
+///
+/// # Errors
+/// `layout_contract_violation`：relkind/RLS/trigger/rule/约束/列形状任一不符。
+pub async fn bound_catalog_status(
+    conn: &mut AnyConnection,
+    layout: &ValidatedLayout,
+) -> Result<(), FsError> {
+    let Some(file_graph) = layout.file_graph() else {
+        return Ok(());
+    };
+    let nodes = BoundTable::try_new("nodes", file_graph.nodes())?;
+    let revisions = BoundTable::try_new("revisions", file_graph.revisions())?;
+    let metadata = BoundTable::try_new("revision_metadata", file_graph.revision_metadata())?;
+    check_table_catalog(conn, &nodes).await?;
+    check_table_catalog(conn, &revisions).await?;
+    check_table_catalog(conn, &metadata).await
+}
+
+/// privilege 门全集（doctor 复用为 `layout_privileges` 检查）。
+///
+/// # Errors
+/// `layout_contract_violation`：superuser/owner/表级授权/未映射列权限/manifest 缺口。
+pub async fn bound_privileges_status(
+    conn: &mut AnyConnection,
+    layout: &ValidatedLayout,
+) -> Result<(), FsError> {
+    let Some(file_graph) = layout.file_graph() else {
+        return Ok(());
+    };
+    let nodes = BoundTable::try_new("nodes", file_graph.nodes())?;
+    let revisions = BoundTable::try_new("revisions", file_graph.revisions())?;
+    let metadata = BoundTable::try_new("revision_metadata", file_graph.revision_metadata())?;
+    let columns = probe_bound_columns(conn, &nodes).await?;
+    check_privileges(conn, &nodes, &columns).await?;
+    let columns = probe_bound_columns(conn, &revisions).await?;
+    check_privileges(conn, &revisions, &columns).await?;
+    let columns = probe_bound_columns(conn, &metadata).await?;
+    check_privileges(conn, &metadata, &columns).await
+}
+
+async fn check_one_table<C>(
+    conn: &mut AnyConnection,
+    bound: &BoundTable<'_, C>,
+) -> Result<(), FsError> {
+    check_table_catalog(conn, bound).await?;
+    let columns = probe_bound_columns(conn, bound).await?;
+    check_privileges(conn, bound, &columns).await
+}
+
+async fn check_table_catalog<C>(
+    conn: &mut AnyConnection,
+    bound: &BoundTable<'_, C>,
+) -> Result<(), FsError> {
+    let qualified = bound.physical.qualified_ref();
+    let facts_sql = "SELECT c.relkind::text AS relkind, c.relrowsecurity, c.relforcerowsecurity,
+        (SELECT count(*) FROM pg_trigger t WHERE t.tgrelid = $1::regclass AND NOT t.tgisinternal) \
+                     AS triggers,
+        (SELECT count(*) FROM pg_rewrite r WHERE r.ev_class = $1::regclass AND r.rulename <> \
+                     '_RETURN') AS rules
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = $2 AND c.relname = $3";
+    let row = sqlx::query(facts_sql)
+        .bind(qualified.clone())
+        .bind(bound.physical.schema().to_string())
+        .bind(bound.physical.table().to_string())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| backend_err("probe bound table facts", e))?;
+    let Some(row) = row else {
+        return Err(violation(format!(
+            "bound table {qualified} does not exist (logical `{}`)",
+            bound.logical.name
+        )));
+    };
+    let facts = TableFacts {
+        relkind: row
+            .try_get("relkind")
+            .map_err(|e| backend_err("decode relkind", e))?,
+        rls_enabled: row
+            .try_get("relrowsecurity")
+            .map_err(|e| backend_err("decode rls", e))?,
+        rls_forced: row
+            .try_get("relforcerowsecurity")
+            .map_err(|e| backend_err("decode forced rls", e))?,
+        trigger_count: row
+            .try_get("triggers")
+            .map_err(|e| backend_err("count triggers", e))?,
+        rule_count: row
+            .try_get("rules")
+            .map_err(|e| backend_err("count rules", e))?,
+        constraint_types: {
+            let rows = sqlx::query(
+                "SELECT DISTINCT contype::text AS contype FROM pg_constraint WHERE conrelid = \
+                 $1::regclass",
+            )
+            .bind(qualified.clone())
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| backend_err("probe bound constraints", e))?;
+            let mut types = Vec::with_capacity(rows.len());
+            for row in &rows {
+                types.push(
+                    row.try_get("contype")
+                        .map_err(|e| backend_err("decode contype", e))?,
+                );
+            }
+            types
+        },
+    };
+    let columns = probe_bound_columns(conn, bound).await?;
+    evaluate_table_facts(bound, &facts)?;
+    evaluate_columns(bound, &columns)
+}
+
+/// catalog 列探测（pg_catalog 不受角色权限过滤——最小授权角色在 information_schema
+/// 中「看不见」未授权列，catalog 门必须看到全部物理列）。
+async fn probe_bound_columns<C>(
+    conn: &mut AnyConnection,
+    bound: &BoundTable<'_, C>,
+) -> Result<Vec<PhysicalColumn>, FsError> {
+    let rows = sqlx::query(
+        "SELECT a.attname::text AS name,
+                format_type(a.atttypid, a.atttypmod)::text AS data_type,
+                NOT a.attnotnull AS nullable,
+                (d.adbin IS NOT NULL) AS has_default,
+                (a.attgenerated <> '') AS generated
+         FROM pg_attribute a
+         JOIN pg_class c ON c.oid = a.attrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+         WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped",
+    )
+    .bind(bound.physical.schema().to_string())
+    .bind(bound.physical.table().to_string())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| backend_err("probe bound columns", e))?;
+    let mut columns = Vec::with_capacity(rows.len());
+    for row in &rows {
+        columns.push(PhysicalColumn {
+            name: row
+                .try_get("name")
+                .map_err(|e| backend_err("decode column name", e))?,
+            data_type: row
+                .try_get("data_type")
+                .map_err(|e| backend_err("decode column type", e))?,
+            nullable: row
+                .try_get("nullable")
+                .map_err(|e| backend_err("decode nullable", e))?,
+            has_default: row
+                .try_get("has_default")
+                .map_err(|e| backend_err("decode has_default", e))?,
+            generated: row
+                .try_get("generated")
+                .map_err(|e| backend_err("decode generated", e))?,
+        });
+    }
+    Ok(columns)
+}
+
+fn evaluate_table_facts<C>(bound: &BoundTable<'_, C>, facts: &TableFacts) -> Result<(), FsError> {
+    let qualified = bound.physical.qualified_ref();
+    if facts.relkind != "r" {
+        return Err(violation(format!(
+            "bound table {qualified} is not an ordinary table (relkind={})",
+            facts.relkind
+        )));
+    }
+    if facts.rls_enabled || facts.rls_forced {
+        return Err(violation(format!(
+            "bound table {qualified} has row-level security enabled; RLS silently breaks \
+             sibling-uniqueness and count semantics (ADR-0011)"
+        )));
+    }
+    if facts.trigger_count > 0 {
+        return Err(violation(format!(
+            "bound table {qualified} has {} user-defined trigger(s); bound v1 rejects any \
+             non-internal trigger or rule (ADR-0011)",
+            facts.trigger_count
+        )));
+    }
+    if facts.rule_count > 0 {
+        return Err(violation(format!(
+            "bound table {qualified} has {} rewrite rule(s); bound v1 rejects any non-internal \
+             trigger or rule (ADR-0011)",
+            facts.rule_count
+        )));
+    }
+    for contype in &facts.constraint_types {
+        if !matches!(contype.as_str(), "p" | "u" | "f" | "c") {
+            return Err(violation(format!(
+                "bound table {qualified} carries constraint type '{contype}' outside the \
+                 allowlist (primary key/unique/foreign key/check); e.g. EXCLUDE fails closed \
+                 (ADR-0011)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_columns<C>(
+    bound: &BoundTable<'_, C>,
+    physical_columns: &[PhysicalColumn],
+) -> Result<(), FsError> {
+    let qualified = bound.physical.qualified_ref();
+    let find = |name: &str| physical_columns.iter().find(|c| c.name == name);
+
+    // 映射列：存在、类型兼容、nullability 与契约一致。
+    for (logical, physical_name) in &bound.mapped {
+        let Some(logical_column) = bound.logical.column(logical) else {
+            // 逻辑标签是 descriptor 常量，binding 与 descriptor 由一致性测试钉死；
+            // 真走到这里是编译期违约，报 internal 而非 panic（AGENTS.md 禁 unreachable!）。
+            return Err(FsError::new(
+                ErrorCode::Internal,
+                format!("layout binding maps unknown logical column `{logical}`"),
+            ));
+        };
+        let Some(physical) = find(physical_name) else {
+            return Err(violation(format!(
+                "bound table {qualified} is missing mapped column {physical_name} (logical \
+                 `{logical}`)"
+            )));
+        };
+        if !logical_column
+            .pg_types
+            .contains(&physical.data_type.as_str())
+        {
+            return Err(violation(format!(
+                "bound table {qualified}.{physical_name} has type {} outside the compatible \
+                 family {:?} (logical `{logical}`)",
+                physical.data_type, logical_column.pg_types
+            )));
+        }
+        if physical.nullable != logical_column.nullable {
+            return Err(violation(format!(
+                "bound table {qualified}.{physical_name} nullability mismatch: physical \
+                 nullable={} vs contract nullable={} (logical `{logical}`)",
+                physical.nullable, logical_column.nullable
+            )));
+        }
+        // 映射的 NOT NULL 无 default 列必须可由 HoltFS 填充（在 INSERT 集内）。
+        if !physical.nullable && !physical.has_default && !physical.generated {
+            let in_insert_set = bound
+                .logical
+                .columns_used(UseContext::Insert)
+                .any(|c| c.name == *logical);
+            if !in_insert_set {
+                return Err(violation(format!(
+                    "bound table {qualified}.{physical_name} is NOT NULL without \
+                     default/generated, but logical `{logical}` is never inserted by HoltFS \
+                     statements"
+                )));
+            }
+        }
+    }
+
+    // 未映射列（extra columns）：必须 nullable 或有 default/generated（F6）。
+    let mapped_names: std::collections::BTreeSet<&str> =
+        bound.mapped.iter().map(|(_, p)| *p).collect();
+    for extra in physical_columns {
+        if mapped_names.contains(extra.name.as_str()) {
+            continue;
+        }
+        if !extra.nullable && !extra.has_default && !extra.generated {
+            return Err(violation(format!(
+                "bound table {qualified} has unmapped column {} that is NOT NULL without \
+                 default/generated; HoltFS INSERT would fail at runtime — make it nullable or \
+                 give it a default (ADR-0011)",
+                extra.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ---------- privilege 门 ----------
+
+async fn check_privileges<C>(
+    conn: &mut AnyConnection,
+    bound: &BoundTable<'_, C>,
+    physical_columns: &[PhysicalColumn],
+) -> Result<(), FsError> {
+    let qualified = bound.physical.qualified_ref();
+
+    let rolsuper: bool = sqlx::query("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| backend_err("probe current role", e))?
+        .try_get("rolsuper")
+        .map_err(|e| backend_err("decode rolsuper", e))?;
+    if rolsuper {
+        return Err(privilege_violation(
+            "the runtime role is a superuser; bound tables require a least-privilege role \
+             (ADR-0011)",
+        ));
+    }
+
+    // 表级权限（owner/直接授权/角色继承/PUBLIC 全部经 has_table_privilege 有效评估）。
+    for privilege in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
+        let has: bool = sqlx::query_scalar("SELECT has_table_privilege($1::regclass, $2)")
+            .bind(qualified.clone())
+            .bind(privilege)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| backend_err("probe table privilege", e))?;
+        if has {
+            return Err(privilege_violation(format!(
+                "the runtime role holds table-level {privilege} on {qualified} (via ownership, \
+                 direct grant, role inheritance or PUBLIC)"
+            )));
+        }
+    }
+
+    // 映射列：必须恰好满足 manifest（descriptor 生成）。
+    for (logical, physical_name) in &bound.mapped {
+        for (_, privilege) in contract::grant_manifest(bound.logical)
+            .into_iter()
+            .filter(|(c, _)| *c == *logical)
+        {
+            let has: bool =
+                has_column_privilege(conn, &qualified, physical_name, privilege).await?;
+            if !has {
+                return Err(privilege_violation(format!(
+                    "the runtime role lacks {privilege} on {qualified}.{physical_name} (logical \
+                     `{logical}`, required by the privilege manifest)"
+                )));
+            }
+        }
+    }
+
+    // 未映射列：四类权限必须全零。
+    let mapped_names: std::collections::BTreeSet<&str> =
+        bound.mapped.iter().map(|(_, p)| *p).collect();
+    for extra in physical_columns {
+        if mapped_names.contains(extra.name.as_str()) {
+            continue;
+        }
+        for privilege in ["SELECT", "INSERT", "UPDATE", "REFERENCES"] {
+            if has_column_privilege(conn, &qualified, &extra.name, privilege).await? {
+                return Err(privilege_violation(format!(
+                    "the runtime role holds {privilege} on unmapped column {qualified}.{} \
+                     (business columns must be unreachable, ADR-0011)",
+                    extra.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn has_column_privilege(
+    conn: &mut AnyConnection,
+    qualified: &str,
+    column: &str,
+    privilege: &str,
+) -> Result<bool, FsError> {
+    sqlx::query_scalar("SELECT has_column_privilege($1::regclass, $2, $3)")
+        .bind(qualified)
+        .bind(column)
+        .bind(privilege)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| backend_err("probe column privilege", e))
+}
+
+// ---------- fingerprint claim（schema/0004 §3：claim 归 migrate，open/doctor 只读） ----------
+
+/// claim/轮换 layout fingerprint（仅 bound layout 调用；managed 返回 `Ok(false)`）。
+/// 幂等 upsert：重复 claim 同一 fingerprint 是 no-op；不同 fingerprint 即轮换（显式动作）。
+///
+/// # Errors
+/// `backend`：控制行写入失败。
+pub async fn claim_layout_fingerprint(
+    conn: &mut AnyConnection,
+    dialect: holtfs_core::Dialect,
+    managed_schema: &str,
+    layout: &ValidatedLayout,
+) -> Result<bool, FsError> {
+    if !layout.is_bound() {
+        return Ok(false);
+    }
+    validate_schema_name(managed_schema)?;
+    let value = serde_json::json!({
+        "sha256": layout.fingerprint(),
+        "layout_contract_version": layout.contract_version(),
+    });
+    match dialect {
+        holtfs_core::Dialect::Postgres => {
+            let sql = format!(
+                "INSERT INTO {managed_schema}.control (key, value, updated_at)
+                 VALUES ($1, $2::jsonb, now())
+                 ON CONFLICT (key) DO UPDATE SET value = $2::jsonb, updated_at = now()"
+            );
+            sqlx::query(&sql)
+                .bind(LAYOUT_FINGERPRINT_KEY)
+                .bind(value.to_string())
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| backend_err("claim layout fingerprint", e))?;
+        }
+        holtfs_core::Dialect::Sqlite => {
+            // bound 仅 PostgreSQL（layout 校验已拒）；SQLite 路径防御性保留为 no-op。
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use holtfs_core::layout::{DbLayout, NodeColumns, ValidatedLayout};
+
+    use super::*;
+
+    fn validated() -> ValidatedLayout {
+        let json = r#"{
+          "mode": "bound",
+          "file_graph": {
+            "nodes": {
+              "table": "public.workspace_files",
+              "columns": {
+                "id": "id", "workspace_id": "workspace_id",
+                "parent_id": "parent_file_id", "name": "basename",
+                "kind": "node_kind", "current_revision_id": "current_revision_id",
+                "deleted_at": "deleted_at", "created_at": "created_at",
+                "modified_at": "updated_at"
+              }
+            },
+            "revisions": {
+              "table": "public.workspace_revisions",
+              "columns": {
+                "id": "id", "node_id": "file_id",
+                "base_revision_id": "base_revision_id", "storage": "storage",
+                "content_text": "content", "content_key": "object_key",
+                "content_hash": "content_hash", "size_bytes": "size",
+                "mime_type": "mime", "status": "commit_status",
+                "actor": "actor", "created_at": "created_at"
+              }
+            },
+            "revision_metadata": {
+              "table": "public.workspace_revision_provenance",
+              "columns": {
+                "revision_id": "revision_id",
+                "integrity_status": "integrity_status",
+                "content_ownership": "content_ownership",
+                "created_at": "created_at"
+              }
+            }
+          }
+        }"#;
+        let layout: DbLayout = serde_json::from_str(json).expect("bound json");
+        layout
+            .validate(holtfs_core::Dialect::Postgres)
+            .expect("bound layout validates")
+    }
+
+    fn bound_nodes() -> BoundTable<'static, NodeColumns> {
+        let layout = Box::leak(Box::new(validated()));
+        let nodes = layout.file_graph().expect("bound graph").nodes();
+        BoundTable::try_new("nodes", nodes).expect("nodes bound table")
+    }
+
+    fn physical(name: &str, data_type: &str, nullable: bool) -> PhysicalColumn {
+        PhysicalColumn {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            nullable,
+            has_default: false,
+            generated: false,
+        }
+    }
+
+    fn canonical_timestamp(name: &str) -> PhysicalColumn {
+        // canonical DDL：created_at/modified_at NOT NULL DEFAULT now()。
+        PhysicalColumn {
+            name: name.to_string(),
+            data_type: "timestamp with time zone".to_string(),
+            nullable: false,
+            has_default: true,
+            generated: false,
+        }
+    }
+
+    #[test]
+    fn accepts_a_conforming_column_set() {
+        let bound = bound_nodes();
+        let mut columns = vec![
+            physical("id", "uuid", false),
+            physical("workspace_id", "uuid", false),
+            physical("parent_file_id", "uuid", true),
+            physical("basename", "text", false),
+            physical("node_kind", "text", false),
+            physical("current_revision_id", "uuid", true),
+            physical("deleted_at", "timestamp with time zone", true),
+            canonical_timestamp("created_at"),
+            canonical_timestamp("updated_at"),
+        ];
+        // extra nullable / defaulted / generated 业务列均可接受
+        columns.push(physical("asset_name", "text", true));
+        columns.push(PhysicalColumn {
+            name: "tenant_slug".to_string(),
+            data_type: "text".to_string(),
+            nullable: false,
+            has_default: true,
+            generated: false,
+        });
+        evaluate_columns(&bound, &columns).expect("conforming set must pass");
+    }
+
+    #[test]
+    fn rejects_missing_mapped_column() {
+        let bound = bound_nodes();
+        let mut columns = vec![
+            physical("id", "uuid", false),
+            physical("workspace_id", "uuid", false),
+            physical("parent_file_id", "uuid", true),
+            physical("node_kind", "text", false),
+            physical("current_revision_id", "uuid", true),
+            physical("deleted_at", "timestamp with time zone", true),
+            physical("created_at", "timestamp with time zone", false),
+            physical("updated_at", "timestamp with time zone", false),
+        ];
+        let err = evaluate_columns(&bound, &columns).expect_err("missing basename must fail");
+        assert!(err.message.contains("basename"));
+        columns.clear();
+        let err = evaluate_columns(&bound, &columns).expect_err("empty must fail");
+        assert!(err.message.contains("missing mapped column"));
+    }
+
+    #[test]
+    fn rejects_wrong_type_and_nullability() {
+        let bound = bound_nodes();
+        let mut columns = vec![
+            physical("id", "uuid", false),
+            physical("workspace_id", "uuid", false),
+            physical("parent_file_id", "uuid", true),
+            physical("basename", "text", false),
+            physical("node_kind", "text", false),
+            physical("current_revision_id", "uuid", true),
+            physical("deleted_at", "timestamp with time zone", true),
+            physical("created_at", "timestamp with time zone", false),
+            physical("updated_at", "timestamp with time zone", false),
+        ];
+        let mut wrong_type = columns.clone();
+        for c in &mut wrong_type {
+            if c.name == "basename" {
+                c.data_type = "bytea".to_string();
+            }
+        }
+        let err = evaluate_columns(&bound, &wrong_type).expect_err("wrong type must fail");
+        assert!(err.message.contains("bytea"));
+
+        for c in &mut columns {
+            if c.name == "deleted_at" {
+                c.nullable = false;
+            }
+        }
+        let err = evaluate_columns(&bound, &columns).expect_err("stricter nullability must fail");
+        assert!(err.message.contains("nullability mismatch"));
+    }
+
+    #[test]
+    fn rejects_unfillable_extra_not_null_column() {
+        let bound = bound_nodes();
+        let mut columns = vec![
+            physical("id", "uuid", false),
+            physical("workspace_id", "uuid", false),
+            physical("parent_file_id", "uuid", true),
+            physical("basename", "text", false),
+            physical("node_kind", "text", false),
+            physical("current_revision_id", "uuid", true),
+            physical("deleted_at", "timestamp with time zone", true),
+            canonical_timestamp("created_at"),
+            canonical_timestamp("updated_at"),
+            physical("legacy_flag", "text", false),
+        ];
+        let err = evaluate_columns(&bound, &columns).expect_err("unfillable extra must fail");
+        assert!(err.message.contains("legacy_flag"));
+        // 给了 default 即放行
+        let last = columns.len() - 1;
+        columns[last].has_default = true;
+        evaluate_columns(&bound, &columns).expect("defaulted extra must pass");
+    }
+
+    #[test]
+    fn rejects_bad_table_facts() {
+        let bound = bound_nodes();
+        let base = TableFacts {
+            relkind: "r".to_string(),
+            rls_enabled: false,
+            rls_forced: false,
+            trigger_count: 0,
+            rule_count: 0,
+            constraint_types: vec!["p".to_string(), "u".to_string(), "f".to_string()],
+        };
+        evaluate_table_facts(&bound, &base).expect("clean facts must pass");
+        for (i, mutant) in [
+            TableFacts {
+                relkind: "v".to_string(),
+                ..base.clone()
+            },
+            TableFacts {
+                rls_enabled: true,
+                ..base.clone()
+            },
+            TableFacts {
+                trigger_count: 1,
+                ..base.clone()
+            },
+            TableFacts {
+                rule_count: 2,
+                ..base.clone()
+            },
+            TableFacts {
+                constraint_types: vec!["x".to_string()],
+                ..base.clone()
+            },
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                evaluate_table_facts(&bound, mutant).is_err(),
+                "mutant {i} must be rejected"
+            );
+        }
+    }
+}

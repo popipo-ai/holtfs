@@ -164,3 +164,39 @@ export interface GcOptions {
   readonly batchSize: number;
   readonly dryRun?: boolean;
 }
+
+/** Serializable session watermark token (spec 0013); persistable and rebuildable across processes. */
+export interface Savepoint {
+  readonly workspace: string;
+  readonly watermark: string;
+  readonly created_at: string;
+}
+
+export type ConflictPolicy = "skip" | "abort";
+
+export interface UndoOptions {
+  readonly idempotencyKey?: string;
+  readonly onConflict?: ConflictPolicy;
+}
+
+export interface RevertedOp {
+  readonly source_log_id: string;
+  readonly op: string;
+  readonly node_id: string | null;
+  readonly compensation_idempotency_key: string | null;
+}
+
+export interface UndoConflict {
+  readonly source_log_id: string;
+  readonly op: string;
+  readonly node_id: string | null;
+  readonly expected: string;
+  readonly actual: string;
+}
+
+/** Exact outcome of one undoTo batch; completed is false when any conflict was hit. */
+export interface UndoReport {
+  readonly reverted: readonly RevertedOp[];
+  readonly conflicts: readonly UndoConflict[];
+  readonly completed: boolean;
+}

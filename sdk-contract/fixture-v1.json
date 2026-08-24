@@ -21,5 +21,9 @@
   "reserved_adopt_path": "/notes/reserved.bin",
   "reserved_adopt_key": "content/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "orphan_key": "content/62863e119d634cc6fd6580b323a8892d4916709bab0ae4a0261de200d2a0d023",
-  "orphan_content_bytes": [111, 114, 112, 104, 97, 110, 32, 98, 121, 116, 101, 115]
+  "orphan_content_bytes": [111, 114, 112, 104, 97, 110, 32, 98, 121, 116, 101, 115],
+  "undo_path": "/notes/session-undo.bin",
+  "undo_content_bytes": [115, 101, 115, 115, 105, 111, 110],
+  "undo_replacement_bytes": [118, 50],
+  "undo_reverted_count": 2
 }

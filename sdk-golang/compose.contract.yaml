@@ -43,6 +43,23 @@ services:
         printf 'borrowed object fixture\n' | mc pipe contract/holtfs-sdk-go-contract/borrowed/fixture.txt
         printf 'orphan object fixture\n' | mc pipe contract/holtfs-sdk-go-contract/content/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
+  bound-fixture:
+    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+    environment:
+      PGPASSWORD: postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ../examples/legacy-adoption/sql:/fixture:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        psql -U postgres -h postgres -v ON_ERROR_STOP=1 -f /fixture/legacy_baseline.sql
+        psql -U postgres -h postgres -v ON_ERROR_STOP=1           -c "CREATE SCHEMA IF NOT EXISTS holtfs"           -c "GRANT CREATE ON SCHEMA holtfs TO holtfs_runtime"
+        psql -U postgres -h postgres -v ON_ERROR_STOP=1 -f /fixture/additive_conformance.sql
+
   test:
     build:
       context: ..
@@ -52,6 +69,8 @@ services:
       postgres:
         condition: service_healthy
       create-bucket:
+        condition: service_completed_successfully
+      bound-fixture:
         condition: service_completed_successfully
     environment:
       NO_PROXY: minio,postgres,127.0.0.1,localhost

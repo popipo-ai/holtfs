@@ -1,23 +1,23 @@
 # HoltFS — 设计文档
 
-> 状态：Implemented（P0–P4 于 2026-08-21 完成并通过各阶段验证矩阵）
+> 状态：Implemented（P0–P4 于 2026-08-21 完成并通过各阶段验证矩阵；P6 的 `DbLayout` managed/bound 已实现，P6 其余项与 P5 进行中，见 §12）
 > 仓库：git@github.com:popipo-ai/holtfs.git
 > 命名：holt（古英语「小树林」）+ fs —— 每个 workspace 是一片小树林。
 
 ## 0. TL;DR
 
-HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定 schema 的文件树存 DB、文件字节存对象存储、操作走分层 API（op → 语义接口 → shell）、全程 op log 可审计。主体 Rust，SDK 覆盖 Node/Python/Go，`open({ db, storage })` 之后任何 agent/应用就拥有一个带版本、可审计、shell 可操作的 workspace 文件系统。
+HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定**逻辑契约**的文件树存 DB（物理布局二选一——`managed` 自建规范表，或 `bound` 绑定宿主既有的合约兼容表，仅 PostgreSQL）、文件字节存对象存储、操作走分层 API（op → 语义接口 → shell）、全程 op log 可审计。主体 Rust，SDK 覆盖 Node/Python/Go，`open({ db, storage })` 之后任何 agent/应用就拥有一个带版本、可审计、shell 可操作的 workspace 文件系统。
 
 ## 1. 背景与论证（为什么成立）
 
 - **模型侧（前提，非差异化）**：shell/FS 是 LLM 训练分布中密度最高的操作范式，各家 agent 的 post-training 都在向 bash 环境收敛；给 agent bespoke JSON tools 是逆分布作战。但截至 2026-08 这已是**行业共识而非我们的差异点**——AWS S3 Files 给的是真 POSIX，`@cloudflare/computer` 给的是 just-bash + 现成 AI SDK tools，Vercel 给的是持久化沙箱。此条是项目的必要前提，不是卖点，不得作为立项理由或 README 首屏主张。
 - **工程侧**：web 项目的 agent 困在工具膨胀（N 个 bespoke tool、不可组合、选择准确率低）。FS 抽象把工具收敛成一套动词（ls/cat/grep/find/mv）× 一个命名空间，组合性来自管道。
 - **历史教训**：FS-on-DB 的坟场（WinFS/mysqlfs）死于追求完整 POSIX 写语义。本项目的收敛：**写路径为受限 op 集（整体覆写/追加/软删除/移动），对象存储经 DB 索引入树，不追求通用**。
-- **市场对照（2026-08 重校准）**：平台厂商已全面进入这一层——S3 Files（2026-04 GA）、`@cloudflare/computer`（2026-08 preview，12 天 8.2k star，SQLite-in-DO 虚拟 FS + just-bash + 操作审计，与本项目思路近乎同构）、Vercel Sandbox 持久化 + Drives。竞争实质不是"有没有文件语义"，而是**权威状态落在谁的存储里、以及它与业务数据之间有没有事务边界**：三家的真相源分别是 S3 对象（分钟级异步导出）、DO 私有 SQLite（10GB/实例、跨实例需 fan-out）、Drive 块存储（单读单写），**没有任何一家能与你的业务表在同一个事务里提交**。JuiceFS 与它们同属挂载型（架构同构但定位正交：它把 DB 当私有实现基础设施，我们把 DB 当公开集成界面）。**但真正的基线对手不是它们，而是「团队自己写一张 `files` 表 + 直传 S3」**——零新依赖、一天写完，且天然拥有同事务域与跨 workspace 查询这两条。README 的对照对象必须是它：我们的价值只落在自己写要写很久且容易写错的部分（revision 链、`op_log` + 幂等键、CAS、软删除与孤儿字节回收、staging 两阶段提交、L2 动词集），这需要论证而非假设。证据底稿与完整能力矩阵见 [`docs/research/survey-agent-workspace-landscape-2026-08.md`](../../docs/research/survey-agent-workspace-landscape-2026-08.md)，参考项目致谢见附录 B。
+- **市场对照（2026-08 重校准）**：平台厂商已全面进入这一层——S3 Files（2026-04 GA）、`@cloudflare/computer`（2026-08 preview，12 天 8.2k star，SQLite-in-DO 虚拟 FS + just-bash + 操作审计，与本项目思路近乎同构）、Vercel Sandbox 持久化 + Drives。竞争实质不是"有没有文件语义"，而是**权威状态落在谁的存储里、以及它与业务数据之间有没有事务边界**：三家的真相源分别是 S3 对象（分钟级异步导出）、DO 私有 SQLite（10GB/实例、跨实例需 fan-out）、Drive 块存储（单读单写），**没有任何一家能与你的业务表在同一个事务里提交**。JuiceFS 与它们同属挂载型（架构同构但定位正交：它把 DB 当私有实现基础设施，我们把 DB 当公开集成界面）。**但真正的基线对手不是它们，而是「团队自己写一张 `files` 表 + 直传 S3」**——零新依赖、一天写完，且天然拥有同事务域与跨 workspace 查询这两条。README 的对照对象必须是它：我们的价值只落在自己写要写很久且容易写错的部分（revision 链、`op_log` + 幂等键、CAS、软删除与孤儿字节回收、staging 两阶段提交、L2 动词集），这需要论证而非假设。**P6 的 `bound` 物理布局改变了这场对照的性质**：基线对手唯一真正的结构性优势是「数据已经在那张表里」，而 bound 让形状满足逻辑契约的既有 `files` 表经一份 identifier mapping 直接成为 HoltFS 的物理载体——不迁移、不复制、不双写，宿主的扩展列继续由宿主拥有（`holtfs doctor` 逐表逐列校验是否可绑）。于是取舍从「换掉你的表」降级为「声明一份映射 + 列级 GRANT」，对照关系从二选一变成叠加。证据底稿与完整能力矩阵见 [`docs/research/survey-agent-workspace-landscape-2026-08.md`](../../docs/research/survey-agent-workspace-landscape-2026-08.md)，参考项目致谢见附录 B。
 
 **差异化（结构性三条，其余一律不算）**：能防守的差异化只有竞品结构性做不到的部分。这三条互相支撑，共同指向一句话——**workspace 文件树是你自己业务数据库里的一等公民**：
 
-1. **同事务域** —— "写入订单行 + 生成收据文件"是一个 DB 事务，要么都成要么都不成。竞品的文件状态与业务数据之间不存在事务边界。此条顺带令审计闭环成为独占：`op_log` 与业务表同库，**宿主**可自行 `JOIN`，"哪个用户的哪一轮对话改了哪个文件、当时订单是什么状态"是一条 SQL；平台侧的 CloudTrail / audit 永远进不了应用的数据模型。注意方向性——join 由宿主发起，HoltFS 自身永不读写业务表（§2 硬约束 6）。**为什么竞品做不到 actor 级审计**：挂载型的访问路径是 syscall → FUSE/NFS → 后端，agent 的身份（session/turn）在进入内核时即已丢失，内核只知道 UID，「谁改了这个文件」只能靠后端日志反推、粒度最多到数据库用户。这不是别人没做，而是**身份信息过不了内核边界**——只有库型能把 actor 作为 API 参数一路带进 `op_log`。**适用范围**：完整形态限 in-process Rust 宿主（经 §7 `OpCtx.tx` 加入宿主事务）；Node/Python/Go SDK 可得单 op 与多 op 原子性，跨业务表的原子性走 staging 可补偿两步提交（§7）。
+1. **同事务域** —— "写入订单行 + 生成收据文件"是一个 DB 事务，要么都成要么都不成。竞品的文件状态与业务数据之间不存在事务边界。**`bound` 布局把这条推到尽头——不只是同一个事务，而是同一张表**（ADR-0011）。此条顺带令审计闭环成为独占：`op_log` 与业务表同库，**宿主**可自行 `JOIN`，"哪个用户的哪一轮对话改了哪个文件、当时订单是什么状态"是一条 SQL；平台侧的 CloudTrail / audit 永远进不了应用的数据模型。注意方向性——join 由宿主发起，HoltFS 自身永不读写业务表（§2 硬约束 6）。**为什么竞品做不到 actor 级审计**：挂载型的访问路径是 syscall → FUSE/NFS → 后端，agent 的身份（session/turn）在进入内核时即已丢失，内核只知道 UID，「谁改了这个文件」只能靠后端日志反推、粒度最多到数据库用户。这不是别人没做，而是**身份信息过不了内核边界**——只有库型能把 actor 作为 API 参数一路带进 `op_log`。**适用范围**：完整形态限 in-process Rust 宿主（经 §7 `OpCtx.tx` 加入宿主事务）；Node/Python/Go SDK 可得单 op 与多 op 原子性，跨业务表的原子性走 staging 可补偿两步提交（§7）。
 2. **行级多租户（tenant-per-row）** —— 10 万用户的 workspace 是 `nodes` 表里的 `workspace_id`，后台报表、跨 workspace 检索、批量运维、按租户配额全是普通 SQL。竞品一律 tenant-per-instance（一 workspace 一 DO / 一挂载点 / 一 drive）。
 3. **库型而非挂载型（`sandbox in agent`，不是 `agent in sandbox`）** —— **所有替代方案都要求你先有一个可挂载的执行环境**：S3 Files、JuiceFS、TigerFS、tarbox、以及 `@cloudflare/computer` 的 container 后端，无一例外。但大量真实架构中 agent 只是应用服务进程里的一个 LLM 调用循环，没有沙箱也不想要沙箱（成本、冷启动、VPC 运维）。库型把受限的文件操作嵌进宿主进程，状态落在已有的 PG 里——形态上等价于 SQLite 之于 PostgreSQL，让你不必 provision 一个服务器。**关键限定**：这里的 sandbox 是**能力沙箱**（限制 API 表面）而非**执行沙箱**（隔离代码执行）——HoltFS 不 fork、不跑用户代码，安全性来自「根本不执行」，不得被理解为可安全运行任意代码。由此安全边界可被类型系统与数据库权限系统强制（§10），而非依赖沙箱配置的正确性。完整分野与场景归属见 [ADR-0001](../../docs/adr/0001-library-not-mount.md)。**推论：L2 shell 的价值命题是「不需要一个能跑 bash 的环境」，不是「比真 bash 更像 bash」——后者必输，不得在该方向投入。**
 
@@ -32,7 +32,7 @@ HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定 sch
 3. **分层 API**：op 原语层 → 语义化接口（read/write/move…）→ shell 封装；「抽象命令层」= shell 层
 4. **独立开源项目**，独立发布与演进；任何 agent 宿主都是平等 consumer，不绑架设计
 5. 文件树用 **parent_id 邻接表**
-6. **表所有权边界**：与 fs 相关的表（`nodes` / `revisions` / `op_log` / `workspaces`）全部托管给 HoltFS，位于可配的 `holtfs` schema 内；宿主业务表由宿主自行处理。**二者没有交集——HoltFS 永不读写 `holtfs` schema 之外的任何表，也永不提供访问业务表的 API。** 通用 DB 表挂载（TigerFS 领域）与「让宿主业务 SQL 经 HoltFS 执行」的逃生舱均由此条排除。推论见 §7（事务共享 ≠ 表交集）与 §10（最小权限 DB 角色）
+6. **表所有权边界（字段级）**：fs 逻辑契约（`nodes` / `revisions` / `op_log` / `workspaces` 及协调表）的**映射字段**由 HoltFS 独占 mutation authority；宿主永不直接写映射字段。**HoltFS 永不读写未映射的宿主字段，也永不提供访问业务表的 API。** 物理命名由 `DbLayout` 声明：`managed`（默认，规范表位于可配 schema）或 `bound`（仅 PostgreSQL，绑定宿主既有合约兼容表，仅 identifier mapping，列级 GRANT 保持最小特权的权限系统强制）。通用 DB 表挂载（TigerFS 领域）与「让宿主业务 SQL 经 HoltFS 执行」的逃生舱均由此条排除。推论见 §7（事务共享 ≠ 表交集）与 §10（最小权限 DB 角色）；决策见 [ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)（现行；承接并收紧 [ADR-0010](../../docs/adr/0010-logical-contract-physical-layout.md)，后者 supersede [ADR-0003](../../docs/adr/0003-table-ownership-boundary.md)）
 
 ## 3. 定位与边界
 
@@ -44,13 +44,15 @@ HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定 sch
 - **不接管 · 业务语义**：只知道 `mime_type`，不知道「这是一份合同」。业务字段（审核状态、分类标签）由宿主表持有，经 `node_id` 逻辑引用（§6）。
 - **不接管 · 代码执行**：能力沙箱而非执行沙箱（§1 差异化第 3 条）。
 
-**边界按命名空间划，而非按「是不是文件」划**：产品里大量文件是业务实体的附属物（用户头像、订单附件、系统报表），生命周期绑在业务实体上、不属于任何 workspace，agent 也不需要 `ls` 到它们——这些留在宿主自己的 bucket，与 HoltFS 无关。硬约束 6 划的是表的边界，本条划的是文件的边界，两者是同一原则的两面。
+**边界按命名空间划，而非按「是不是文件」划**：产品里大量文件是业务实体的附属物（用户头像、订单附件、系统报表），生命周期绑在业务实体上、不属于任何 workspace，agent 也不需要 `ls` 到它们——这些留在宿主自己的 bucket，与 HoltFS 无关。硬约束 6 划的是字段级数据所有权的边界，本条划的是文件的边界，两者是同一原则的两面。
 
 **排他性承诺等于完备性责任**：一旦产品的 workspace fs 全靠 HoltFS，就没有 fallback，我们缺的每个能力都直接变成产品缺口（无部分写、shell 只是子集）。因此早期版本的 README 与文档措辞必须克制，主动劝退清单（§1）与「什么时候不要用 HoltFS」章节是发布物的一部分，不是可选项。
 
 **v1 边界**：
 - IN：文件树 + revision 版本链、DB/存储多后端 adapter、三层 API（op/语义/shell，shell 含命令注册表）、op log + 幂等键 + CAS + 软删除 + staging 提交、单节点 undo、schema 契约与迁移分层、迁移 CLI、doctor、人用交互 shell、Rust/Node/Python/Go 四 SDK
-- OUT：通用 DB 表挂载（TigerFS 领域）、FUSE、MCP server、多 agent 框架适配（首个宿主先行）、HTTP server（留 v2 评估）、审批 webhook（只留事件接口）、savepoint/会话级 undo（v1.1）、SKILL.md（v1.1，见附录 A）、安全策略体系（v1.1，见附录 A）
+- OUT：通用 DB 表挂载（TigerFS 领域）、FUSE、MCP server、多 agent 框架适配（首个宿主先行）、HTTP server（留 v2 评估）、审批 webhook/独立事件接口（审批流由宿主经 staging + 轮询自实现）、savepoint/会话级 undo（v1.1）、SKILL.md（v1.1，见附录 A）、安全策略体系（v1.1，见附录 A）、绑定宿主既有表的 `bound` 物理布局（v1.2，见 [ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)）
+
+**写保护双模式（repo 级立场）**：HoltFS 并立支持两种写保护模式，地位相等、实现完整、互不排他——**staging（事前评审）**：改动提交前不可见，适用于评审流与沙箱回写；**undo（事后回滚）**：已生效改动可补偿倒回（v1 单节点、v1.1 起会话级 savepoint），适用于直写流与 shell 直通。宿主按产品形态单用、混用或叠加，HoltFS 不设偏好。
 
 ## 4. 总体架构与 crate 布局
 
@@ -126,21 +128,21 @@ Node 使用 napi-rs 的异步 facade，并提供**双 shell 表面**：(1) just-
 
 ### 5.3 runtime 的契约检查
 
-`open(config, workspace, actor)` 要求契约版本 ≥ N，不满足则返回结构化错误并提示两条路：「跑 `holtfs migrate up`」或「按契约 vN 自行建表」。检查不可关闭且是**只读**的——runtime 永远不执行 DDL；BYO-schema 也必须写入对应版本行，避免把未知形状误当成兼容契约。
+`open(config, workspace, actor)` 要求契约版本 ≥ N，不满足则返回结构化错误并提示两条路：「跑 `holtfs migrate up`」或「按契约 vN 自行建表」。检查不可关闭且是**只读**的——runtime 永远不执行 DDL；BYO-schema 也必须写入对应版本行，避免把未知形状误当成兼容契约。bound layout 的物理表例外：其 DDL 与迁移记账由宿主拥有，runtime 对它们改验 layout contract version + catalog/语义校验（表/列存在、类型与约束符合逻辑契约），不要求宿主伪造 `schema_migrations` 行（ADR-0011 §Decision 6 承接 ADR-0010 §Decision 5）。
 
 ### 5.4 迁移是上层独立功能
 
 - `holtfs-schema` crate（见 §4）：内嵌双方言规范 DDL（`migrations/postgres/`、`migrations/sqlite/`）+ `SCHEMA_VERSION` 常量 + `migrate()/status()/verify()` API
 - `holtfs-db`（postgres/sqlite adapter）**不含迁移逻辑**，假设契约已满足；其契约测试以 dev-dependency 方式用 holtfs-schema provisioning 测试库——测试消费的 DDL 与用户得到的完全一致
 - facade crate 提供 feature `migrate`（默认开）：`open_with_migration(config, workspace, actor)` = `migrate()` + `ensure_schema()` + adapter 装配；`open(config, workspace, actor)` 只做 `ensure_schema()` + adapter 装配。组合放在 facade，不纠缠进 core——从零用户 DX 不退化，存量用户零侵入
-- schema 命名空间可配（`DbConfig.schema`，默认 `"holtfs"`），成本极低（adapter 拼标识符时用配置值），让「跑在别人的 DB 上」真实可行。**明确不做**列名/表名全映射（ORM 式 BYO-schema）——SQL 生成全面动态化的复杂度爆炸换不来现实收益
+- schema 命名空间可配（`DbConfig.schema`，默认 `"holtfs"`），成本极低（adapter 拼标识符时用配置值），让「跑在别人的 DB 上」真实可行。表名/列名映射以 `DbLayout` 的 **identifier binding** 支持（`managed`/`bound` 两模式，bound 仅 PostgreSQL，决策与边界见 [ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)，设计见 [`0014-db-layout-design`](./0014-db-layout-design.md)）；**明确不做**的收窄为 ORM 式任意 SQL 表达式、read/write expression 与宿主回调映射——那会成为不可静态验证的宿主 SQL DSL
 - 最小权限部署可由管理员预建并转交 schema ownership；迁移角色不需要数据库级 `CREATE`。迁移仍尝试幂等建 schema，但权限不足时只在后续限定表 DDL 确认目标 schema 确实存在且可写
 
 ### 5.5 doctor 让契约分层闭环
 
 `holtfs doctor` 固定执行 schema version、checksum 与结构 conformance 检查：对迁移用户是 drift 检测（表是否被外人动过、checksum 是否对得上）；BYO-schema 用户按 §5.4 写入对应版本行后，同样接受逐列/约束/索引核对。检查不可关闭，避免部署把未知结构误报为健康。
 
-## 6. 数据模型（Schema 契约 v1，`holtfs` 独立 schema）
+## 6. 数据模型（Schema 契约 v1 逻辑模型；物理布局 managed/bound 见 ADR-0011）
 
 **关键决策：file/revision 两表**（而非单表内联内容）。理由：
 - revision 链天然就是 history/undo 的 before-state，undo = 追加指向旧内容的新 revision——**无需触发器抄表、无需 TimescaleDB**；
@@ -461,7 +463,7 @@ impl StagingSession {
 
 facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`；它只读检查 schema v2 后按 URL 方言与 storage kind 构造 adapter。需要便捷 provision 的调用方显式使用 migrate feature 下的 `open_with_migration(config, workspace, actor)`。
 
-**DB 权限最小化**（§2 硬约束 6 的直接红利）：HoltFS 承诺只读写 `holtfs` schema，因此宿主可以给它一个**仅授予该 schema 权限**的 DB 角色，对业务表零授权。这把「让 agent 碰生产库」从信任问题降级为权限问题——即便 L2 shell 被 prompt injection 攻破，可触及的边界也止于 workspace 文件树。安全模型文档必须给出该角色的 SQL 模板；`holtfs doctor` 在 PostgreSQL 上检出超额表权限，SQLite 依赖文件级隔离（无等价角色探测）。
+**DB 权限最小化**（§2 硬约束 6 的直接红利）：managed layout 下 HoltFS 承诺只读写自己的 schema，宿主可授予**仅该 schema 权限**的 DB 角色；bound layout 下同一条承诺以列粒度成立——角色只对 bound 表的**映射列**有 `SELECT/INSERT/UPDATE`，业务扩展列零授权（column-level GRANT，见 ADR-0011 §Decision 3 越权硬门禁与 §Decision 6 承接）。两种模式都把「让 agent 碰生产库」从信任问题降级为权限问题——即便 L2 shell 被 prompt injection 攻破，可触及的边界也止于 workspace 文件树的映射字段。安全模型文档必须给出两种模式的角色 SQL 模板；`holtfs doctor` 在 PostgreSQL 上检出超额表/列权限，SQLite 依赖文件级隔离（无等价角色探测）。
 
 **文档**：仓库内版本化文档（quickstart、三层 API、shell 命令、安全模型、SDK/发布指南与 ADR 集）是 0.1 的发布源；静态站与公共 package registry 上线是 release-channel 运维动作，不作为代码实现完成的前提，也不得在渠道真正可用前写成已发布。
 
@@ -481,7 +483,8 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 | P2 ✅ | schema v2 + staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + facade/config + CLI migrate/doctor/demo | 可运维的 Rust API + 单二进制基础 |
 | P3 ✅ | shell L2（含命令注册表）+ 错误 JSON + `holtfs sh` + shell demo 场景 | shell 可用 |
 | P4 ✅ | sdk-node + sdk-python + **sdk-golang（§4.1：先竖切 gate，再扩全 API）** + 可验证发布制品 + SDK/安全文档；实施/验证 SSOT 为 0007/0008 | OSS 首发 |
-| P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、审批事件接口、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
+| P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
+| P6 | `DbLayout`（managed/bound，ADR-0011 + 0014）✅、原生 OSS adapter 与 typed object locator、integration APIs（ID 反查/历史与递归分页/mutation receipt/结构 op CAS 前置/staging session view） | v1.2 |
 
 ## 13. 验证方式
 

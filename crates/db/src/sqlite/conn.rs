@@ -6,7 +6,7 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-use holtfs_core::{Dialect, FsError};
+use holtfs_core::{Dialect, ErrorCode, FsError};
 use sqlx::{
     Connection as _,
     pool::PoolConnection,
@@ -98,6 +98,15 @@ impl<'a> SqliteReadConnection<'a> {
             } else {
                 "unknown"
             };
+            // 批次事务句柄：借其内部连接读，才能看见批内未提交写入。
+            if host.is::<sqlx::Transaction<'static, sqlx::Sqlite>>() {
+                let batch = host
+                    .downcast_mut::<sqlx::Transaction<'static, sqlx::Sqlite>>()
+                    .ok_or_else(|| {
+                        FsError::new(ErrorCode::Internal, "batch handle type check drifted")
+                    })?;
+                return Ok(Self::Host(batch));
+            }
             return host
                 .downcast_mut::<SqliteConnection>()
                 .map(Self::Host)

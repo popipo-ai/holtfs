@@ -214,3 +214,47 @@ type GcOptions struct {
 	BatchSize   uint64
 	DryRun      bool
 }
+
+// Savepoint is a serializable session watermark token (spec 0013). The host may persist it
+// and rebuild it across processes; undoTo consumes the same JSON shape verbatim.
+type Savepoint struct {
+	Workspace string    `json:"workspace"`
+	Watermark string    `json:"watermark"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// ConflictPolicy selects how UndoTo handles a node whose current state no longer matches the
+// post-state implied by the ops after the watermark.
+type ConflictPolicy string
+
+const (
+	// ConflictSkip records the conflict in the report and compensates the rest (default).
+	ConflictSkip ConflictPolicy = "skip"
+	// ConflictAbort rolls the whole batch back on the first conflict.
+	ConflictAbort ConflictPolicy = "abort"
+)
+
+// RevertedOp records one completed compensation.
+type RevertedOp struct {
+	SourceLogID                string  `json:"source_log_id"`
+	Operation                  string  `json:"op"`
+	NodeID                     *string `json:"node_id"`
+	CompensationIdempotencyKey *string `json:"compensation_idempotency_key"`
+}
+
+// UndoConflict records one op whose target drifted from the expected post-state.
+type UndoConflict struct {
+	SourceLogID string  `json:"source_log_id"`
+	Operation   string  `json:"op"`
+	NodeID      *string `json:"node_id"`
+	Expected    string  `json:"expected"`
+	Actual      string  `json:"actual"`
+}
+
+// UndoReport is the exact outcome of one UndoTo batch. Completed is false with non-empty
+// Conflicts on a partial (skip) or fully rolled-back (abort) batch.
+type UndoReport struct {
+	Reverted  []RevertedOp  `json:"reverted"`
+	Conflicts []UndoConflict `json:"conflicts"`
+	Completed bool          `json:"completed"`
+}

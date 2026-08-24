@@ -1,6 +1,6 @@
 # ADR-0003: 表所有权边界——HoltFS 只碰 `holtfs` schema
 
-**Status:** Accepted
+**Status:** Superseded by [ADR-0010](0010-logical-contract-physical-layout.md)（「永不读写 `holtfs` schema 之外任何表」的绝对形式；通用表挂载排除、`tx.query` 排除、事务共享 ≠ 表交集、SDK saga 替代路径经 ADR-0010 §Decision 6 原样承接）
 **Date:** 2026-08-15
 
 ## Context
@@ -49,3 +49,4 @@ HoltFS 住在宿主自己的业务库里（这正是 §1 差异化第 1 条「�
 ## Amendments
 
 - **2026-08-21**：明确 doctor 越权探测为 PostgreSQL 专用；SQLite 依赖文件级隔离，不要求等价角色扫描。
+- **2026-08-23**：由 [ADR-0010](0010-logical-contract-physical-layout.md) supersede。既有 workspace 产品的接入证据（见该 ADR §Context）表明绝对形式迫使宿主在「复制行 / 套 view / hardcoded SQL」三害中选一个；边界重述为字段级（映射字段 mutation authority + 列级 GRANT），安全强制不降级为信任。本 ADR 的其余结论由 ADR-0010 §Decision 6 承接，历史正文不再改写。

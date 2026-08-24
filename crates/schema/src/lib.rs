@@ -9,6 +9,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bound;
+#[doc(hidden)]
+pub mod fixture;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use holtfs_core::{Dialect, ErrorCode, FsError, validate_schema_name};
@@ -18,7 +22,7 @@ use sqlx::{AnyConnection, Executor as _, Row};
 
 /// 当前 schema 契约版本（整数递增；runtime 要求 `max(schema_migrations.version) >=
 /// SCHEMA_VERSION`）。
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// One deterministic migration produced without contacting a database.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -53,6 +57,9 @@ pub const POSTGRES_0002: &str = include_str!("../migrations/postgres/0002_stagin
 /// PostgreSQL 方言的 v3 收紧迁移（`nodes.name` 禁控制字符；契约 v3 §2）。
 pub const POSTGRES_0003: &str = include_str!("../migrations/postgres/0003_name_integrity.sql");
 
+/// PostgreSQL 方言的 v4 additive migration（`holtfs.control`；契约 v4 §2）。
+pub const POSTGRES_0004: &str = include_str!("../migrations/postgres/0004_layout_control.sql");
+
 /// SQLite 方言的内嵌迁移（与契约 v1 逐字一致）。
 pub const SQLITE_0001: &str = include_str!("../migrations/sqlite/0001_init.sql");
 
@@ -66,6 +73,9 @@ pub const SQLITE_0002: &str = include_str!("../migrations/sqlite/0002_staging.sq
 /// 控制字符拒绝由应用边界（`WorkspacePath`）承担，本文件只写版本记账行，使双方言
 /// 契约版本号保持一致（契约 v3 D3-2）。
 pub const SQLITE_0003: &str = include_str!("../migrations/sqlite/0003_name_integrity.sql");
+
+/// SQLite 方言的 v4 additive migration（`holtfs_control`；契约 v4 §2）。
+pub const SQLITE_0004: &str = include_str!("../migrations/sqlite/0004_layout_control.sql");
 
 /// 迁移记账表名（不含 schema 前缀；PG 侧由 search_path 限定）。
 const MIGRATIONS_TABLE: &str = "schema_migrations";
@@ -105,9 +115,11 @@ fn dialect_sql(dialect: Dialect, version: i32) -> Result<&'static str, FsError> 
         (Dialect::Postgres, 1) => Ok(POSTGRES_0001),
         (Dialect::Postgres, 2) => Ok(POSTGRES_0002),
         (Dialect::Postgres, 3) => Ok(POSTGRES_0003),
+        (Dialect::Postgres, 4) => Ok(POSTGRES_0004),
         (Dialect::Sqlite, 1) => Ok(SQLITE_0001),
         (Dialect::Sqlite, 2) => Ok(SQLITE_0002),
         (Dialect::Sqlite, 3) => Ok(SQLITE_0003),
+        (Dialect::Sqlite, 4) => Ok(SQLITE_0004),
         (d, v) => Err(FsError::new(
             ErrorCode::Internal,
             format!("no migration for dialect {} version {v}", d.as_str()),
@@ -376,512 +388,6 @@ pub async fn verify(
     Ok(drifts)
 }
 
-#[derive(Clone, Copy)]
-struct ExpectedColumn {
-    table: &'static str,
-    name: &'static str,
-    postgres_type: &'static str,
-    sqlite_type: &'static str,
-}
-
-const EXPECTED_COLUMNS: &[ExpectedColumn] = &[
-    ExpectedColumn {
-        table: "workspaces",
-        name: "id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "workspaces",
-        name: "owner_id",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "workspaces",
-        name: "name",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "workspaces",
-        name: "metadata",
-        postgres_type: "jsonb",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "workspaces",
-        name: "created_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "nodes",
-        name: "id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "nodes",
-        name: "workspace_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "nodes",
-        name: "parent_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "nodes",
-        name: "name",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "nodes",
-        name: "kind",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "nodes",
-        name: "current_revision_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "nodes",
-        name: "deleted_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "nodes",
-        name: "created_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "nodes",
-        name: "modified_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "node_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "base_revision_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "storage",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "content_text",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "content_key",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "content_hash",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "size_bytes",
-        postgres_type: "bigint",
-        sqlite_type: "INTEGER",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "mime_type",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "status",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "actor",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revisions",
-        name: "created_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "op_log",
-        name: "log_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "op_log",
-        name: "workspace_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "op_log",
-        name: "node_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "op_log",
-        name: "op",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "op_log",
-        name: "actor",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "op_log",
-        name: "idempotency_key",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "op_log",
-        name: "from_revision_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "op_log",
-        name: "to_revision_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "op_log",
-        name: "detail",
-        postgres_type: "jsonb",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "op_log",
-        name: "created_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "schema_migrations",
-        name: "version",
-        postgres_type: "integer",
-        sqlite_type: "INTEGER",
-    },
-    ExpectedColumn {
-        table: "schema_migrations",
-        name: "applied_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "schema_migrations",
-        name: "checksum",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-];
-
-const V2_EXPECTED_COLUMNS: &[ExpectedColumn] = &[
-    ExpectedColumn {
-        table: "staging_sessions",
-        name: "id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staging_sessions",
-        name: "workspace_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staging_sessions",
-        name: "status",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staging_sessions",
-        name: "actor",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staging_sessions",
-        name: "idempotency_key",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staging_sessions",
-        name: "request_fingerprint",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staging_sessions",
-        name: "expires_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staging_sessions",
-        name: "result",
-        postgres_type: "jsonb",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staging_sessions",
-        name: "created_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staging_sessions",
-        name: "finalized_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staged_ops",
-        name: "op_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staged_ops",
-        name: "session_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staged_ops",
-        name: "ordinal",
-        postgres_type: "bigint",
-        sqlite_type: "INTEGER",
-    },
-    ExpectedColumn {
-        table: "staged_ops",
-        name: "op",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staged_ops",
-        name: "payload",
-        postgres_type: "jsonb",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staged_ops",
-        name: "content_key",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staged_ops",
-        name: "request_fingerprint",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "staged_ops",
-        name: "created_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "workspace_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "path",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "staging_key",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "expected_hash",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "expected_size",
-        postgres_type: "bigint",
-        sqlite_type: "INTEGER",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "mime_type",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "base_revision_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "status",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "actor",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "idempotency_key",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "request_fingerprint",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "expires_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "result",
-        postgres_type: "jsonb",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "created_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "upload_requests",
-        name: "finalized_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "object_leases",
-        name: "id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "object_leases",
-        name: "workspace_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "object_leases",
-        name: "content_key",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "object_leases",
-        name: "expires_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "object_leases",
-        name: "created_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revision_metadata",
-        name: "revision_id",
-        postgres_type: "uuid",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revision_metadata",
-        name: "integrity_status",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revision_metadata",
-        name: "content_ownership",
-        postgres_type: "text",
-        sqlite_type: "TEXT",
-    },
-    ExpectedColumn {
-        table: "revision_metadata",
-        name: "created_at",
-        postgres_type: "timestamp with time zone",
-        sqlite_type: "TEXT",
-    },
-];
-
 const SQLITE_REQUIRED_INDEXES: &[&str] = &[
     "nodes_uniq_parent",
     "nodes_uniq_root",
@@ -937,18 +443,13 @@ async fn verify_schema_shape(
 
 async fn verify_sqlite_shape(conn: &mut AnyConnection) -> Result<Vec<String>, FsError> {
     let mut actual_columns = BTreeSet::new();
-    for table in [
-        "workspaces",
-        "nodes",
-        "revisions",
-        "op_log",
-        "staging_sessions",
-        "staged_ops",
-        "upload_requests",
-        "object_leases",
-        "revision_metadata",
-        "schema_migrations",
-    ] {
+    // 表清单由 contract descriptor 驱动（0017 F2，不再手工维护）；
+    // schema_migrations 是迁移记账设施而非逻辑表，单独附加。
+    let tables = holtfs_core::LOGICAL_TABLES
+        .iter()
+        .map(|t| t.name)
+        .chain(["schema_migrations"]);
+    for table in tables {
         let physical = format!("holtfs_{table}");
         let query = format!("PRAGMA table_info('{physical}')");
         let rows = conn
@@ -1084,6 +585,9 @@ async fn verify_postgres_shape(
     Ok(drifts)
 }
 
+/// 形状 drift 核对。期望列集**由 `holtfs-core` 的 contract descriptor 派生**
+/// （0017 F2：不再在本 crate 手工维护第二份字段表）；PG 侧接受 descriptor 的
+/// 兼容类型族，drift 消息以族内首个（canonical）类型标注。
 fn shape_drifts(
     dialect: Dialect,
     actual_columns: &BTreeSet<(String, String, String)>,
@@ -1091,20 +595,32 @@ fn shape_drifts(
     required_indexes: &[&str],
 ) -> Vec<String> {
     let mut drifts = Vec::new();
-    for column in EXPECTED_COLUMNS.iter().chain(V2_EXPECTED_COLUMNS) {
-        let expected_type = match dialect {
-            Dialect::Postgres => column.postgres_type,
-            Dialect::Sqlite => column.sqlite_type,
-        };
-        if !actual_columns.contains(&(
-            column.table.to_string(),
-            column.name.to_string(),
-            expected_type.to_string(),
-        )) {
-            drifts.push(format!(
-                "column {}.{} is missing or has the wrong type (expected {expected_type})",
-                column.table, column.name
-            ));
+    for table in holtfs_core::LOGICAL_TABLES {
+        for column in table.columns {
+            let present = match dialect {
+                Dialect::Postgres => column.pg_types.iter().any(|data_type| {
+                    actual_columns.contains(&(
+                        table.name.to_string(),
+                        column.name.to_string(),
+                        (*data_type).to_string(),
+                    ))
+                }),
+                Dialect::Sqlite => actual_columns.contains(&(
+                    table.name.to_string(),
+                    column.name.to_string(),
+                    column.sqlite_type.to_string(),
+                )),
+            };
+            if !present {
+                let expected_type = match dialect {
+                    Dialect::Postgres => column.pg_types.first().copied().unwrap_or("unknown"),
+                    Dialect::Sqlite => column.sqlite_type,
+                };
+                drifts.push(format!(
+                    "column {}.{} is missing or has the wrong type (expected {expected_type})",
+                    table.name, column.name
+                ));
+            }
         }
     }
     for index in required_indexes {
@@ -1194,7 +710,7 @@ mod tests {
         let first = migrate(&mut conn, Dialect::Sqlite, "holtfs")
             .await
             .expect("migrate 1");
-        assert_eq!(first, vec![1, 2, 3]);
+        assert_eq!(first, vec![1, 2, 3, 4]);
         let second = migrate(&mut conn, Dialect::Sqlite, "holtfs")
             .await
             .expect("migrate 2");
@@ -1277,7 +793,7 @@ mod tests {
         let applied = migrate(&mut conn, Dialect::Sqlite, "holtfs")
             .await
             .expect("upgrade v1 to the current contract");
-        assert_eq!(applied, vec![2, 3]);
+        assert_eq!(applied, vec![2, 3, 4]);
         let row = conn
             .fetch_one(
                 "SELECT integrity_status, content_ownership FROM holtfs_revision_metadata WHERE \
@@ -1311,7 +827,7 @@ mod tests {
         let applied = migrate(&mut conn, Dialect::Sqlite, "holtfs")
             .await
             .expect("resume v2 migration");
-        assert_eq!(applied, vec![2, 3]);
+        assert_eq!(applied, vec![2, 3, 4]);
         let drifts = verify(&mut conn, Dialect::Sqlite, "holtfs").await.unwrap();
         assert!(drifts.is_empty(), "resumed schema drift: {drifts:?}");
     }
@@ -1542,5 +1058,164 @@ mod tests {
         let stmts = split_statements("-- c\nCREATE TABLE a(x);\n\n-- d\nCREATE TABLE b(y);");
         assert_eq!(stmts.len(), 2);
         assert!(stmts[0].starts_with("CREATE TABLE a"));
+    }
+
+    // ---- descriptor ↔ migrations 一致性（0017 F2：descriptor 是代码侧唯一事实源） ----
+
+    /// 统计一行的括号净增量（迁移 DDL 行内括号数极小，转换不会溢出）。
+    fn paren_delta(line: &str) -> i32 {
+        i32::try_from(line.matches('(').count()).unwrap_or(i32::MAX)
+            - i32::try_from(line.matches(')').count()).unwrap_or(i32::MAX)
+    }
+
+    /// 从迁移 SQL 解析 CREATE TABLE 列定义：`table -> [(column, base_type, not_null)]`。
+    /// 只覆盖契约迁移使用的 DDL 形态（单行类型 token、内联 REFERENCES/CHECK 跨行）；
+    /// `PRIMARY KEY` 视为 NOT NULL（PG 语义）。
+    fn parse_ddl_columns(sql: &str) -> BTreeMap<String, Vec<(String, String, bool)>> {
+        let mut tables: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
+        let mut current: Option<String> = None;
+        let mut depth: i32 = 0;
+        for raw_line in sql.lines() {
+            let line = raw_line.trim();
+            let upper = line.to_ascii_uppercase();
+            if current.is_none() {
+                if upper.starts_with("CREATE TABLE") {
+                    let name_start = upper
+                        .find("EXISTS")
+                        .map_or("CREATE TABLE".len(), |index| index + "EXISTS".len());
+                    let physical: String = line[name_start..]
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+                        .collect();
+                    let logical = physical
+                        .strip_prefix("holtfs_")
+                        .or_else(|| physical.strip_prefix("holtfs."))
+                        .unwrap_or(physical.as_str())
+                        .to_string();
+                    depth = paren_delta(line);
+                    tables.entry(logical.clone()).or_default();
+                    current = Some(logical);
+                }
+                continue;
+            }
+            if depth == 1 && !line.is_empty() && !line.starts_with("--") {
+                let mut tokens = line.split_whitespace();
+                let column = tokens.next().unwrap_or("").trim_end_matches(',');
+                let keyword = column.to_ascii_uppercase();
+                if !matches!(
+                    keyword.as_str(),
+                    "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "CHECK" | "FOREIGN" | ")"
+                ) {
+                    let base_type = tokens
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches(',')
+                        .to_ascii_uppercase();
+                    let not_null = upper.contains("NOT NULL") || upper.contains("PRIMARY KEY");
+                    if !column.is_empty() && !base_type.is_empty() {
+                        let table_name = current.as_deref().unwrap_or("");
+                        if let Some(columns) = tables.get_mut(table_name) {
+                            columns.push((column.to_string(), base_type, not_null));
+                        }
+                    }
+                }
+            }
+            depth += paren_delta(line);
+            if depth <= 0 {
+                current = None;
+                depth = 0;
+            }
+        }
+        tables
+    }
+
+    /// 迁移 DDL 类型 token → PostgreSQL `information_schema.data_type`。
+    fn pg_info_schema_type(ddl_type: &str) -> &'static str {
+        match ddl_type {
+            "UUID" => "uuid",
+            "TEXT" => "text",
+            "BIGINT" => "bigint",
+            "TIMESTAMPTZ" => "timestamp with time zone",
+            "JSONB" => "jsonb",
+            "INT" | "INTEGER" => "integer",
+            other => panic!("unmapped DDL type token: {other}"),
+        }
+    }
+
+    #[test]
+    fn descriptor_matches_embedded_migrations() {
+        let dialects: [(Dialect, [&str; 4]); 2] = [
+            (
+                Dialect::Postgres,
+                [POSTGRES_0001, POSTGRES_0002, POSTGRES_0003, POSTGRES_0004],
+            ),
+            (
+                Dialect::Sqlite,
+                [SQLITE_0001, SQLITE_0002, SQLITE_0003, SQLITE_0004],
+            ),
+        ];
+        for (dialect, files) in dialects {
+            let mut parsed: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
+            for sql in files {
+                for (table, columns) in parse_ddl_columns(sql) {
+                    parsed.entry(table).or_default().extend(columns);
+                }
+            }
+            // 正向：descriptor 的每表每列必须在 DDL 中恰好一次、类型与 nullability 一致。
+            for table in holtfs_core::LOGICAL_TABLES {
+                let ddl_columns = parsed.get(table.name).unwrap_or_else(|| {
+                    panic!(
+                        "{dialect:?}: descriptor 表 {} 在迁移 DDL 中不存在",
+                        table.name
+                    )
+                });
+                for column in table.columns {
+                    let matches: Vec<&(String, String, bool)> = ddl_columns
+                        .iter()
+                        .filter(|(name, _, _)| name == column.name)
+                        .collect();
+                    assert_eq!(
+                        matches.len(),
+                        1,
+                        "{dialect:?}: {}.{} 在 DDL 中出现 {} 次",
+                        table.name,
+                        column.name,
+                        matches.len()
+                    );
+                    let Some(ddl_match) = matches.first() else {
+                        continue;
+                    };
+                    let ddl_type: &str = ddl_match.1.as_str();
+                    let ddl_not_null: bool = ddl_match.2;
+                    let type_ok = match dialect {
+                        Dialect::Postgres => {
+                            column.pg_types.contains(&pg_info_schema_type(ddl_type))
+                        }
+                        Dialect::Sqlite => column.sqlite_type == ddl_type,
+                    };
+                    assert!(
+                        type_ok,
+                        "{dialect:?}: {}.{} 类型不符（DDL {ddl_type}，descriptor {:?}）",
+                        table.name, column.name, column.pg_types
+                    );
+                    assert_eq!(
+                        ddl_not_null, !column.nullable,
+                        "{dialect:?}: {}.{} nullability 不符（DDL NOT NULL={ddl_not_null}）",
+                        table.name, column.name
+                    );
+                }
+            }
+            // 反向：DDL 的逻辑表必须在 descriptor 内（schema_migrations 为记账设施，豁免）。
+            for parsed_table in parsed.keys() {
+                if parsed_table == "schema_migrations" {
+                    continue;
+                }
+                assert!(
+                    holtfs_core::contract_table(parsed_table).is_some(),
+                    "{dialect:?}: DDL 表 {parsed_table} 不在 descriptor"
+                );
+            }
+        }
     }
 }

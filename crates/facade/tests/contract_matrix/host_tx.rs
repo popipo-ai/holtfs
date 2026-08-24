@@ -81,7 +81,7 @@ pub(crate) async fn host_transaction_contract(
                 .await
                 .context("rollback SQLite host transaction")?;
         }
-        DbKind::Postgres => {
+        DbKind::Postgres | DbKind::PostgresBound => {
             let mut connection = sqlx::postgres::PgConnection::connect(&handle.url)
                 .await
                 .context("connect PostgreSQL host transaction")?;

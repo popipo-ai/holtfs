@@ -29,7 +29,13 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | [feat/0009-agent-output-integrity-design](./feat/0009-agent-output-integrity-design.md) | Design | Implemented | agent 结论可信性契约：元数据完整性（INV-1）、有界结果诚实性（INV-2）、退化参数拒绝（INV-3）；数据/元数据通道分离 |
 | [feat/0010-agent-output-integrity-impl-plan](./feat/0010-agent-output-integrity-impl-plan.md) | Impl-plan | Implemented | 0009 的落地顺序：core 校验边界 → 有界检索 → shell 表面 → schema 契约 v3 → SDK/文档收口 |
 | [feat/0011-agent-output-integrity-verification-plan](./feat/0011-agent-output-integrity-verification-plan.md) | Verification-plan | Implemented | INV-1/2/3 的不变量→证据映射、跨方言一致性验证方式、被改写旧断言的回归防护清单 |
-| [feat/0012-security-policy-design](./feat/0012-security-policy-design.md) | Design | Draft | 安全策略体系：威胁模型、R1..R9 安全契约、脱敏金丝雀注入测试（G1）与源码门禁（G2）、THREAT_MODEL.md 成文与发布物接线 |
+| [feat/0012-security-policy-design](./feat/0012-security-policy-design.md) | Design | Draft | 安全策略体系：威胁模型、R1..R10 安全契约、脱敏金丝雀注入测试（G1）与源码门禁（G2）、THREAT_MODEL.md 成文与发布物接线 |
+| [feat/0013-savepoint-session-undo-design](./feat/0013-savepoint-session-undo-design.md) | Design | Implemented | P5：savepoint（op_log 水位）与会话级 undo（前滚补偿 + 冲突报告）；op_log detail 增补 from_parent/from_name |
+| [feat/0014-db-layout-design](./feat/0014-db-layout-design.md) | Design | Implemented | P6：`DbLayout` managed/bound 两模式——逻辑契约固定、物理命名可绑定宿主既有表（仅 PG、identifier-only、列级 GRANT）；adapter 显式投影与 bound-layout doctor |
+| [feat/0017-db-layout-review](./feat/0017-db-layout-review.md) | Review | Draft | 0014 实施前复审：开源市场对照、关系闭包与逻辑字段 SSOT blocker、权限/trigger fail-closed 门禁、P6 进入判据与项目前景 |
+| [feat/0018-p6-db-layout-impl-plan](./feat/0018-p6-db-layout-impl-plan.md) | Impl-plan | Implemented | P6 实施计划：contract descriptor → layout 模型 → compiled SQL plan/PG 重构 → bound 三门禁 → 九组合矩阵 → doctor 分支 → legacy-adoption 验收，含退出判据 |
+| [feat/0019-bound-capability-profiles-design](./feat/0019-bound-capability-profiles-design.md) | Design | Draft | bound 能力档位：`revision_chain: full | current_only`——语义对不齐的 legacy 表单表承载、逐方法降级矩阵、capabilities() 发现 API；安全门禁不降档（ADR-0012） |
+| [feat/0020-p6-db-layout-review](./feat/0020-p6-db-layout-review.md) | Review | Implemented | P6 bound 实现评审：已验证成立的安全性质取证、9 项缺陷与处置、`ORDER BY` 别名解析的否决结论、CI 缺失的过程要求 |
 
 ### schema/
 
@@ -38,6 +44,7 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | [schema/0001-contract](./schema/0001-contract.md) | Design | Implemented | Schema 契约 v1：双方言（PG/SQLite）文件树、revision、op log 与迁移记账 |
 | [schema/0002-staging-contract](./schema/0002-staging-contract.md) | Design | Implemented | Schema 契约 v2：staging session/op、直传授权、对象 lease、revision 完整性与所有权 metadata |
 | [schema/0003-name-integrity-contract](./schema/0003-name-integrity-contract.md) | Design | Implemented | Schema 契约 v3：`nodes.name` 禁控制字符（PG CHECK；SQLite 由应用边界承担，不对称已论证） |
+| [schema/0004-layout-control-contract](./schema/0004-layout-control-contract.md) | Design | Implemented | Schema 契约 v4：managed 控制表 `holtfs.control`（首键 `layout_fingerprint`）；claim 归 migrate，open/doctor 只读 |
 
 ## Reading Order
 
@@ -56,3 +63,8 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 13. `feat/0010-agent-output-integrity-impl-plan.md` — 0009 的分阶段落地
 14. `feat/0011-agent-output-integrity-verification-plan.md` — INV-1/2/3 的验证矩阵
 15. 后续 impl-plan / verification-plan 按序号阅读
+16. `feat/0014-db-layout-design.md` — P6 逻辑契约与物理布局分离（现行决策 ADR-0011 的设计面；先行阅读 `docs/adr/0011`，其被承接的前身是 `docs/adr/0010`）
+17. `feat/0017-db-layout-review.md` — P6 实施前复审与必须关闭的设计发现
+18. `feat/0018-p6-db-layout-impl-plan.md` — P6 实施计划（含 descriptor SSOT 与门禁机制决策）
+19. `feat/0019-bound-capability-profiles-design.md` — bound 能力档位（`revision_chain`）与迁移路线移除
+20. `feat/0020-p6-db-layout-review.md` — P6 bound 实现评审（发现处置、取证、延后项去向）

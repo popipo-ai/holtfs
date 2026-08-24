@@ -742,40 +742,58 @@ pub(crate) async fn db_check_constraints_contract(kind: DbKind, db: &DbHandle) -
         .connect()
         .await
         .context("connect for CHECK constraint assertions")?;
-    let (nodes, revisions, op_log) = match kind {
-        DbKind::Sqlite => (
-            "holtfs_nodes".to_string(),
-            "holtfs_revisions".to_string(),
-            "holtfs_op_log".to_string(),
-        ),
-        DbKind::Postgres => (
-            format!("{}.nodes", db.schema),
-            format!("{}.revisions", db.schema),
-            format!("{}.op_log", db.schema),
-        ),
-    };
+    let names = constraint_names(kind, db);
+    let (nodes, revisions, op_log) = (names.nodes, names.revisions, names.op_log);
     let render_id = |id: Uuid| match kind {
         DbKind::Sqlite => format!("'{id}'"),
-        DbKind::Postgres => format!("'{id}'::uuid"),
+        DbKind::Postgres | DbKind::PostgresBound => format!("'{id}'::uuid"),
+    };
+    // bound 的最小授权角色不含时间列 INSERT 权限（manifest 语义）——语句省略
+    // created_at/updated_at，由 fixture DDL 的 DEFAULT now() 填充。
+    let ts_columns = if names.insert_timestamps {
+        format!(",{},{}", names.node_created, names.node_modified)
+    } else {
+        String::new()
+    };
+    let ts_values = if names.insert_timestamps {
+        format!(",{TS},{TS}")
+    } else {
+        String::new()
     };
     let workspace = Uuid::new_v4();
     let node = Uuid::new_v4();
     sqlx::query(&format!(
-        "INSERT INTO {nodes} (id,workspace_id,name,kind,created_at,modified_at) VALUES \
-         ({},{},'ok.txt','file',{TS},{TS})",
+        "INSERT INTO {nodes} (id,workspace_id,{},{}{}) VALUES ({},{},'ok.txt','file'{})",
+        names.node_name,
+        names.node_kind,
+        ts_columns,
         render_id(node),
         render_id(workspace),
+        ts_values,
     ))
     .execute(&mut connection)
     .await
     .context("insert valid node for CHECK assertions")?;
     // 正对照：合法 revision 与 op_log 行必须被接受
     sqlx::query(&format!(
-        "INSERT INTO {revisions} \
-         (id,node_id,storage,content_text,content_hash,size_bytes,mime_type,created_at) VALUES \
-         ({},{},'inline','ok','{OK_HASH}',2,'text/plain',{TS})",
+        "INSERT INTO {revisions} (id,{},storage,{},content_hash,{},{}{}) VALUES \
+         ({},{},'inline','ok','{OK_HASH}',2,'text/plain'{})",
+        names.rev_node_id,
+        names.rev_content_text,
+        names.rev_size,
+        names.rev_mime,
+        if names.insert_timestamps {
+            ",created_at".to_string()
+        } else {
+            String::new()
+        },
         render_id(Uuid::new_v4()),
         render_id(node),
+        if names.insert_timestamps {
+            format!(",{TS}")
+        } else {
+            String::new()
+        },
     ))
     .execute(&mut connection)
     .await
@@ -792,20 +810,36 @@ pub(crate) async fn db_check_constraints_contract(kind: DbKind, db: &DbHandle) -
     let overlong = "x".repeat(256);
     let insert_node = |name_sql: String| {
         format!(
-            "INSERT INTO {nodes} (id,workspace_id,name,kind,created_at,modified_at) VALUES \
-             ({},{},{name_sql},'file',{TS},{TS})",
+            "INSERT INTO {nodes} (id,workspace_id,{},{}{}) VALUES ({},{},{name_sql},'file'{})",
+            names.node_name,
+            names.node_kind,
+            ts_columns,
             render_id(Uuid::new_v4()),
             render_id(workspace),
+            ts_values,
         )
     };
     let insert_revision = |storage: &str, content_text: &str, content_key: &str, size: &str| {
         format!(
-            "INSERT INTO {revisions} \
-             (id,node_id,storage,content_text,content_key,content_hash,size_bytes,mime_type,\
-             created_at) VALUES \
-             ({},{},'{storage}',{content_text},{content_key},'{OK_HASH}',{size},'text/plain',{TS})",
+            "INSERT INTO {revisions} (id,{},storage,{},{},content_hash,{},{}{}) VALUES \
+             ({},{},'{storage}',{content_text},{content_key},'{OK_HASH}',{size},'text/plain'{})",
+            names.rev_node_id,
+            names.rev_content_text,
+            names.rev_content_key,
+            names.rev_size,
+            names.rev_mime,
+            if names.insert_timestamps {
+                ",created_at".to_string()
+            } else {
+                String::new()
+            },
             render_id(Uuid::new_v4()),
             render_id(node),
+            if names.insert_timestamps {
+                format!(",{TS}")
+            } else {
+                String::new()
+            },
         )
     };
     let cases: Vec<(String, String)> = vec![
@@ -822,10 +856,13 @@ pub(crate) async fn db_check_constraints_contract(kind: DbKind, db: &DbHandle) -
         ),
         ("invalid kind".to_string(), {
             format!(
-                "INSERT INTO {nodes} (id,workspace_id,name,kind,created_at,modified_at) VALUES \
-                 ({},{},'kind.txt','blob',{TS},{TS})",
+                "INSERT INTO {nodes} (id,workspace_id,{},{}{}) VALUES ({},{},'kind.txt','blob'{})",
+                names.node_name,
+                names.node_kind,
+                ts_columns,
                 render_id(Uuid::new_v4()),
                 render_id(workspace),
+                ts_values,
             )
         }),
         (
@@ -846,11 +883,25 @@ pub(crate) async fn db_check_constraints_contract(kind: DbKind, db: &DbHandle) -
         ),
         ("invalid revision status".to_string(), {
             format!(
-                "INSERT INTO {revisions} \
-                 (id,node_id,storage,content_text,content_hash,size_bytes,mime_type,status,\
-                 created_at) VALUES ({},{},'inline','x','{OK_HASH}',1,'text/plain','bogus',{TS})",
+                "INSERT INTO {revisions} (id,{},storage,{},content_hash,{},{},{}{}) VALUES \
+                 ({},{},'inline','x','{OK_HASH}',1,'text/plain','bogus'{})",
+                names.rev_node_id,
+                names.rev_content_text,
+                names.rev_size,
+                names.rev_mime,
+                names.rev_status,
+                if names.insert_timestamps {
+                    ",created_at".to_string()
+                } else {
+                    String::new()
+                },
                 render_id(Uuid::new_v4()),
                 render_id(node),
+                if names.insert_timestamps {
+                    format!(",{TS}")
+                } else {
+                    String::new()
+                },
             )
         }),
         ("invalid op_log op".to_string(), {
@@ -877,12 +928,12 @@ pub(crate) async fn db_check_constraints_contract(kind: DbKind, db: &DbHandle) -
     // 在协议层就不接受 0x00——两侧都必须失败，但失败层次不同，故只断言 is_err。
     let nul_statement = match kind {
         DbKind::Sqlite => format!(
-            "INSERT INTO {nodes} (id,workspace_id,name,kind,created_at,modified_at) VALUES \
-             (?,?,?,'file',{TS},{TS})"
+            "INSERT INTO {nodes} (id,workspace_id,{},{}{}) VALUES (?,?,?,'file'{})",
+            names.node_name, names.node_kind, ts_columns, ts_values,
         ),
-        DbKind::Postgres => format!(
-            "INSERT INTO {nodes} (id,workspace_id,name,kind,created_at,modified_at) VALUES \
-             ($1::uuid,$2::uuid,$3,{TS},{TS})"
+        DbKind::Postgres | DbKind::PostgresBound => format!(
+            "INSERT INTO {nodes} (id,workspace_id,{},{}{}) VALUES ($1::uuid,$2::uuid,$3,'file'{})",
+            names.node_name, names.node_kind, ts_columns, ts_values,
         ),
     };
     let result = sqlx::query(&nul_statement)

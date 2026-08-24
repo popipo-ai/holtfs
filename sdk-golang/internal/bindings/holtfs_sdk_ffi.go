@@ -573,6 +573,15 @@ func uniffiCheckChecksums() {
 	}
 	{
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_savepoint()
+		})
+		if checksum != 51463 {
+			// If this happens try cleaning and rebuilding your project
+			panic("holtfs_sdk_ffi: uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_savepoint: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_stage()
 		})
 		if checksum != 6445 {
@@ -677,6 +686,15 @@ func uniffiCheckChecksums() {
 		if checksum != 48687 {
 			// If this happens try cleaning and rebuilding your project
 			panic("holtfs_sdk_ffi: uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_undo: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_undo_to()
+		})
+		if checksum != 29457 {
+			// If this happens try cleaning and rebuilding your project
+			panic("holtfs_sdk_ffi: uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_undo_to: UniFFI API checksum mismatch")
 		}
 	}
 	{
@@ -1016,6 +1034,8 @@ type HoltFsBridgeInterface interface {
 	RequestUpload(operationId uint64, path string, expectedSha256 string, expectedSize uint64, mimeType string, ttlNanos uint64, options FfiWriteOptions) FfiJsonOutcome
 	// Restore a soft-deleted node.
 	Restore(operationId uint64, path string) FfiVoidOutcome
+	// Read the current op-log watermark as a serializable savepoint token (0013).
+	Savepoint(operationId uint64) FfiJsonOutcome
 	// Create a persistent multi-operation staging session.
 	Stage(operationId uint64, ttlNanos uint64, idempotencyKey *string) FfiJsonOutcome
 	// Abort a staging session.
@@ -1043,6 +1063,8 @@ type HoltFsBridgeInterface interface {
 	Stat(operationId uint64, path string) FfiJsonOutcome
 	// Append a revision restoring historical content.
 	Undo(operationId uint64, path string, toRevisionId string) FfiJsonOutcome
+	// Session-level undo: forward-compensate every write after the watermark (0013).
+	UndoTo(operationId uint64, savepointJson string, options FfiUndoOptions) FfiJsonOutcome
 	// Whole-file write through the Rust facade.
 	Write(operationId uint64, path string, content []byte, options FfiWriteOptions) FfiJsonOutcome
 }
@@ -1679,6 +1701,38 @@ func (_self *HoltFsBridge) Restore(operationId uint64, path string) FfiVoidOutco
 	return res
 }
 
+// Read the current op-log watermark as a serializable savepoint token (0013).
+func (_self *HoltFsBridge) Savepoint(operationId uint64) FfiJsonOutcome {
+	_pointer := _self.ffiObject.incrementPointer("*HoltFsBridge")
+	defer _self.ffiObject.decrementPointer()
+	res, _ := uniffiRustCallAsync[error](
+		nil,
+		// completeFn
+		func(handle C.uint64_t, status *C.RustCallStatus) RustBufferI {
+			res := C.ffi_holtfs_sdk_ffi_rust_future_complete_rust_buffer(handle, status)
+			return GoRustBuffer{
+				inner: res,
+			}
+		},
+		// liftFn
+		func(ffi RustBufferI) FfiJsonOutcome {
+			return FfiConverterFfiJsonOutcomeINSTANCE.Lift(ffi)
+		},
+		C.uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_savepoint(
+			_pointer, FfiConverterUint64INSTANCE.Lower(operationId)),
+		// pollFn
+		func(handle C.uint64_t, continuation C.UniffiRustFutureContinuationCallback, data C.uint64_t) {
+			C.ffi_holtfs_sdk_ffi_rust_future_poll_rust_buffer(handle, continuation, data)
+		},
+		// freeFn
+		func(handle C.uint64_t) {
+			C.ffi_holtfs_sdk_ffi_rust_future_free_rust_buffer(handle)
+		},
+	)
+
+	return res
+}
+
 // Create a persistent multi-operation staging session.
 func (_self *HoltFsBridge) Stage(operationId uint64, ttlNanos uint64, idempotencyKey *string) FfiJsonOutcome {
 	_pointer := _self.ffiObject.incrementPointer("*HoltFsBridge")
@@ -2066,6 +2120,38 @@ func (_self *HoltFsBridge) Undo(operationId uint64, path string, toRevisionId st
 	return res
 }
 
+// Session-level undo: forward-compensate every write after the watermark (0013).
+func (_self *HoltFsBridge) UndoTo(operationId uint64, savepointJson string, options FfiUndoOptions) FfiJsonOutcome {
+	_pointer := _self.ffiObject.incrementPointer("*HoltFsBridge")
+	defer _self.ffiObject.decrementPointer()
+	res, _ := uniffiRustCallAsync[error](
+		nil,
+		// completeFn
+		func(handle C.uint64_t, status *C.RustCallStatus) RustBufferI {
+			res := C.ffi_holtfs_sdk_ffi_rust_future_complete_rust_buffer(handle, status)
+			return GoRustBuffer{
+				inner: res,
+			}
+		},
+		// liftFn
+		func(ffi RustBufferI) FfiJsonOutcome {
+			return FfiConverterFfiJsonOutcomeINSTANCE.Lift(ffi)
+		},
+		C.uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_undo_to(
+			_pointer, FfiConverterUint64INSTANCE.Lower(operationId), FfiConverterStringINSTANCE.Lower(savepointJson), FfiConverterFfiUndoOptionsINSTANCE.Lower(options)),
+		// pollFn
+		func(handle C.uint64_t, continuation C.UniffiRustFutureContinuationCallback, data C.uint64_t) {
+			C.ffi_holtfs_sdk_ffi_rust_future_poll_rust_buffer(handle, continuation, data)
+		},
+		// freeFn
+		func(handle C.uint64_t) {
+			C.ffi_holtfs_sdk_ffi_rust_future_free_rust_buffer(handle)
+		},
+	)
+
+	return res
+}
+
 // Whole-file write through the Rust facade.
 func (_self *HoltFsBridge) Write(operationId uint64, path string, content []byte, options FfiWriteOptions) FfiJsonOutcome {
 	_pointer := _self.ffiObject.incrementPointer("*HoltFsBridge")
@@ -2160,6 +2246,11 @@ type FfiConfig struct {
 	DatabaseSchema string
 	// Database connection pool size.
 	DatabasePoolSize uint32
+	// Optional `DbLayout` document as JSON (spec 0014：managed/bound)。
+	//
+	// 跨 FFI 以 JSON 字符串传输（嵌套文档不铺平为扁平字段，保持 Rust core 的
+	// serde schema 为唯一事实源）；缺省即 canonical managed。
+	DatabaseLayout *string
 	// Storage discriminator: `memory`, `local`, or `s3`.
 	StorageKind string
 	// Local storage root when `storage_kind` is `local`.
@@ -2216,6 +2307,7 @@ func (r *FfiConfig) Destroy() {
 	FfiDestroyerString{}.Destroy(r.DatabaseUrl)
 	FfiDestroyerString{}.Destroy(r.DatabaseSchema)
 	FfiDestroyerUint32{}.Destroy(r.DatabasePoolSize)
+	FfiDestroyerOptionalString{}.Destroy(r.DatabaseLayout)
 	FfiDestroyerString{}.Destroy(r.StorageKind)
 	FfiDestroyerOptionalString{}.Destroy(r.LocalRoot)
 	FfiDestroyerOptionalString{}.Destroy(r.S3Endpoint)
@@ -2256,6 +2348,7 @@ func (c FfiConverterFfiConfig) Read(reader io.Reader) FfiConfig {
 		FfiConverterStringINSTANCE.Read(reader),
 		FfiConverterStringINSTANCE.Read(reader),
 		FfiConverterUint32INSTANCE.Read(reader),
+		FfiConverterOptionalStringINSTANCE.Read(reader),
 		FfiConverterStringINSTANCE.Read(reader),
 		FfiConverterOptionalStringINSTANCE.Read(reader),
 		FfiConverterOptionalStringINSTANCE.Read(reader),
@@ -2296,6 +2389,7 @@ func (c FfiConverterFfiConfig) Write(writer io.Writer, value FfiConfig) {
 	FfiConverterStringINSTANCE.Write(writer, value.DatabaseUrl)
 	FfiConverterStringINSTANCE.Write(writer, value.DatabaseSchema)
 	FfiConverterUint32INSTANCE.Write(writer, value.DatabasePoolSize)
+	FfiConverterOptionalStringINSTANCE.Write(writer, value.DatabaseLayout)
 	FfiConverterStringINSTANCE.Write(writer, value.StorageKind)
 	FfiConverterOptionalStringINSTANCE.Write(writer, value.LocalRoot)
 	FfiConverterOptionalStringINSTANCE.Write(writer, value.S3Endpoint)
@@ -2651,6 +2745,53 @@ func (c FfiConverterFfiU64Outcome) Write(writer io.Writer, value FfiU64Outcome) 
 type FfiDestroyerFfiU64Outcome struct{}
 
 func (_ FfiDestroyerFfiU64Outcome) Destroy(value FfiU64Outcome) {
+	value.Destroy()
+}
+
+// Private session-undo options transported by generated bindings (0013).
+type FfiUndoOptions struct {
+	// Optional batch idempotency key; replay returns the first report.
+	IdempotencyKey *string
+	// Conflict policy: `skip` (default) or `abort`.
+	OnConflict *string
+}
+
+func (r *FfiUndoOptions) Destroy() {
+	FfiDestroyerOptionalString{}.Destroy(r.IdempotencyKey)
+	FfiDestroyerOptionalString{}.Destroy(r.OnConflict)
+}
+
+type FfiConverterFfiUndoOptions struct{}
+
+var FfiConverterFfiUndoOptionsINSTANCE = FfiConverterFfiUndoOptions{}
+
+func (c FfiConverterFfiUndoOptions) Lift(rb RustBufferI) FfiUndoOptions {
+	return LiftFromRustBuffer[FfiUndoOptions](c, rb)
+}
+
+func (c FfiConverterFfiUndoOptions) Read(reader io.Reader) FfiUndoOptions {
+	return FfiUndoOptions{
+		FfiConverterOptionalStringINSTANCE.Read(reader),
+		FfiConverterOptionalStringINSTANCE.Read(reader),
+	}
+}
+
+func (c FfiConverterFfiUndoOptions) Lower(value FfiUndoOptions) C.RustBuffer {
+	return LowerIntoRustBuffer[FfiUndoOptions](c, value)
+}
+
+func (c FfiConverterFfiUndoOptions) LowerExternal(value FfiUndoOptions) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[FfiUndoOptions](c, value))
+}
+
+func (c FfiConverterFfiUndoOptions) Write(writer io.Writer, value FfiUndoOptions) {
+	FfiConverterOptionalStringINSTANCE.Write(writer, value.IdempotencyKey)
+	FfiConverterOptionalStringINSTANCE.Write(writer, value.OnConflict)
+}
+
+type FfiDestroyerFfiUndoOptions struct{}
+
+func (_ FfiDestroyerFfiUndoOptions) Destroy(value FfiUndoOptions) {
 	value.Destroy()
 }
 

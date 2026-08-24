@@ -4,10 +4,11 @@ use std::{collections::HashSet, fmt::Write as _};
 
 use async_trait::async_trait;
 use holtfs_core::{
-    DbAdapter, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit, NewRevision, NewUpload, Node,
-    NodeEntry, NodeKind, ObjectLease, OpCtx, OpEntry, OpFilter, OpKind, Revision, RevisionContent,
-    StagedCommit, StagedOp, StagedOpRecord, StagingSessionInfo, StagingStatus, UploadCommit,
-    UploadRequest, UploadStatus, WorkspacePath, validate_name_glob, validate_schema_name,
+    DbAdapter, DbLayout, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit, NewRevision, NewUpload,
+    Node, NodeEntry, NodeKind, ObjectLease, OpCtx, OpEntry, OpFilter, OpKind, Revision,
+    RevisionContent, StagedCommit, StagedOp, StagedOpRecord, StagingSessionInfo, StagingStatus,
+    UploadCommit, UploadRequest, UploadStatus, WorkspacePath, validate_name_glob,
+    validate_schema_name,
 };
 use sqlx::{
     Postgres, QueryBuilder, Row as _,
@@ -21,6 +22,7 @@ use super::{
         enforce_postgres_node_limit, lock_postgres_idempotency, lock_postgres_workspace_tree,
         pg_ws_of, validate_postgres_move_target, validate_postgres_parent,
     },
+    plan::PgSqlPlan,
     row::{
         row_to_node, row_to_opentry, row_to_revision, row_to_staged_op, row_to_staging_session,
         row_to_upload_request,
@@ -29,18 +31,21 @@ use super::{
 use crate::{
     error::map_db_err,
     shared::{
-        SchemaTables, TerminalAction, ensure_upload_expiry_in_future, fingerprint, glob_to_like,
-        postgres_restore_subtree, postgres_soft_delete_recursive, replay_node_snapshot,
-        staging_abort_action, staging_expire_action, upload_abort_action, upload_expire_action,
-        validate_create_node,
+        TerminalAction, ensure_upload_expiry_in_future, fingerprint, glob_to_like,
+        replay_node_snapshot, staging_abort_action, staging_expire_action, upload_abort_action,
+        upload_expire_action, validate_create_node,
     },
 };
 
 /// PostgreSQL `DbAdapter`。
+///
+/// SQL 文本在 open 期由 [`PgSqlPlan::compile`] 一次性物化（managed 与 bound 共用一条
+/// 投影代码路径）；热路径只取预编译字符串 + bind。layout 只经构造器进入，
+/// 不进 `DbAdapter` trait 方法（红线 8 object safety 不变量）。
 #[derive(Debug)]
 pub struct PostgresAdapter {
     pool: PgPool,
-    tables: SchemaTables,
+    sql: PgSqlPlan,
 }
 
 impl PostgresAdapter {
@@ -61,7 +66,18 @@ impl PostgresAdapter {
         schema: &str,
         pool_size: std::num::NonZeroU32,
     ) -> Result<Self, FsError> {
+        Self::connect_with_layout(url, schema, pool_size, &DbLayout::default()).await
+    }
+
+    /// Establish a connection pool with an explicit `DbLayout`（0014：managed/bound）。
+    pub async fn connect_with_layout(
+        url: &str,
+        schema: &str,
+        pool_size: std::num::NonZeroU32,
+        layout: &DbLayout,
+    ) -> Result<Self, FsError> {
         validate_schema_name(schema)?;
+        let validated = layout.validate(Dialect::Postgres)?;
         let opts: PgConnectOptions = url
             .parse()
             .map_err(|e| FsError::new(ErrorCode::InvalidInput, format!("invalid pg url: {e}")))?;
@@ -72,16 +88,26 @@ impl PostgresAdapter {
             .map_err(|e| FsError::new(ErrorCode::Backend, format!("connect postgres: {e}")))?;
         Ok(Self {
             pool,
-            tables: SchemaTables::postgres(schema),
+            sql: PgSqlPlan::compile(&validated, schema)?,
         })
     }
 
     /// 引用既有连接池（宿主复用）。
     pub fn from_pool(pool: PgPool, schema: &str) -> Result<Self, FsError> {
+        Self::from_pool_with_layout(pool, schema, &DbLayout::default())
+    }
+
+    /// 引用既有连接池并指定 `DbLayout`。
+    pub fn from_pool_with_layout(
+        pool: PgPool,
+        schema: &str,
+        layout: &DbLayout,
+    ) -> Result<Self, FsError> {
         validate_schema_name(schema)?;
+        let validated = layout.validate(Dialect::Postgres)?;
         Ok(Self {
             pool,
-            tables: SchemaTables::postgres(schema),
+            sql: PgSqlPlan::compile(&validated, schema)?,
         })
     }
 }
@@ -93,24 +119,21 @@ struct IdemReplay {
     detail: serde_json::Value,
 }
 
-/// 幂等检查（PG 侧在事务内用 `&mut PgConnection`）。
+/// 幂等检查（PG 侧在事务内用 `&mut PgConnection`）。SQL 由 [`PgSqlPlan`] 预编译。
 async fn idem_check(
     conn: &mut sqlx::postgres::PgConnection,
     ws: Uuid,
     key: Option<&str>,
     fp: &str,
-    op_log_table: &str,
+    idem_check_sql: &str,
 ) -> Result<Option<IdemReplay>, FsError> {
     let Some(key) = key else { return Ok(None) };
-    let row = sqlx::query(&format!(
-        "SELECT node_id, to_revision_id, detail FROM {op_log_table}
-         WHERE workspace_id=$1 AND idempotency_key=$2 ORDER BY created_at DESC, log_id DESC LIMIT 1"
-    ))
-    .bind(ws)
-    .bind(key)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| map_db_err("idem_check", &e))?;
+    let row = sqlx::query(idem_check_sql)
+        .bind(ws)
+        .bind(key)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| map_db_err("idem_check", &e))?;
     let Some(row) = row else { return Ok(None) };
     let detail: serde_json::Value = row
         .try_get("detail")
@@ -146,27 +169,23 @@ async fn log_op(
     from_rev: Option<Uuid>,
     to_rev: Option<Uuid>,
     detail: serde_json::Value,
-    op_log_table: &str,
-) -> Result<(), FsError> {
-    sqlx::query(&format!(
-        "INSERT INTO {op_log_table} \
-         (log_id,workspace_id,node_id,op,actor,idempotency_key,from_revision_id,to_revision_id,\
-         detail,created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now())"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(ws)
-    .bind(node_id)
-    .bind(op)
-    .bind(actor)
-    .bind(idem)
-    .bind(from_rev)
-    .bind(to_rev)
-    .bind(detail)
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| map_db_err("log_op", &e))?;
-    Ok(())
+    op_insert_sql: &str,
+) -> Result<Uuid, FsError> {
+    let log_id = Uuid::now_v7();
+    sqlx::query(op_insert_sql)
+        .bind(log_id)
+        .bind(ws)
+        .bind(node_id)
+        .bind(op)
+        .bind(actor)
+        .bind(idem)
+        .bind(from_rev)
+        .bind(to_rev)
+        .bind(detail)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| map_db_err("log_op", &e))?;
+    Ok(log_id)
 }
 
 // 与 SQLite 实现同构；差异仅在方言层（占位符/原生类型/锁/RETURNING）。
@@ -201,15 +220,12 @@ impl DbAdapter for PostgresAdapter {
 
     async fn get_node(&self, ws: Uuid, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Node, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let nodes = self.tables.nodes.as_str();
-        let row = sqlx::query(&format!(
-            "SELECT * FROM {nodes} WHERE workspace_id=$1 AND id=$2 AND deleted_at IS NULL"
-        ))
-        .bind(ws)
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|e| map_db_err("get_node", &e))?;
+        let row = sqlx::query(&self.sql.nodes_get)
+            .bind(ws)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| map_db_err("get_node", &e))?;
         let Some(row) = row else {
             return Err(FsError::not_found(format!("node {id}")));
         };
@@ -223,18 +239,11 @@ impl DbAdapter for PostgresAdapter {
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<NodeEntry>, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let nodes = self.tables.nodes.as_str();
         let sql = match parent {
-            None => format!(
-                "SELECT * FROM {nodes} WHERE workspace_id=$1 AND parent_id IS NULL AND deleted_at \
-                 IS NULL ORDER BY name"
-            ),
-            Some(_) => format!(
-                "SELECT * FROM {nodes} WHERE workspace_id=$1 AND parent_id=$2 AND deleted_at IS \
-                 NULL ORDER BY name"
-            ),
+            None => &self.sql.nodes_list_root,
+            Some(_) => &self.sql.nodes_list_parent,
         };
-        let mut q = sqlx::query(&sql).bind(ws);
+        let mut q = sqlx::query(sql).bind(ws);
         if let Some(p) = parent {
             q = q.bind(p);
         }
@@ -253,21 +262,11 @@ impl DbAdapter for PostgresAdapter {
 
     async fn read_current(&self, node: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let (rev, nodes, metadata) = (
-            self.tables.revisions.as_str(),
-            self.tables.nodes.as_str(),
-            self.tables.revision_metadata.as_str(),
-        );
-        let row = sqlx::query(&format!(
-            "SELECT r.*, m.integrity_status, m.content_ownership FROM {rev} r
-             JOIN {nodes} n ON n.current_revision_id = r.id
-             LEFT JOIN {metadata} m ON m.revision_id = r.id
-             WHERE n.id=$1 AND r.node_id=n.id AND n.deleted_at IS NULL AND r.status='committed'"
-        ))
-        .bind(node)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|e| map_db_err("read_current", &e))?;
+        let row = sqlx::query(&self.sql.rev_read_current)
+            .bind(node)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| map_db_err("read_current", &e))?;
         let Some(row) = row else {
             return Err(FsError::not_found(format!("current revision of {node}")));
         };
@@ -276,16 +275,11 @@ impl DbAdapter for PostgresAdapter {
 
     async fn read_revision(&self, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let revisions = self.tables.revisions.as_str();
-        let metadata = self.tables.revision_metadata.as_str();
-        let row = sqlx::query(&format!(
-            "SELECT r.*, m.integrity_status, m.content_ownership FROM {revisions} r
-             LEFT JOIN {metadata} m ON m.revision_id = r.id WHERE r.id=$1"
-        ))
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|e| map_db_err("read_revision", &e))?;
+        let row = sqlx::query(&self.sql.rev_read)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| map_db_err("read_revision", &e))?;
         let Some(row) = row else {
             return Err(FsError::not_found(format!("revision {id}")));
         };
@@ -319,9 +313,6 @@ impl DbAdapter for PostgresAdapter {
             },
             str::to_string,
         );
-        let nodes = self.tables.nodes.as_str();
-        let revisions = self.tables.revisions.as_str();
-        let metadata = self.tables.revision_metadata.as_str();
         let max_nodes_per_workspace = ctx.max_nodes_per_workspace();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
         lock_postgres_workspace_tree(&mut tx, ws).await?;
@@ -332,7 +323,7 @@ impl DbAdapter for PostgresAdapter {
             ws,
             ctx.idempotency_key.as_deref(),
             &fp,
-            self.tables.op_log.as_str(),
+            self.sql.idem_check.as_str(),
         )
         .await?
         {
@@ -343,7 +334,7 @@ impl DbAdapter for PostgresAdapter {
             let node_id = replay.node_id.ok_or_else(|| {
                 FsError::new(ErrorCode::Internal, "create replay is missing node_id")
             })?;
-            let row = sqlx::query(&format!("SELECT * FROM {nodes} WHERE id=$1"))
+            let row = sqlx::query(&self.sql.nodes_readback)
                 .bind(node_id)
                 .fetch_one(&mut *tx)
                 .await
@@ -352,20 +343,18 @@ impl DbAdapter for PostgresAdapter {
             tx.commit().await?;
             return Ok(node);
         }
-        validate_postgres_parent(&mut tx, nodes, ws, parent).await?;
-        enforce_postgres_node_limit(&mut tx, nodes, ws, max_nodes_per_workspace).await?;
+        validate_postgres_parent(&mut tx, &self.sql, ws, parent).await?;
+        enforce_postgres_node_limit(&mut tx, &self.sql, ws, max_nodes_per_workspace).await?;
 
         let node_id = Uuid::new_v4();
-        let res = sqlx::query(&format!(
-            "INSERT INTO {nodes} (id,workspace_id,parent_id,name,kind) VALUES ($1,$2,$3,$4,$5)"
-        ))
-        .bind(node_id)
-        .bind(ws)
-        .bind(parent)
-        .bind(name)
-        .bind(kind.as_str())
-        .execute(&mut *tx)
-        .await;
+        let res = sqlx::query(&self.sql.nodes_insert)
+            .bind(node_id)
+            .bind(ws)
+            .bind(parent)
+            .bind(name)
+            .bind(kind.as_str())
+            .execute(&mut *tx)
+            .await;
         if let Err(e) = res {
             return Err(map_db_err("create_node insert", &e));
         }
@@ -378,47 +367,37 @@ impl DbAdapter for PostgresAdapter {
                     ("external", None, Some(content_key.clone()))
                 }
             };
-            sqlx::query(&format!(
-                "INSERT INTO {revisions} \
-                 (id,node_id,base_revision_id,storage,content_text,content_key,content_hash,\
-                 size_bytes,mime_type,status,actor)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
-            ))
-            .bind(rid)
-            .bind(node_id)
-            .bind(r.base_revision_id)
-            .bind(storage_s)
-            .bind(ctext)
-            .bind(ckey)
-            .bind(&r.content_hash)
-            .bind(r.size_bytes)
-            .bind(&r.mime_type)
-            .bind(r.status.as_str())
-            .bind(ctx.actor.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("create_node revision", &e))?;
-            sqlx::query(&format!(
-                "INSERT INTO {metadata} (revision_id,integrity_status,content_ownership) VALUES \
-                 ($1,$2,$3)"
-            ))
-            .bind(rid)
-            .bind(r.integrity_status.as_str())
-            .bind(r.content_ownership.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("create_node revision metadata", &e))?;
-            sqlx::query(&format!(
-                "UPDATE {nodes} SET current_revision_id=$1 WHERE id=$2"
-            ))
-            .bind(rid)
-            .bind(node_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("create_node set current", &e))?;
+            sqlx::query(&self.sql.rev_insert)
+                .bind(rid)
+                .bind(node_id)
+                .bind(r.base_revision_id)
+                .bind(storage_s)
+                .bind(ctext)
+                .bind(ckey)
+                .bind(&r.content_hash)
+                .bind(r.size_bytes)
+                .bind(&r.mime_type)
+                .bind(r.status.as_str())
+                .bind(ctx.actor.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_err("create_node revision", &e))?;
+            sqlx::query(&self.sql.meta_insert)
+                .bind(rid)
+                .bind(r.integrity_status.as_str())
+                .bind(r.content_ownership.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_err("create_node revision metadata", &e))?;
+            sqlx::query(&self.sql.nodes_set_current)
+                .bind(rid)
+                .bind(node_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_err("create_node set current", &e))?;
             to_rev = Some(rid);
         }
-        let row = sqlx::query(&format!("SELECT * FROM {nodes} WHERE id=$1"))
+        let row = sqlx::query(&self.sql.nodes_readback)
             .bind(node_id)
             .fetch_one(&mut *tx)
             .await
@@ -443,7 +422,7 @@ impl DbAdapter for PostgresAdapter {
                 "request_fingerprint": fp,
                 "result_node": &node,
             }),
-            self.tables.op_log.as_str(),
+            self.sql.op_insert.as_str(),
         )
         .await?;
         tx.commit().await?;
@@ -468,19 +447,13 @@ impl DbAdapter for PostgresAdapter {
             },
             str::to_string,
         );
-        let nodes = self.tables.nodes.as_str();
-        let revisions = self.tables.revisions.as_str();
-        let metadata = self.tables.revision_metadata.as_str();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
 
-        let row = sqlx::query(&format!(
-            "SELECT current_revision_id, workspace_id, kind FROM {nodes} WHERE id=$1 AND \
-             deleted_at IS NULL FOR UPDATE"
-        ))
-        .bind(node)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| map_db_err("write_revision read node", &e))?;
+        let row = sqlx::query(&self.sql.nodes_cas_read)
+            .bind(node)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("write_revision read node", &e))?;
         let Some(row) = row else {
             return Err(FsError::not_found(format!("node {node}")));
         };
@@ -507,21 +480,18 @@ impl DbAdapter for PostgresAdapter {
             ws,
             ctx.idempotency_key.as_deref(),
             &fp,
-            self.tables.op_log.as_str(),
+            self.sql.idem_check.as_str(),
         )
         .await?
         {
             let rid = replay.revision_id.ok_or_else(|| {
                 FsError::new(ErrorCode::Internal, "write replay is missing revision_id")
             })?;
-            let row = sqlx::query(&format!(
-                "SELECT r.*, m.integrity_status, m.content_ownership FROM {revisions} r
-                 LEFT JOIN {metadata} m ON m.revision_id = r.id WHERE r.id=$1"
-            ))
-            .bind(rid)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("write_revision replay readback", &e))?;
+            let row = sqlx::query(&self.sql.rev_read)
+                .bind(rid)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_db_err("write_revision replay readback", &e))?;
             let out = row_to_revision(&row)?;
             tx.commit().await?;
             return Ok(out);
@@ -544,53 +514,41 @@ impl DbAdapter for PostgresAdapter {
                 ("external", None, Some(content_key.clone()))
             }
         };
-        sqlx::query(&format!(
-            "INSERT INTO {revisions} \
-             (id,node_id,base_revision_id,storage,content_text,content_key,content_hash,\
-             size_bytes,mime_type,status,actor)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
-        ))
-        .bind(rid)
-        .bind(node)
-        .bind(rev.base_revision_id)
-        .bind(storage_s)
-        .bind(ctext)
-        .bind(ckey)
-        .bind(&rev.content_hash)
-        .bind(rev.size_bytes)
-        .bind(&rev.mime_type)
-        .bind(rev.status.as_str())
-        .bind(ctx.actor.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_db_err("write_revision insert", &e))?;
-        sqlx::query(&format!(
-            "INSERT INTO {metadata} (revision_id,integrity_status,content_ownership) VALUES \
-             ($1,$2,$3)"
-        ))
-        .bind(rid)
-        .bind(rev.integrity_status.as_str())
-        .bind(rev.content_ownership.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_db_err("write_revision metadata", &e))?;
+        sqlx::query(&self.sql.rev_insert)
+            .bind(rid)
+            .bind(node)
+            .bind(rev.base_revision_id)
+            .bind(storage_s)
+            .bind(ctext)
+            .bind(ckey)
+            .bind(&rev.content_hash)
+            .bind(rev.size_bytes)
+            .bind(&rev.mime_type)
+            .bind(rev.status.as_str())
+            .bind(ctx.actor.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("write_revision insert", &e))?;
+        sqlx::query(&self.sql.meta_insert)
+            .bind(rid)
+            .bind(rev.integrity_status.as_str())
+            .bind(rev.content_ownership.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("write_revision metadata", &e))?;
         let updated = if let Some(expected) = rev.base_revision_id {
-            sqlx::query(&format!(
-                "UPDATE {nodes} SET current_revision_id=$1 WHERE id=$2 AND current_revision_id=$3"
-            ))
-            .bind(rid)
-            .bind(node)
-            .bind(expected)
-            .execute(&mut *tx)
-            .await
+            sqlx::query(&self.sql.nodes_set_current_cas)
+                .bind(rid)
+                .bind(node)
+                .bind(expected)
+                .execute(&mut *tx)
+                .await
         } else {
-            sqlx::query(&format!(
-                "UPDATE {nodes} SET current_revision_id=$1 WHERE id=$2"
-            ))
-            .bind(rid)
-            .bind(node)
-            .execute(&mut *tx)
-            .await
+            sqlx::query(&self.sql.nodes_set_current)
+                .bind(rid)
+                .bind(node)
+                .execute(&mut *tx)
+                .await
         }
         .map_err(|e| map_db_err("write_revision set current", &e))?;
         if updated.rows_affected() != 1 {
@@ -609,17 +567,14 @@ impl DbAdapter for PostgresAdapter {
             cur,
             Some(rid),
             serde_json::json!({ "request_fingerprint": fp }),
-            self.tables.op_log.as_str(),
+            self.sql.op_insert.as_str(),
         )
         .await?;
-        let row = sqlx::query(&format!(
-            "SELECT r.*, m.integrity_status, m.content_ownership FROM {revisions} r
-             LEFT JOIN {metadata} m ON m.revision_id = r.id WHERE r.id=$1"
-        ))
-        .bind(rid)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| map_db_err("write_revision readback", &e))?;
+        let row = sqlx::query(&self.sql.rev_read)
+            .bind(rid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("write_revision readback", &e))?;
         let out = row_to_revision(&row)?;
         tx.commit().await?;
         Ok(out)
@@ -633,7 +588,6 @@ impl DbAdapter for PostgresAdapter {
         ctx: OpCtx<'_>,
     ) -> Result<Node, FsError> {
         WorkspacePath::root().join(new_name)?;
-        let nodes_table = self.tables.nodes.as_str();
         let node_s = node.to_string();
         let new_parent_s = new_parent.map(|parent| parent.to_string());
         let fp = fingerprint(&[
@@ -643,7 +597,7 @@ impl DbAdapter for PostgresAdapter {
             ("new_name", new_name),
         ]);
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
-        let ws = pg_ws_of(&mut tx, nodes_table, node).await?;
+        let ws = pg_ws_of(&mut tx, &self.sql, node).await?;
         lock_postgres_workspace_tree(&mut tx, ws).await?;
         lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
         if let Some(replay) = idem_check(
@@ -651,7 +605,7 @@ impl DbAdapter for PostgresAdapter {
             ws,
             ctx.idempotency_key.as_deref(),
             &fp,
-            self.tables.op_log.as_str(),
+            self.sql.idem_check.as_str(),
         )
         .await?
         {
@@ -662,7 +616,7 @@ impl DbAdapter for PostgresAdapter {
             let replay_node = replay.node_id.ok_or_else(|| {
                 FsError::new(ErrorCode::Internal, "move replay is missing node_id")
             })?;
-            let row = sqlx::query(&format!("SELECT * FROM {nodes_table} WHERE id=$1"))
+            let row = sqlx::query(&self.sql.nodes_readback)
                 .bind(replay_node)
                 .fetch_one(&mut *tx)
                 .await
@@ -671,22 +625,33 @@ impl DbAdapter for PostgresAdapter {
             tx.commit().await?;
             return Ok(node);
         }
-        validate_postgres_move_target(&mut tx, nodes_table, ws, node, new_parent).await?;
-        let res = sqlx::query(&format!(
-            "UPDATE {nodes_table} SET parent_id=$1, name=$2, modified_at=now() WHERE id=$3 AND \
-             deleted_at IS NULL"
-        ))
-        .bind(new_parent)
-        .bind(new_name)
-        .bind(node)
-        .execute(&mut *tx)
-        .await;
+        validate_postgres_move_target(&mut tx, &self.sql, ws, node, new_parent).await?;
+        // 0013 §3.1：move 的 detail 必须补记 from_parent/from_name（undo_to 的逆映射数据源）。
+        // 树锁已串行化本 workspace 的结构变更，plain read 即可。
+        let prior = sqlx::query(&self.sql.nodes_path_step)
+            .bind(node)
+            .bind(ws)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("move_node prior position", &e))?;
+        let from_parent: Option<Uuid> = prior
+            .try_get("parent_id")
+            .map_err(|e| map_db_err("move_node prior parent", &e))?;
+        let from_name: String = prior
+            .try_get("name")
+            .map_err(|e| map_db_err("move_node prior name", &e))?;
+        let res = sqlx::query(&self.sql.nodes_move)
+            .bind(new_parent)
+            .bind(new_name)
+            .bind(node)
+            .execute(&mut *tx)
+            .await;
         match res {
             Ok(result) if result.rows_affected() == 1 => {}
             Ok(_) => return Err(FsError::not_found(format!("node {node}"))),
             Err(e) => return Err(map_db_err("move_node", &e)),
         }
-        let row = sqlx::query(&format!("SELECT * FROM {nodes_table} WHERE id=$1"))
+        let row = sqlx::query(&self.sql.nodes_readback)
             .bind(node)
             .fetch_one(&mut *tx)
             .await
@@ -702,12 +667,14 @@ impl DbAdapter for PostgresAdapter {
             None,
             None,
             serde_json::json!({
+                "from_parent": from_parent,
+                "from_name": from_name,
                 "new_name": new_name,
                 "new_parent": new_parent,
                 "request_fingerprint": fp,
                 "result_node": &node_out,
             }),
-            self.tables.op_log.as_str(),
+            self.sql.op_insert.as_str(),
         )
         .await?;
         tx.commit().await?;
@@ -720,7 +687,6 @@ impl DbAdapter for PostgresAdapter {
         recursive: bool,
         ctx: OpCtx<'_>,
     ) -> Result<u64, FsError> {
-        let nodes_table = self.tables.nodes.as_str();
         let node_s = node.to_string();
         let fp = fingerprint(&[
             ("op", "delete"),
@@ -728,7 +694,7 @@ impl DbAdapter for PostgresAdapter {
             ("recursive", if recursive { "true" } else { "false" }),
         ]);
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
-        let ws = pg_ws_of(&mut tx, nodes_table, node).await?;
+        let ws = pg_ws_of(&mut tx, &self.sql, node).await?;
         lock_postgres_workspace_tree(&mut tx, ws).await?;
         lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
         if let Some(replay) = idem_check(
@@ -736,7 +702,7 @@ impl DbAdapter for PostgresAdapter {
             ws,
             ctx.idempotency_key.as_deref(),
             &fp,
-            self.tables.op_log.as_str(),
+            self.sql.idem_check.as_str(),
         )
         .await?
         {
@@ -754,20 +720,18 @@ impl DbAdapter for PostgresAdapter {
             return Ok(affected);
         }
         let affected = if recursive {
-            let res = sqlx::query(&postgres_soft_delete_recursive(nodes_table))
+            let res = sqlx::query(&self.sql.nodes_soft_delete_recursive)
                 .bind(node)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| map_db_err("soft_delete recursive", &e))?;
             res.rows_affected()
         } else {
-            let node_row = sqlx::query(&format!(
-                "SELECT kind, workspace_id FROM {nodes_table} WHERE id=$1 AND deleted_at IS NULL"
-            ))
-            .bind(node)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("soft_delete read", &e))?;
+            let node_row = sqlx::query(&self.sql.nodes_kind_ws)
+                .bind(node)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err("soft_delete read", &e))?;
             let Some(node_row) = node_row else {
                 return Err(FsError::not_found(format!("node {node}")));
             };
@@ -775,16 +739,13 @@ impl DbAdapter for PostgresAdapter {
                 .try_get("kind")
                 .map_err(|e| map_db_err("soft_delete kind", &e))?;
             if kind == "directory" {
-                let kids: i64 = sqlx::query(&format!(
-                    "SELECT count(*) AS c FROM {nodes_table} WHERE parent_id=$1 AND deleted_at IS \
-                     NULL"
-                ))
-                .bind(node)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| map_db_err("soft_delete count", &e))?
-                .try_get("c")
-                .map_err(|e| map_db_err("soft_delete count read", &e))?;
+                let kids: i64 = sqlx::query(&self.sql.nodes_count_children)
+                    .bind(node)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err("soft_delete count", &e))?
+                    .try_get("c")
+                    .map_err(|e| map_db_err("soft_delete count read", &e))?;
                 if kids > 0 {
                     return Err(FsError::new(
                         ErrorCode::NotEmpty,
@@ -793,14 +754,11 @@ impl DbAdapter for PostgresAdapter {
                     .with_hint("pass recursive=true to delete the subtree"));
                 }
             }
-            let res = sqlx::query(&format!(
-                "UPDATE {nodes_table} SET deleted_at=statement_timestamp()
-                   WHERE id=$1 AND deleted_at IS NULL"
-            ))
-            .bind(node)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("soft_delete", &e))?;
+            let res = sqlx::query(&self.sql.nodes_soft_delete_one)
+                .bind(node)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_err("soft_delete", &e))?;
             res.rows_affected()
         };
         if affected == 0 {
@@ -820,7 +778,7 @@ impl DbAdapter for PostgresAdapter {
                 "affected": affected,
                 "request_fingerprint": fp,
             }),
-            self.tables.op_log.as_str(),
+            self.sql.op_insert.as_str(),
         )
         .await?;
         tx.commit().await?;
@@ -828,11 +786,10 @@ impl DbAdapter for PostgresAdapter {
     }
 
     async fn restore(&self, node: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError> {
-        let nodes_table = self.tables.nodes.as_str();
         let node_s = node.to_string();
         let fp = fingerprint(&[("op", "restore"), ("node", &node_s)]);
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
-        let ws = pg_ws_of(&mut tx, nodes_table, node).await?;
+        let ws = pg_ws_of(&mut tx, &self.sql, node).await?;
         lock_postgres_workspace_tree(&mut tx, ws).await?;
         lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
         if idem_check(
@@ -840,7 +797,7 @@ impl DbAdapter for PostgresAdapter {
             ws,
             ctx.idempotency_key.as_deref(),
             &fp,
-            self.tables.op_log.as_str(),
+            self.sql.idem_check.as_str(),
         )
         .await?
         .is_some()
@@ -848,7 +805,7 @@ impl DbAdapter for PostgresAdapter {
             tx.commit().await?;
             return Ok(());
         }
-        let row = sqlx::query(&postgres_restore_subtree(nodes_table))
+        let row = sqlx::query(&self.sql.nodes_restore_subtree)
             .bind(node)
             .execute(&mut *tx)
             .await
@@ -869,7 +826,7 @@ impl DbAdapter for PostgresAdapter {
                 "affected": row.rows_affected(),
                 "request_fingerprint": fp,
             }),
-            self.tables.op_log.as_str(),
+            self.sql.op_insert.as_str(),
         )
         .await?;
         tx.commit().await?;
@@ -882,20 +839,17 @@ impl DbAdapter for PostgresAdapter {
         ttl: std::time::Duration,
         ctx: OpCtx<'_>,
     ) -> Result<StagingSessionInfo, FsError> {
-        let table = self.tables.staging_sessions.as_str();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
         lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
         let (created_at, expires_at, request_fingerprint) =
             crate::staging::staging_window(ws, ttl)?;
         if let Some(key) = ctx.idempotency_key.as_deref() {
-            if let Some(row) = sqlx::query(&format!(
-                "SELECT * FROM {table} WHERE workspace_id=$1 AND idempotency_key=$2 FOR UPDATE"
-            ))
-            .bind(ws)
-            .bind(key)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| map_db_err("replay begin staging", &error))?
+            if let Some(row) = sqlx::query(&self.sql.staging_idem_for_update)
+                .bind(ws)
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| map_db_err("replay begin staging", &error))?
             {
                 let session = row_to_staging_session(&row)?;
                 if session.request_fingerprint != request_fingerprint {
@@ -906,24 +860,18 @@ impl DbAdapter for PostgresAdapter {
             }
         }
         let id = Uuid::now_v7();
-        let row = sqlx::query(&format!(
-            "INSERT INTO {table}
-             \
-             (id,workspace_id,status,actor,idempotency_key,request_fingerprint,expires_at,\
-             created_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *"
-        ))
-        .bind(id)
-        .bind(ws)
-        .bind(StagingStatus::Open.as_str())
-        .bind(ctx.actor.as_str())
-        .bind(ctx.idempotency_key.as_deref())
-        .bind(&request_fingerprint)
-        .bind(expires_at)
-        .bind(created_at)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|error| map_db_err("begin staging", &error))?;
+        let row = sqlx::query(&self.sql.staging_insert)
+            .bind(id)
+            .bind(ws)
+            .bind(StagingStatus::Open.as_str())
+            .bind(ctx.actor.as_str())
+            .bind(ctx.idempotency_key.as_deref())
+            .bind(&request_fingerprint)
+            .bind(expires_at)
+            .bind(created_at)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("begin staging", &error))?;
         let session = row_to_staging_session(&row)?;
         tx.commit().await?;
         Ok(session)
@@ -935,15 +883,12 @@ impl DbAdapter for PostgresAdapter {
         ctx: DbReadCtx<'_>,
     ) -> Result<StagingSessionInfo, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let row = sqlx::query(&format!(
-            "SELECT * FROM {} WHERE id=$1",
-            self.tables.staging_sessions.as_str()
-        ))
-        .bind(session)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|error| map_db_err("get staging session", &error))?
-        .ok_or_else(|| FsError::not_found(format!("staging session {session}")))?;
+        let row = sqlx::query(&self.sql.staging_get)
+            .bind(session)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|error| map_db_err("get staging session", &error))?
+            .ok_or_else(|| FsError::not_found(format!("staging session {session}")))?;
         row_to_staging_session(&row)
     }
 
@@ -956,10 +901,8 @@ impl DbAdapter for PostgresAdapter {
     ) -> Result<StagedOpRecord, FsError> {
         operation.validate()?;
         let fingerprint = operation.request_fingerprint();
-        let sessions = self.tables.staging_sessions.as_str();
-        let operations = self.tables.staged_ops.as_str();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
-        let session_row = sqlx::query(&format!("SELECT * FROM {sessions} WHERE id=$1 FOR UPDATE"))
+        let session_row = sqlx::query(&self.sql.staging_get_for_update)
             .bind(session)
             .fetch_optional(&mut *tx)
             .await
@@ -972,7 +915,7 @@ impl DbAdapter for PostgresAdapter {
             .await
             .map_err(|error| map_db_err("lock staged operation id", &error))?;
 
-        if let Some(row) = sqlx::query(&format!("SELECT * FROM {operations} WHERE op_id=$1"))
+        if let Some(row) = sqlx::query(&self.sql.staged_op_get)
             .bind(op_id)
             .fetch_optional(&mut *tx)
             .await
@@ -999,34 +942,28 @@ impl DbAdapter for PostgresAdapter {
             )
             .with_hint("expire or abort the session before starting a replacement"));
         }
-        let ordinal: i64 = sqlx::query_scalar(&format!(
-            "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM {operations} WHERE session_id=$1"
-        ))
-        .bind(session)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|error| map_db_err("allocate staged ordinal", &error))?;
+        let ordinal: i64 = sqlx::query_scalar(&self.sql.staged_op_next_ordinal)
+            .bind(session)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("allocate staged ordinal", &error))?;
         let payload = serde_json::to_value(&operation).map_err(|error| {
             FsError::new(
                 ErrorCode::Internal,
                 format!("serialize staged operation: {error}"),
             )
         })?;
-        let row = sqlx::query(&format!(
-            "INSERT INTO {operations}
-             (op_id,session_id,ordinal,op,payload,content_key,request_fingerprint)
-             VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *"
-        ))
-        .bind(op_id)
-        .bind(session)
-        .bind(ordinal)
-        .bind(operation.kind().as_str())
-        .bind(payload)
-        .bind(operation.content_key())
-        .bind(&fingerprint)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|error| map_db_err("append staged operation", &error))?;
+        let row = sqlx::query(&self.sql.staged_op_insert)
+            .bind(op_id)
+            .bind(session)
+            .bind(ordinal)
+            .bind(operation.kind().as_str())
+            .bind(payload)
+            .bind(operation.content_key())
+            .bind(&fingerprint)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("append staged operation", &error))?;
         let record = row_to_staged_op(&row)?;
         tx.commit().await?;
         Ok(record)
@@ -1035,10 +972,8 @@ impl DbAdapter for PostgresAdapter {
     async fn commit_staged(&self, session: Uuid, ctx: OpCtx<'_>) -> Result<StagedCommit, FsError> {
         let max_nodes_per_workspace = ctx.max_nodes_per_workspace();
         let actor = ctx.actor;
-        let sessions = self.tables.staging_sessions.as_str();
-        let operations = self.tables.staged_ops.as_str();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
-        let session_row = sqlx::query(&format!("SELECT * FROM {sessions} WHERE id=$1 FOR UPDATE"))
+        let session_row = sqlx::query(&self.sql.staging_get_for_update)
             .bind(session)
             .fetch_optional(&mut *tx)
             .await
@@ -1070,13 +1005,11 @@ impl DbAdapter for PostgresAdapter {
             .with_hint("expire the session; expired sessions cannot be committed"));
         }
         lock_postgres_workspace_tree(&mut tx, session_info.workspace_id).await?;
-        let rows = sqlx::query(&format!(
-            "SELECT * FROM {operations} WHERE session_id=$1 ORDER BY ordinal, op_id"
-        ))
-        .bind(session)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|error| map_db_err("read staged operations for commit", &error))?;
+        let rows = sqlx::query(&self.sql.staged_ops_of_session)
+            .bind(session)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("read staged operations for commit", &error))?;
         let mut results = Vec::with_capacity(rows.len());
         for row in &rows {
             let record = row_to_staged_op(row)?;
@@ -1105,33 +1038,28 @@ impl DbAdapter for PostgresAdapter {
             None,
             None,
             serde_json::json!({ "session_id": session, "result": &result }),
-            self.tables.op_log.as_str(),
+            self.sql.op_insert.as_str(),
         )
         .await?;
-        sqlx::query(&format!(
-            "UPDATE {sessions}
-             SET status='committed', result=$1, finalized_at=$2
-             WHERE id=$3 AND status='open'"
-        ))
-        .bind(serde_json::to_value(&result).map_err(|error| {
-            FsError::new(
-                ErrorCode::Internal,
-                format!("serialize staged commit result: {error}"),
-            )
-        })?)
-        .bind(committed_at)
-        .bind(session)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| map_db_err("commit staging session", &error))?;
+        sqlx::query(&self.sql.staging_mark_committed)
+            .bind(serde_json::to_value(&result).map_err(|error| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    format!("serialize staged commit result: {error}"),
+                )
+            })?)
+            .bind(committed_at)
+            .bind(session)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("commit staging session", &error))?;
         tx.commit().await?;
         Ok(result)
     }
 
     async fn abort_staged(&self, session: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError> {
-        let table = self.tables.staging_sessions.as_str();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
-        let row = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+        let row = sqlx::query(&self.sql.staging_get_for_update)
             .bind(session)
             .fetch_optional(&mut *tx)
             .await
@@ -1139,14 +1067,11 @@ impl DbAdapter for PostgresAdapter {
             .ok_or_else(|| FsError::not_found(format!("staging session {session}")))?;
         let info = row_to_staging_session(&row)?;
         if staging_abort_action(info.status)? == TerminalAction::Apply {
-            sqlx::query(&format!(
-                "UPDATE {table} SET status='aborted', finalized_at=now()
-                 WHERE id=$1 AND status='open'"
-            ))
-            .bind(session)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| map_db_err("abort staging session", &error))?;
+            sqlx::query(&self.sql.staging_abort)
+                .bind(session)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| map_db_err("abort staging session", &error))?;
         }
         tx.commit().await
     }
@@ -1157,9 +1082,8 @@ impl DbAdapter for PostgresAdapter {
         now: chrono::DateTime<chrono::Utc>,
         ctx: OpCtx<'_>,
     ) -> Result<(), FsError> {
-        let table = self.tables.staging_sessions.as_str();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
-        let row = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+        let row = sqlx::query(&self.sql.staging_get_for_update)
             .bind(session)
             .fetch_optional(&mut *tx)
             .await
@@ -1167,15 +1091,12 @@ impl DbAdapter for PostgresAdapter {
             .ok_or_else(|| FsError::not_found(format!("staging session {session}")))?;
         let info = row_to_staging_session(&row)?;
         if staging_expire_action(info.status, info.expires_at, now)? == TerminalAction::Apply {
-            sqlx::query(&format!(
-                "UPDATE {table} SET status='aborted', finalized_at=$1
-                 WHERE id=$2 AND status='open'"
-            ))
-            .bind(now)
-            .bind(session)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| map_db_err("expire staging session", &error))?;
+            sqlx::query(&self.sql.staging_expire)
+                .bind(now)
+                .bind(session)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| map_db_err("expire staging session", &error))?;
         }
         tx.commit().await
     }
@@ -1188,19 +1109,16 @@ impl DbAdapter for PostgresAdapter {
         upload.validate()?;
         ensure_upload_expiry_in_future(upload.expires_at)?;
         let fingerprint = upload.request_fingerprint();
-        let table = self.tables.upload_requests.as_str();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
         lock_postgres_idempotency(&mut tx, upload.workspace_id, ctx.idempotency_key.as_deref())
             .await?;
         if let Some(key) = ctx.idempotency_key.as_deref() {
-            if let Some(row) = sqlx::query(&format!(
-                "SELECT * FROM {table} WHERE workspace_id=$1 AND idempotency_key=$2 FOR UPDATE"
-            ))
-            .bind(upload.workspace_id)
-            .bind(key)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| map_db_err("replay upload request", &error))?
+            if let Some(row) = sqlx::query(&self.sql.upload_idem_for_update)
+                .bind(upload.workspace_id)
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| map_db_err("replay upload request", &error))?
             {
                 let request = row_to_upload_request(&row)?;
                 if request.request_fingerprint != fingerprint {
@@ -1210,7 +1128,7 @@ impl DbAdapter for PostgresAdapter {
                 return Ok(request);
             }
         }
-        if let Some(row) = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+        if let Some(row) = sqlx::query(&self.sql.upload_get_for_update)
             .bind(upload.id)
             .fetch_optional(&mut *tx)
             .await
@@ -1223,33 +1141,28 @@ impl DbAdapter for PostgresAdapter {
             tx.commit().await?;
             return Ok(request);
         }
-        let row = sqlx::query(&format!(
-            "INSERT INTO {table}
-             (id,workspace_id,path,staging_key,expected_hash,expected_size,mime_type,
-              base_revision_id,status,actor,idempotency_key,request_fingerprint,expires_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *"
-        ))
-        .bind(upload.id)
-        .bind(upload.workspace_id)
-        .bind(upload.path.as_str())
-        .bind(&upload.staging_key)
-        .bind(&upload.expected_hash)
-        .bind(i64::try_from(upload.expected_size).map_err(|error| {
-            FsError::new(
-                ErrorCode::InvalidInput,
-                format!("invalid upload size: {error}"),
-            )
-        })?)
-        .bind(&upload.mime_type)
-        .bind(upload.base_revision_id)
-        .bind(UploadStatus::Pending.as_str())
-        .bind(ctx.actor.as_str())
-        .bind(ctx.idempotency_key.as_deref())
-        .bind(&fingerprint)
-        .bind(upload.expires_at)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|error| map_db_err("create upload request", &error))?;
+        let row = sqlx::query(&self.sql.upload_insert)
+            .bind(upload.id)
+            .bind(upload.workspace_id)
+            .bind(upload.path.as_str())
+            .bind(&upload.staging_key)
+            .bind(&upload.expected_hash)
+            .bind(i64::try_from(upload.expected_size).map_err(|error| {
+                FsError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid upload size: {error}"),
+                )
+            })?)
+            .bind(&upload.mime_type)
+            .bind(upload.base_revision_id)
+            .bind(UploadStatus::Pending.as_str())
+            .bind(ctx.actor.as_str())
+            .bind(ctx.idempotency_key.as_deref())
+            .bind(&fingerprint)
+            .bind(upload.expires_at)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("create upload request", &error))?;
         let request = row_to_upload_request(&row)?;
         tx.commit().await?;
         Ok(request)
@@ -1257,15 +1170,12 @@ impl DbAdapter for PostgresAdapter {
 
     async fn get_upload(&self, upload: Uuid, ctx: DbReadCtx<'_>) -> Result<UploadRequest, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let row = sqlx::query(&format!(
-            "SELECT * FROM {} WHERE id=$1",
-            self.tables.upload_requests.as_str()
-        ))
-        .bind(upload)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|error| map_db_err("get upload request", &error))?
-        .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
+        let row = sqlx::query(&self.sql.upload_get)
+            .bind(upload)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|error| map_db_err("get upload request", &error))?
+            .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
         row_to_upload_request(&row)
     }
 
@@ -1277,9 +1187,8 @@ impl DbAdapter for PostgresAdapter {
     ) -> Result<UploadCommit, FsError> {
         let max_nodes_per_workspace = ctx.max_nodes_per_workspace();
         let actor = ctx.actor;
-        let table = self.tables.upload_requests.as_str();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
-        let row = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+        let row = sqlx::query(&self.sql.upload_get_for_update)
             .bind(upload)
             .fetch_optional(&mut *tx)
             .await
@@ -1324,29 +1233,25 @@ impl DbAdapter for PostgresAdapter {
         .await?;
         let committed_at = chrono::Utc::now();
         let result = UploadCommit::new(upload, node_id, revision_id, committed_at);
-        sqlx::query(&format!(
-            "UPDATE {table} SET status='committed', result=$1, finalized_at=$2
-             WHERE id=$3 AND status='pending'"
-        ))
-        .bind(serde_json::to_value(&result).map_err(|error| {
-            FsError::new(
-                ErrorCode::Internal,
-                format!("serialize upload commit result: {error}"),
-            )
-        })?)
-        .bind(committed_at)
-        .bind(upload)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| map_db_err("commit upload request", &error))?;
+        sqlx::query(&self.sql.upload_mark_committed)
+            .bind(serde_json::to_value(&result).map_err(|error| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    format!("serialize upload commit result: {error}"),
+                )
+            })?)
+            .bind(committed_at)
+            .bind(upload)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("commit upload request", &error))?;
         tx.commit().await?;
         Ok(result)
     }
 
     async fn abort_upload(&self, upload: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError> {
-        let table = self.tables.upload_requests.as_str();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
-        let row = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+        let row = sqlx::query(&self.sql.upload_get_for_update)
             .bind(upload)
             .fetch_optional(&mut *tx)
             .await
@@ -1354,14 +1259,11 @@ impl DbAdapter for PostgresAdapter {
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
         let request = row_to_upload_request(&row)?;
         if upload_abort_action(request.status)? == TerminalAction::Apply {
-            sqlx::query(&format!(
-                "UPDATE {table} SET status='aborted', finalized_at=now()
-                 WHERE id=$1 AND status='pending'"
-            ))
-            .bind(upload)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| map_db_err("abort upload request", &error))?;
+            sqlx::query(&self.sql.upload_abort)
+                .bind(upload)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| map_db_err("abort upload request", &error))?;
         }
         tx.commit().await
     }
@@ -1372,9 +1274,8 @@ impl DbAdapter for PostgresAdapter {
         now: chrono::DateTime<chrono::Utc>,
         ctx: OpCtx<'_>,
     ) -> Result<(), FsError> {
-        let table = self.tables.upload_requests.as_str();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
-        let row = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+        let row = sqlx::query(&self.sql.upload_get_for_update)
             .bind(upload)
             .fetch_optional(&mut *tx)
             .await
@@ -1382,15 +1283,12 @@ impl DbAdapter for PostgresAdapter {
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
         let request = row_to_upload_request(&row)?;
         if upload_expire_action(request.status, request.expires_at, now)? == TerminalAction::Apply {
-            sqlx::query(&format!(
-                "UPDATE {table} SET status='aborted', finalized_at=$1
-                 WHERE id=$2 AND status='pending'"
-            ))
-            .bind(now)
-            .bind(upload)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| map_db_err("expire upload request", &error))?;
+            sqlx::query(&self.sql.upload_expire)
+                .bind(now)
+                .bind(upload)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| map_db_err("expire upload request", &error))?;
         }
         tx.commit().await
     }
@@ -1407,14 +1305,13 @@ impl DbAdapter for PostgresAdapter {
                 "object lease expiry must be in the future",
             ));
         }
-        let table = self.tables.object_leases.as_str();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("object-lease:{}", lease.id))
             .execute(&mut *tx)
             .await
             .map_err(|error| map_db_err("lock object lease id", &error))?;
-        if let Some(row) = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1"))
+        if let Some(row) = sqlx::query(&self.sql.lease_get)
             .bind(lease.id)
             .fetch_optional(&mut *tx)
             .await
@@ -1442,31 +1339,25 @@ impl DbAdapter for PostgresAdapter {
             tx.commit().await?;
             return Ok(());
         }
-        sqlx::query(&format!(
-            "INSERT INTO {table} (id,workspace_id,content_key,expires_at,created_at)
-             VALUES ($1,$2,$3,$4,$5)"
-        ))
-        .bind(lease.id)
-        .bind(lease.workspace_id)
-        .bind(&lease.content_key)
-        .bind(lease.expires_at)
-        .bind(lease.created_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| map_db_err("acquire object lease", &error))?;
+        sqlx::query(&self.sql.lease_insert)
+            .bind(lease.id)
+            .bind(lease.workspace_id)
+            .bind(&lease.content_key)
+            .bind(lease.expires_at)
+            .bind(lease.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("acquire object lease", &error))?;
         tx.commit().await
     }
 
     async fn release_object_lease(&self, lease: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError> {
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
-        sqlx::query(&format!(
-            "DELETE FROM {} WHERE id=$1",
-            self.tables.object_leases.as_str()
-        ))
-        .bind(lease)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| map_db_err("release object lease", &error))?;
+        sqlx::query(&self.sql.lease_delete)
+            .bind(lease)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_db_err("release object lease", &error))?;
         tx.commit().await
     }
 
@@ -1493,31 +1384,11 @@ impl DbAdapter for PostgresAdapter {
         query.push_values(keys, |mut row, key| {
             row.push_bind(key);
         });
-        query.push(format!(
-            ") SELECT DISTINCT key FROM candidates c WHERE
-             EXISTS (SELECT 1 FROM {} r
-                     WHERE r.status='committed' AND r.content_key=c.key)
-             OR EXISTS (SELECT 1 FROM {} o
-                        JOIN {} s ON s.id=o.session_id
-                        WHERE s.status='open' AND s.expires_at > ",
-            self.tables.revisions.as_str(),
-            self.tables.staged_ops.as_str(),
-            self.tables.staging_sessions.as_str(),
-        ));
+        query.push(&self.sql.referenced_seg1);
         query.push_bind(now);
-        query.push(format!(
-            " AND o.content_key=c.key)
-             OR EXISTS (SELECT 1 FROM {} u
-                        WHERE u.status='pending' AND u.expires_at > ",
-            self.tables.upload_requests.as_str(),
-        ));
+        query.push(&self.sql.referenced_seg2);
         query.push_bind(now);
-        query.push(format!(
-            " AND u.staging_key=c.key)
-             OR EXISTS (SELECT 1 FROM {} l
-                        WHERE l.content_key=c.key AND l.expires_at > ",
-            self.tables.object_leases.as_str(),
-        ));
+        query.push(&self.sql.referenced_seg3);
         query.push_bind(now);
         query.push(") ORDER BY key");
         let rows = query
@@ -1544,7 +1415,6 @@ impl DbAdapter for PostgresAdapter {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
         validate_name_glob(glob)?;
         let like = glob_to_like(glob);
-        let nodes = self.tables.nodes.as_str();
         let sql_limit = i64::try_from(limit.get()).map_err(|_| {
             FsError::new(
                 ErrorCode::InvalidInput,
@@ -1553,34 +1423,22 @@ impl DbAdapter for PostgresAdapter {
             .with_constraint("max_find_results")
         })?;
         let rows = match under {
-            None => sqlx::query(&format!(
-                "SELECT * FROM {nodes} WHERE workspace_id=$1 AND deleted_at IS NULL AND name LIKE \
-                 $2 ESCAPE '\\' ORDER BY name,id LIMIT $3"
-            ))
-            .bind(ws)
-            .bind(&like)
-            .bind(sql_limit)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(|e| map_db_err("find root", &e))?,
-            Some(u) => sqlx::query(&format!(
-                "WITH RECURSIVE sub AS (
-                   SELECT id FROM {nodes} WHERE id=$1 AND workspace_id=$2
-                   UNION ALL
-                   SELECT n.id FROM {nodes} n JOIN sub s ON n.parent_id=s.id
-                 )
-                 SELECT * FROM {nodes} WHERE workspace_id=$3 AND deleted_at IS NULL
-                   AND name LIKE $4 ESCAPE '\\' AND id IN (SELECT id FROM sub)
-                   ORDER BY name,id LIMIT $5"
-            ))
-            .bind(u)
-            .bind(ws)
-            .bind(ws)
-            .bind(&like)
-            .bind(sql_limit)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(|e| map_db_err("find under", &e))?,
+            None => sqlx::query(&self.sql.nodes_find_root)
+                .bind(ws)
+                .bind(&like)
+                .bind(sql_limit)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| map_db_err("find root", &e))?,
+            Some(u) => sqlx::query(&self.sql.nodes_find_under)
+                .bind(u)
+                .bind(ws)
+                .bind(ws)
+                .bind(&like)
+                .bind(sql_limit)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| map_db_err("find under", &e))?,
         };
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
@@ -1601,30 +1459,13 @@ impl DbAdapter for PostgresAdapter {
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<GrepHit>, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let (rev, nodes) = (self.tables.revisions.as_str(), self.tables.nodes.as_str());
-        let match_condition = if ignore_case {
-            "position(LOWER($2) in LOWER(r.content_text)) > 0"
-        } else {
-            "position($2 in r.content_text) > 0"
+        let sql = match (under, ignore_case) {
+            (None, false) => &self.sql.grep_root_literal,
+            (None, true) => &self.sql.grep_root_lower,
+            (Some(_), false) => &self.sql.grep_under_literal,
+            (Some(_), true) => &self.sql.grep_under_lower,
         };
-        let mut sql = format!(
-            "SELECT r.content_text, n.* FROM {rev} r
-             JOIN {nodes} n ON n.current_revision_id = r.id
-             WHERE n.workspace_id=$1 AND n.deleted_at IS NULL AND r.status='committed'
-               AND r.storage='inline' AND r.content_text IS NOT NULL AND {match_condition}"
-        );
-        let mut bind_under: Option<Uuid> = None;
-        if let Some(u) = under {
-            let _ = write!(
-                sql,
-                " AND n.id IN (WITH RECURSIVE sub AS (SELECT id FROM {nodes} WHERE id=$3 UNION \
-                 ALL SELECT n.id FROM {nodes} n JOIN sub s ON n.parent_id=s.id) SELECT id FROM \
-                 sub)"
-            );
-            bind_under = Some(u);
-        }
-        let limit_parameter = if bind_under.is_some() { 4 } else { 3 };
-        let _ = write!(sql, " ORDER BY n.id LIMIT ${limit_parameter}");
+        let bind_under: Option<Uuid> = under;
         let sql_limit = i64::try_from(limit.get()).map_err(|_| {
             FsError::new(
                 ErrorCode::InvalidInput,
@@ -1632,7 +1473,7 @@ impl DbAdapter for PostgresAdapter {
             )
             .with_constraint("max_grep_results")
         })?;
-        let mut q = sqlx::query(&sql).bind(ws).bind(pattern);
+        let mut q = sqlx::query(sql).bind(ws).bind(pattern);
         if let Some(u) = bind_under {
             q = q.bind(u);
         }
@@ -1673,6 +1514,71 @@ impl DbAdapter for PostgresAdapter {
         Ok(out)
     }
 
+    async fn get_node_any(&self, ws: Uuid, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Node, FsError> {
+        let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
+        let row = sqlx::query(&self.sql.nodes_get_any)
+            .bind(ws)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| map_db_err("get_node_any", &e))?;
+        let Some(row) = row else {
+            return Err(FsError::not_found(format!("node {id}")));
+        };
+        row_to_node(&row)
+    }
+
+    async fn begin_batch(&self) -> Result<Box<dyn std::any::Any + Send>, FsError> {
+        let tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_db_err("begin batch", &e))?;
+        Ok(Box::new(tx))
+    }
+
+    async fn commit_batch(&self, handle: Box<dyn std::any::Any + Send>) -> Result<(), FsError> {
+        let tx = handle
+            .downcast::<sqlx::Transaction<'static, sqlx::Postgres>>()
+            .map_err(|_| FsError::dialect_mismatch(Dialect::Postgres, "unknown"))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_db_err("commit batch", &e))
+    }
+
+    async fn rollback_batch(&self, handle: Box<dyn std::any::Any + Send>) -> Result<(), FsError> {
+        let tx = handle
+            .downcast::<sqlx::Transaction<'static, sqlx::Postgres>>()
+            .map_err(|_| FsError::dialect_mismatch(Dialect::Postgres, "unknown"))?;
+        tx.rollback()
+            .await
+            .map_err(|e| map_db_err("rollback batch", &e))
+    }
+
+    async fn log_operation(
+        &self,
+        ws: Uuid,
+        record: holtfs_core::OpLogWrite,
+        ctx: OpCtx<'_>,
+    ) -> Result<Uuid, FsError> {
+        let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let log_id = log_op(
+            &mut tx,
+            ws,
+            record.node,
+            record.op.as_str(),
+            &record.actor,
+            record.idempotency_key.as_deref(),
+            record.from_revision,
+            record.to_revision,
+            record.detail,
+            self.sql.op_insert.as_str(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(log_id)
+    }
+
     async fn query_ops(
         &self,
         ws: Uuid,
@@ -1680,12 +1586,13 @@ impl DbAdapter for PostgresAdapter {
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<OpEntry>, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let op_log = self.tables.op_log.as_str();
-        let mut sql = format!("SELECT * FROM {op_log} WHERE workspace_id=$1");
+        let mut sql = self.sql.ops_query_prefix.clone();
         let mut n = 1;
         let mut args_node: Option<Uuid> = None;
         let mut args_op: Option<String> = None;
         let mut args_actor: Option<String> = None;
+        let mut args_after: Option<Uuid> = None;
+        let mut args_idem: Option<String> = None;
         let mut args_limit: Option<i64> = None;
         if let Some(nid) = filter.node_id {
             n += 1;
@@ -1702,6 +1609,16 @@ impl DbAdapter for PostgresAdapter {
             let _ = write!(sql, " AND actor=${n}");
             args_actor = Some(actor.clone());
         }
+        if let Some(after) = filter.after {
+            n += 1;
+            let _ = write!(sql, " AND log_id>${n}");
+            args_after = Some(after);
+        }
+        if let Some(key) = &filter.idempotency_key {
+            n += 1;
+            let _ = write!(sql, " AND idempotency_key=${n}");
+            args_idem = Some(key.clone());
+        }
         sql.push_str(" ORDER BY created_at DESC, log_id DESC");
         if let Some(limit) = filter.limit {
             n += 1;
@@ -1716,6 +1633,12 @@ impl DbAdapter for PostgresAdapter {
             q = q.bind(v);
         }
         if let Some(v) = args_actor {
+            q = q.bind(v);
+        }
+        if let Some(v) = args_after {
+            q = q.bind(v);
+        }
+        if let Some(v) = args_idem {
             q = q.bind(v);
         }
         if let Some(v) = args_limit {
@@ -1750,31 +1673,16 @@ impl PostgresAdapter {
                 "root has no node; use list_children(None)",
             ));
         }
-        let nodes = self.tables.nodes.as_str();
-        let deleted_filter = if include_deleted {
-            ""
-        } else {
-            "AND deleted_at IS NULL"
-        };
-        let deleted_order = if include_deleted {
-            "ORDER BY deleted_at NULLS FIRST, modified_at DESC LIMIT 1"
-        } else {
-            ""
-        };
         let mut parent: Option<Uuid> = None;
         let mut node: Option<Node> = None;
         for seg in path.segments() {
-            let sql = match &parent {
-                None => format!(
-                    "SELECT * FROM {nodes} WHERE workspace_id=$1 AND parent_id IS NULL AND \
-                     name=$2 {deleted_filter} {deleted_order}"
-                ),
-                Some(_) => format!(
-                    "SELECT * FROM {nodes} WHERE workspace_id=$1 AND parent_id=$2 AND name=$3 \
-                     {deleted_filter} {deleted_order}"
-                ),
+            let sql = match (&parent, include_deleted) {
+                (None, false) => &self.sql.nodes_resolve_root_live,
+                (Some(_), false) => &self.sql.nodes_resolve_child_live,
+                (None, true) => &self.sql.nodes_resolve_root_any,
+                (Some(_), true) => &self.sql.nodes_resolve_child_any,
             };
-            let mut q = sqlx::query(&sql).bind(ws);
+            let mut q = sqlx::query(sql).bind(ws);
             if let Some(p) = parent {
                 q = q.bind(p);
             }
@@ -1798,7 +1706,6 @@ impl PostgresAdapter {
         conn: &mut sqlx::postgres::PgConnection,
         node: &Node,
     ) -> Result<WorkspacePath, FsError> {
-        let nodes = self.tables.nodes.as_str();
         let mut segs = vec![node.name.clone()];
         let mut cur = node.parent_id;
         let mut seen = HashSet::from([node.id]);
@@ -1809,14 +1716,12 @@ impl PostgresAdapter {
                     format!("cycle detected while building path for node {}", node.id),
                 ));
             }
-            let row = sqlx::query(&format!(
-                "SELECT name, parent_id FROM {nodes} WHERE id=$1 AND workspace_id=$2"
-            ))
-            .bind(pid)
-            .bind(node.workspace_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| map_db_err("build_path", &e))?;
+            let row = sqlx::query(&self.sql.nodes_path_step)
+                .bind(pid)
+                .bind(node.workspace_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| map_db_err("build_path", &e))?;
             let Some(row) = row else {
                 return Err(FsError::new(
                     ErrorCode::Internal,

@@ -1,6 +1,6 @@
 # 9000 Deferred findings backlog
 
-Status: Living document · Last updated: 2026-08-22
+Status: Living document · Last updated: 2026-08-23
 
 本文件登记**已确认为真、但有意不在当前范围内修复**的发现。每条必须写明：证据、不做的理由、以及触发重新评估的条件。
 
@@ -60,7 +60,32 @@ Status: Living document · Last updated: 2026-08-22
 
 **重新评估的触发条件**：出现「需要区分『调用方主动取消』与『服务端超时』」的实际需求。
 
+## D-006 · bound privilege 门不校验映射列的 exactness
+
+**来源**：[`0020`](./0020-p6-db-layout-review.md) R10。
+
+**事实**：`bound_privileges_status` 对**未映射列**逐一查零（SELECT/INSERT/UPDATE/REFERENCES），但对**映射列**只查 manifest 要求的权限是否**齐全**，不查是否**多余**。宿主给某个映射列多授一个 UPDATE，门禁放行。PR 描述里「运行时角色恰持有 per-column manifest 权限」的措辞因此强于实现——doctor 的 pass 文案 `holds exactly the per-column manifest privileges` 同样偏强。
+
+**不做的理由**：这不关闭任何攻击面。红线 7 的边界是**未映射列不可达**，那道门是严格的；映射列上的多余权限 HoltFS 自己也用不到——编译期 plan 只发射 manifest 内的语句，多出来的 UPDATE 没有任何代码路径去行使。而 bound 的存在意义正是绑定宿主**既有**表，既有表上往往已有历史授权；要求"恰好相等"会把适配摩擦显著推高，换来的是零实际收益。仓库自带的 `examples/legacy-adoption/sql/additive_conformance.sql` 就多授了 `revision_metadata.created_at` 的 SELECT（该列 descriptor 标注为任何语句不读不写），是这种自然过度授权的现成例子。
+
+**已做的替代**：doctor 的 `layout_privileges` pass 文案已改为陈述门禁的实际强度（manifest 权限齐全 + 未映射列零权限），不再宣称「恰好持有」；该分支还输出 privilege provenance（grantor/privilege/column），运维可以看到实际生效的授权全集并自行判断是否过度。
+
+**重新评估的触发条件**：出现「映射列上的多余权限被其他组件借用」的实际路径（例如 HoltFS 之外的代码复用同一个 runtime role），或引入 capability profile 使 manifest 本身随 profile 收缩——届时"多余权限"会从无害变成 profile 降级的绕过口。
+
+## D-007 · `TableSql::col()` 缺映射时静默回退 canonical 名
+
+**来源**：[`0020`](./0020-p6-db-layout-review.md) R11。
+
+**事实**：`db/src/postgres/plan.rs` 的 `TableSql::col()` 在物理映射表里查不到逻辑列时，回退使用 canonical 名而不是报错。若真发生，生成的 SQL 会引用宿主表上不存在的列。
+
+**当前不可达的原因**：物理映射表由 `ValidatedTable::columns().entries()` 构建，与 descriptor 的逻辑列集同源；`DbLayout` 反序列化要求列字段全必填（`deny_unknown_fields` + 无 `Option`），layout 校验又查完备性。三道门叠加后 `col()` 的 miss 分支不可达。
+
+**不做的理由**：改成 fail-fast 需要把 `col()` 的返回类型改为 `Result`，而它在 plan 构建里被调用上百次（`cols9`/`cols12` 等解构式）；为一个由类型系统保证不可达的分支引入到处 `?` 的噪声，可维护性上是净负。
+
+**重新评估的触发条件**：逻辑契约转向「部分列可选」（例如 capability profile 让某些列在低 profile 下不绑定），此时映射不再天然完备，miss 分支会变成可达路径，必须同时改为 fail-fast。
+
 ## Cross-references
 
 - ← [`schema/0003-name-integrity-contract`](../schema/0003-name-integrity-contract.md) D3-2（D-001 的来源）
 - ← [`0009-agent-output-integrity-design`](./0009-agent-output-integrity-design.md)（同批 review 中已修复的部分）
+- ← [`0020-p6-db-layout-review`](./0020-p6-db-layout-review.md)（D-006 / D-007 的来源）

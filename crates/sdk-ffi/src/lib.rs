@@ -23,9 +23,9 @@ use std::{
 use bytes::Bytes;
 use dashmap::{DashMap, mapref::entry::Entry};
 use holtfs::{
-    Actor, AdoptMode, DbConfig, ErrorCode, FsConfig, FsError, GcOptions, Limits, NodeStat,
-    S3Config, Shell, StagingSession, StorageBackend, StorageConfig, WorkspaceFs, WorkspacePath,
-    WriteOpts,
+    Actor, AdoptMode, ConflictPolicy, DbConfig, DbLayout, ErrorCode, FsConfig, FsError, GcOptions,
+    Limits, NodeStat, S3Config, Savepoint, Shell, StagingSession, StorageBackend, StorageConfig,
+    UndoOpts, WorkspaceFs, WorkspacePath, WriteOpts,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Runtime, sync::Notify, task::JoinError};
@@ -45,6 +45,12 @@ pub struct FfiConfig {
     pub database_schema: String,
     /// Database connection pool size.
     pub database_pool_size: u32,
+    /// Optional `DbLayout` document as JSON (spec 0014：managed/bound)。
+    ///
+    /// 跨 FFI 以 JSON 字符串传输（嵌套文档不铺平为扁平字段，保持 Rust core 的
+    /// serde schema 为唯一事实源）；缺省即 canonical managed。
+    #[builder(default, setter(strip_option))]
+    pub database_layout: Option<String>,
     /// Storage discriminator: `memory`, `local`, or `s3`.
     pub storage_kind: String,
     /// Local storage root when `storage_kind` is `local`.
@@ -118,6 +124,10 @@ impl std::fmt::Debug for FfiConfig {
             .field("database_url", &"<redacted>")
             .field("database_schema", &self.database_schema)
             .field("database_pool_size", &self.database_pool_size)
+            .field(
+                "database_layout",
+                &self.database_layout.as_ref().map(|_| "<set>"),
+            )
             .field("storage_kind", &self.storage_kind)
             .field("local_root", &self.local_root)
             .field("s3_endpoint", &self.s3_endpoint)
@@ -165,10 +175,17 @@ impl FfiConfig {
     }
 
     fn to_fs_config(&self) -> Result<FsConfig, FfiError> {
+        let layout = match &self.database_layout {
+            Some(json) => serde_json::from_str::<DbLayout>(json).map_err(|_| {
+                FfiError::invalid_input("database layout JSON is invalid", "database_layout")
+            })?,
+            None => DbLayout::default(),
+        };
         let db = DbConfig::builder()
             .url(self.database_url.clone())
             .schema(self.database_schema.clone())
             .pool_size(self.database_pool_size)
+            .layout(layout)
             .build();
         let backend = match self.storage_kind.as_str() {
             "memory" => StorageBackend::Memory,
@@ -403,6 +420,60 @@ impl TryFrom<FfiWriteOptions> for WriteOpts {
         }
         Ok(write_options)
     }
+}
+
+/// Private session-undo options transported by generated bindings (0013).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi-bindings", derive(uniffi::Record))]
+#[non_exhaustive]
+pub struct FfiUndoOptions {
+    /// Optional batch idempotency key; replay returns the first report.
+    pub idempotency_key: Option<String>,
+    /// Conflict policy: `skip` (default) or `abort`.
+    pub on_conflict: Option<String>,
+}
+
+impl FfiUndoOptions {
+    /// Construct private undo options without exposing generated builder types.
+    #[must_use]
+    pub const fn new(idempotency_key: Option<String>, on_conflict: Option<String>) -> Self {
+        Self {
+            idempotency_key,
+            on_conflict,
+        }
+    }
+}
+
+impl TryFrom<FfiUndoOptions> for UndoOpts {
+    type Error = FfiError;
+
+    fn try_from(options: FfiUndoOptions) -> Result<Self, Self::Error> {
+        let mut undo_options = UndoOpts::new();
+        if let Some(idempotency_key) = options.idempotency_key {
+            undo_options = undo_options.with_idempotency_key(idempotency_key);
+        }
+        if let Some(on_conflict) = options.on_conflict {
+            let policy = match on_conflict.as_str() {
+                "skip" => ConflictPolicy::Skip,
+                "abort" => ConflictPolicy::Abort,
+                _ => {
+                    return Err(FfiError::invalid_input(
+                        "conflict policy must be skip or abort",
+                        "on_conflict",
+                    ));
+                }
+            };
+            undo_options = undo_options.with_conflict_policy(policy);
+        }
+        Ok(undo_options)
+    }
+}
+
+/// Decode a persisted savepoint token back into its domain value (0013：宿主可持久化后
+/// 跨进程重建；serde JSON 是唯一事实源，解析失败不回显输入)。
+fn parse_savepoint(json: &str) -> Result<Savepoint, FfiError> {
+    serde_json::from_str(json)
+        .map_err(|_| FfiError::invalid_input("savepoint token JSON is invalid", "savepoint"))
 }
 
 /// JSON payload outcome for private generated bindings.
@@ -1013,6 +1084,45 @@ impl HoltFsBridge {
             .await;
         match result {
             Ok(revision) => FfiJsonOutcome::success(&revision),
+            Err(error) => FfiJsonOutcome::failure(error),
+        }
+    }
+
+    /// Read the current op-log watermark as a serializable savepoint token (0013).
+    pub async fn savepoint(&self, operation_id: u64) -> FfiJsonOutcome {
+        let filesystem = Arc::clone(&self.filesystem);
+        let result = self
+            .run_operation(operation_id, async move {
+                let fs = opened_filesystem(&filesystem).await?;
+                fs.savepoint().await.map_err(FfiError::from)
+            })
+            .await;
+        match result {
+            Ok(savepoint) => FfiJsonOutcome::success(&savepoint),
+            Err(error) => FfiJsonOutcome::failure(error),
+        }
+    }
+
+    /// Session-level undo: forward-compensate every write after the watermark (0013).
+    pub async fn undo_to(
+        &self,
+        operation_id: u64,
+        savepoint_json: String,
+        options: FfiUndoOptions,
+    ) -> FfiJsonOutcome {
+        let filesystem = Arc::clone(&self.filesystem);
+        let result = self
+            .run_operation(operation_id, async move {
+                let savepoint = parse_savepoint(&savepoint_json)?;
+                let options = UndoOpts::try_from(options)?;
+                let fs = opened_filesystem(&filesystem).await?;
+                fs.undo_to(&savepoint, options)
+                    .await
+                    .map_err(FfiError::from)
+            })
+            .await;
+        match result {
+            Ok(report) => FfiJsonOutcome::success(&report),
             Err(error) => FfiJsonOutcome::failure(error),
         }
     }
@@ -1668,6 +1778,108 @@ mod tests {
             .inline_threshold(64 * 1024)
             .migrate(true)
             .build()
+    }
+
+    fn bound_layout_json() -> String {
+        serde_json::json!({
+            "mode": "bound",
+            "file_graph": {
+                "nodes": {
+                    "table": "public.workspace_files",
+                    "columns": {
+                        "id": "id", "workspace_id": "workspace_id",
+                        "parent_id": "parent_file_id", "name": "basename",
+                        "kind": "node_kind", "current_revision_id": "current_revision_id",
+                        "deleted_at": "deleted_at", "created_at": "created_at",
+                        "modified_at": "updated_at"
+                    }
+                },
+                "revisions": {
+                    "table": "public.workspace_revisions",
+                    "columns": {
+                        "id": "id", "node_id": "file_id",
+                        "base_revision_id": "base_revision_id", "storage": "storage",
+                        "content_text": "content", "content_key": "object_key",
+                        "content_hash": "content_hash", "size_bytes": "size",
+                        "mime_type": "mime", "status": "commit_status",
+                        "actor": "actor", "created_at": "created_at"
+                    }
+                },
+                "revision_metadata": {
+                    "table": "public.workspace_revision_provenance",
+                    "columns": {
+                        "revision_id": "revision_id",
+                        "integrity_status": "integrity_status",
+                        "content_ownership": "content_ownership",
+                        "created_at": "created_at"
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn layout_json_reaches_fs_config() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = memory_config("postgres://localhost/holtfs".to_string());
+        config.database_layout = Some(bound_layout_json());
+        let fs_config = config.to_fs_config().map_err(|e| format!("{e:?}"))?;
+        assert_eq!(fs_config.db.layout.mode, holtfs::LayoutMode::Bound);
+        let graph = fs_config.db.layout.file_graph.as_ref().expect("file_graph");
+        assert_eq!(graph.nodes.columns.name, "basename");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_layout_json_is_stable_error_without_echo() {
+        let mut config = memory_config("postgres://localhost/holtfs".to_string());
+        config.database_layout = Some("{\"mode\":\"bound\",\"surprise\":1}".to_string());
+        let error = config.to_fs_config().expect_err("unknown key must fail");
+        assert_eq!(error.constraint.as_deref(), Some("database_layout"));
+        assert!(!error.message.contains("surprise"));
+        // 布局合法但 identifier 非法：layout_invalid 与 constraint 路径穿透 FFI。
+        config.database_layout = Some(bound_layout_json().replace("basename", "has space"));
+        let error = config.to_fs_config().expect_err("bad identifier must fail");
+        assert_eq!(error.code, holtfs::ErrorCode::LayoutInvalid.as_str());
+    }
+
+    #[test]
+    fn undo_options_validate_conflict_policy() -> Result<(), Box<dyn std::error::Error>> {
+        let default =
+            UndoOpts::try_from(FfiUndoOptions::new(None, None)).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(default.on_conflict, ConflictPolicy::Skip);
+        let abort = UndoOpts::try_from(FfiUndoOptions::new(
+            Some("batch-1".to_string()),
+            Some("abort".to_string()),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(abort.on_conflict, ConflictPolicy::Abort);
+        assert_eq!(abort.idempotency_key.as_deref(), Some("batch-1"));
+        let error = UndoOpts::try_from(FfiUndoOptions::new(None, Some("merge".to_string())))
+            .expect_err("unknown conflict policy must fail");
+        assert_eq!(error.constraint.as_deref(), Some("on_conflict"));
+        assert!(!error.message.contains("merge"));
+        Ok(())
+    }
+
+    #[test]
+    fn savepoint_token_round_trips_and_rejects_invalid_json()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let token: Savepoint = serde_json::from_value(serde_json::json!({
+            "workspace": Uuid::new_v4(),
+            "watermark": Uuid::new_v7(uuid::Timestamp::now(uuid::NoContext)),
+            "created_at": chrono::Utc::now(),
+        }))?;
+        let encoded = serde_json::to_string(&token)?;
+        let decoded = parse_savepoint(&encoded).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(decoded, token);
+
+        for invalid in ["not-json", "{\"workspace\":1}", "{\"watermark\":\"x\"}"] {
+            let error = parse_savepoint(invalid).expect_err("invalid token must fail");
+            assert_eq!(error.code, ErrorCode::InvalidInput.as_str());
+            assert_eq!(error.constraint.as_deref(), Some("savepoint"));
+        }
+        Ok(())
     }
 
     #[test]

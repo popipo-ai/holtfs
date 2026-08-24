@@ -16,6 +16,23 @@ pub async fn up(config: &FsConfig, dry_run: bool) -> Result<CommandResult, FsErr
     }
     let mut connection = connect(config).await?;
     let applied = holtfs_schema::migrate(&mut connection, dialect, &config.db.schema).await?;
+    // bound layout：claim layout fingerprint（schema/0004 §3——claim 只发生在 migrate；
+    // open/doctor 只读比对）。bound 表的 DDL 归宿主，migrate 不触碰（layout-blind）。
+    let claimed_fingerprint = {
+        let validated = config.db.layout.validate(dialect)?;
+        if holtfs_schema::bound::claim_layout_fingerprint(
+            &mut connection,
+            dialect,
+            &config.db.schema,
+            &validated,
+        )
+        .await?
+        {
+            Some(validated.fingerprint().chars().take(12).collect::<String>())
+        } else {
+            None
+        }
+    };
     let status = holtfs_schema::status(&mut connection, dialect, &config.db.schema).await?;
     let human = if applied.is_empty() {
         format!("schema is current at version {}", status.current_version())
@@ -30,6 +47,12 @@ pub async fn up(config: &FsConfig, dry_run: bool) -> Result<CommandResult, FsErr
             status.current_version()
         )
     };
+    let human = match &claimed_fingerprint {
+        Some(short) => format!(
+            "{human}\nbound layout fingerprint claimed: {short}… (bound 表 DDL 归宿主，未触碰)"
+        ),
+        None => human,
+    };
     Ok(CommandResult::success(
         human,
         json!({
@@ -37,6 +60,7 @@ pub async fn up(config: &FsConfig, dry_run: bool) -> Result<CommandResult, FsErr
             "applied": applied,
             "current_version": status.current_version(),
             "pending": status.pending,
+            "layout_fingerprint_claimed": claimed_fingerprint,
         }),
     ))
 }

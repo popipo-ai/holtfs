@@ -8,7 +8,7 @@ use std::{num::NonZeroU64, time::Duration};
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
-use crate::{Dialect, ErrorCode, FsError};
+use crate::{Dialect, ErrorCode, FsError, layout::DbLayout};
 
 /// Resolve the supported database dialect from a connection URL without opening it.
 pub fn database_dialect(url: &str) -> Result<Dialect, FsError> {
@@ -75,9 +75,12 @@ impl FsConfig {
                 "database URL must not be empty",
             ));
         }
-        if database_dialect(&self.db.url)? == Dialect::Postgres {
+        let dialect = database_dialect(&self.db.url)?;
+        if dialect == Dialect::Postgres {
             validate_schema_name(&self.db.schema)?;
         }
+        // 边界校验即终止：layout 一旦合法，后续 adapter/门禁只消费 ValidatedLayout。
+        self.db.layout.validate(dialect)?;
         if self.db.pool_size == 0 {
             return Err(config_error(
                 "database_pool_size",
@@ -101,22 +104,36 @@ pub struct DbConfig {
     /// 连接串（postgres:// 或 sqlite 路径/`:memory:`）。
     #[builder(setter(into))]
     pub url: String,
-    /// schema 命名空间（默认 `holtfs`；§5.4 命名空间可配，不做列名映射）。
+    /// schema 命名空间（默认 `holtfs`；§5.4 命名空间可配）。
     #[builder(default = "holtfs".to_string(), setter(into))]
     pub schema: String,
     /// 连接池大小。
     #[builder(default = 10)]
     pub pool_size: u32,
+    /// 逻辑契约 → 物理标识符布局（默认 canonical managed；spec 0014）。
+    #[builder(default)]
+    #[serde(default)]
+    pub layout: DbLayout,
 }
 
 impl std::fmt::Debug for DbConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // 连接串可能含 postgres://user:password@host/db，Debug 必须脱敏 userinfo。
         let redacted_url = redact_url_userinfo(&self.url);
+        // layout 只打 mode + fingerprint（0018 §39）：全量映射会把宿主的表名与列名
+        // 泄进日志，而 fingerprint 已足够定位——它与 layout 控制行、doctor 输出同值。
+        // bound 只在 PostgreSQL 合法，故按 Postgres 校验取的就是运行时那份 fingerprint。
+        let fingerprint = self
+            .layout
+            .validate(Dialect::Postgres)
+            .map_or_else(|_| "invalid".to_string(), |v| v.fingerprint().to_string());
         f.debug_struct("DbConfig")
             .field("url", &redacted_url)
             .field("schema", &self.schema)
             .field("pool_size", &self.pool_size)
+            .field("layout_mode", &self.layout.mode.as_str())
+            .field("layout_contract_version", &self.layout.contract_version)
+            .field("layout_fingerprint", &fingerprint)
             .finish()
     }
 }
@@ -507,6 +524,65 @@ mod tests {
         // 无凭证的 URL 原样输出
         let plain = DbConfig::builder().url("sqlite::memory:").build();
         assert!(format!("{plain:?}").contains("sqlite::memory:"));
+    }
+
+    /// bound layout 的物理标识符全部用 `host_` 前缀，便于断言它们不出现在 Debug 里。
+    const HOST_BOUND_LAYOUT: &str = r#"{
+      "mode": "bound",
+      "file_graph": {
+        "nodes": {
+          "table": "host_app.host_private_files",
+          "columns": {
+            "id": "id", "workspace_id": "host_tenant", "parent_id": "host_parent",
+            "name": "host_basename", "kind": "host_kind",
+            "current_revision_id": "host_current_rev", "deleted_at": "host_deleted_at",
+            "created_at": "host_created_at", "modified_at": "host_updated_at"
+          }
+        },
+        "revisions": {
+          "table": "host_app.host_revisions",
+          "columns": {
+            "id": "id", "node_id": "host_file_id", "base_revision_id": "host_base",
+            "storage": "host_storage", "content_text": "host_content",
+            "content_key": "host_object_key", "content_hash": "host_hash",
+            "size_bytes": "host_size", "mime_type": "host_mime",
+            "status": "host_commit_status", "actor": "host_actor",
+            "created_at": "host_created_at"
+          }
+        },
+        "revision_metadata": {
+          "table": "host_app.host_provenance",
+          "columns": {
+            "revision_id": "host_revision_id", "integrity_status": "host_integrity",
+            "content_ownership": "host_ownership", "created_at": "host_created_at"
+          }
+        }
+      }
+    }"#;
+
+    #[test]
+    fn db_config_debug_does_not_leak_bound_layout_mappings() {
+        let layout: DbLayout = serde_json::from_str(HOST_BOUND_LAYOUT).expect("valid bound layout");
+        let cfg = DbConfig::builder()
+            .url("postgres://holtfs@db.internal:5432/app")
+            .layout(layout)
+            .build();
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("host_"),
+            "host table/column mapping leaked in Debug: {dbg}"
+        );
+        assert!(dbg.contains("layout_mode: \"bound\""), "{dbg}");
+        let fingerprint = dbg
+            .split("layout_fingerprint: \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_default();
+        assert_eq!(
+            fingerprint.len(),
+            64,
+            "fingerprint must be sha256 hex so logs stay correlatable: {dbg}"
+        );
     }
 
     #[test]

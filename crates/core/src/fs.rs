@@ -23,7 +23,7 @@ use crate::{
     ports::{DbAdapter, StorageAdapter},
     types::{
         Actor, ContentOwnership, DbReadCtx, GrepHit, IntegrityStatus, Node, NodeEntry, OpCtx,
-        OpEntry, Revision,
+        OpEntry, Revision, Savepoint, UndoOpts, UndoReport,
     },
 };
 
@@ -422,6 +422,21 @@ impl WorkspaceFs {
             Some(self.write_context()),
         )
         .await
+    }
+
+    /// 读取当前 op_log 水位作为 savepoint token（0013：服务端零存储，可持久化）。
+    pub async fn savepoint(&self) -> Result<Savepoint, FsError> {
+        crate::undo::savepoint(&*self.db, self.ws).await
+    }
+
+    /// 会话级 undo：把水位之后的整批写操作前滚补偿倒回（0013）。冲突按策略
+    /// 跳过入报告（Skip，默认）或整批回滚（Abort）；同幂等键重放返回首次报告。
+    pub async fn undo_to(
+        &self,
+        savepoint: &Savepoint,
+        opts: UndoOpts,
+    ) -> Result<UndoReport, FsError> {
+        crate::undo::undo_to(&*self.db, self.ws, &self.actor, savepoint, opts).await
     }
 }
 

@@ -139,14 +139,15 @@ async fn log_op(
     from_rev: Option<&str>,
     to_rev: Option<&str>,
     detail: serde_json::Value,
-) -> Result<(), FsError> {
+) -> Result<Uuid, FsError> {
+    let log_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO holtfs_op_log \
          (log_id,workspace_id,node_id,op,actor,idempotency_key,from_revision_id,to_revision_id,\
          detail,created_at)
          VALUES (?,?,?,?,?,?,?,?,?,?)",
     )
-    .bind(Uuid::now_v7().to_string())
+    .bind(log_id.to_string())
     .bind(ws)
     .bind(node_id)
     .bind(op)
@@ -159,7 +160,7 @@ async fn log_op(
     .execute(&mut *conn)
     .await
     .map_err(|e| map_db_err("log_op", &e))?;
-    Ok(())
+    Ok(log_id)
 }
 
 // impl 块覆盖 P1 文件树语义与 P2 状态机；每个方法都必须显式展示自己的
@@ -641,6 +642,20 @@ impl DbAdapter for SqliteAdapter {
             new_parent_s.as_deref(),
         )
         .await?;
+        // 0013 §3.1：move 的 detail 补记 from_parent/from_name（undo_to 逆映射数据源）。
+        let prior = sqlx::query(
+            "SELECT parent_id, name FROM holtfs_nodes WHERE id=? AND deleted_at IS NULL",
+        )
+        .bind(&node_s)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err("move_node prior position", &e))?;
+        let from_parent: Option<String> = prior
+            .try_get("parent_id")
+            .map_err(|e| map_db_err("move_node prior parent", &e))?;
+        let from_name: String = prior
+            .try_get("name")
+            .map_err(|e| map_db_err("move_node prior name", &e))?;
         let res = sqlx::query(
             "UPDATE holtfs_nodes SET parent_id=?, name=?, modified_at=? WHERE id=? AND deleted_at \
              IS NULL",
@@ -672,6 +687,8 @@ impl DbAdapter for SqliteAdapter {
             None,
             None,
             serde_json::json!({
+                "from_parent": from_parent,
+                "from_name": from_name,
                 "new_name": new_name,
                 "new_parent": new_parent_s,
                 "request_fingerprint": fp,
@@ -1625,6 +1642,76 @@ impl DbAdapter for SqliteAdapter {
         Ok(out)
     }
 
+    async fn get_node_any(&self, ws: Uuid, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Node, FsError> {
+        let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
+        let row = sqlx::query("SELECT * FROM holtfs_nodes WHERE workspace_id=? AND id=?")
+            .bind(ws.to_string())
+            .bind(id.to_string())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| map_db_err("get_node_any", &e))?;
+        let Some(row) = row else {
+            return Err(FsError::not_found(format!("node {id}")));
+        };
+        row_to_node(&row)
+    }
+
+    async fn begin_batch(&self) -> Result<Box<dyn std::any::Any + Send>, FsError> {
+        let connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| map_db_err("acquire batch connection", &e))?;
+        let tx = sqlx::Transaction::begin(
+            connection,
+            Some(std::borrow::Cow::Borrowed("BEGIN IMMEDIATE")),
+        )
+        .await
+        .map_err(|e| map_db_err("begin batch", &e))?;
+        Ok(Box::new(tx))
+    }
+
+    async fn commit_batch(&self, handle: Box<dyn std::any::Any + Send>) -> Result<(), FsError> {
+        let tx = handle
+            .downcast::<sqlx::Transaction<'static, sqlx::Sqlite>>()
+            .map_err(|_| FsError::dialect_mismatch(Dialect::Sqlite, "unknown"))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_db_err("commit batch", &e))
+    }
+
+    async fn rollback_batch(&self, handle: Box<dyn std::any::Any + Send>) -> Result<(), FsError> {
+        let tx = handle
+            .downcast::<sqlx::Transaction<'static, sqlx::Sqlite>>()
+            .map_err(|_| FsError::dialect_mismatch(Dialect::Sqlite, "unknown"))?;
+        tx.rollback()
+            .await
+            .map_err(|e| map_db_err("rollback batch", &e))
+    }
+
+    async fn log_operation(
+        &self,
+        ws: Uuid,
+        record: holtfs_core::OpLogWrite,
+        ctx: OpCtx<'_>,
+    ) -> Result<Uuid, FsError> {
+        let mut tx = SqliteWriteConnection::begin(&self.pool, ctx.tx).await?;
+        let log_id = log_op(
+            &mut tx,
+            &ws.to_string(),
+            record.node.map(|n| n.to_string()).as_deref(),
+            record.op.as_str(),
+            &record.actor,
+            record.idempotency_key.as_deref(),
+            record.from_revision.map(|r| r.to_string()).as_deref(),
+            record.to_revision.map(|r| r.to_string()).as_deref(),
+            record.detail,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(log_id)
+    }
+
     async fn query_ops(
         &self,
         ws: Uuid,
@@ -1645,6 +1732,14 @@ impl DbAdapter for SqliteAdapter {
         if let Some(actor) = &filter.actor {
             sql.push_str(" AND actor=?");
             args.push(actor.clone());
+        }
+        if let Some(after) = filter.after {
+            sql.push_str(" AND log_id>?");
+            args.push(after.to_string());
+        }
+        if let Some(key) = &filter.idempotency_key {
+            sql.push_str(" AND idempotency_key=?");
+            args.push(key.clone());
         }
         sql.push_str(" ORDER BY created_at DESC, log_id DESC");
         if let Some(limit) = filter.limit {
