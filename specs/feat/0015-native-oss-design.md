@@ -133,7 +133,7 @@ core 已经只做正确的事（GC 只列 managed、finalize 只 copy managed、
 ## 4. 决策记录
 
 - **D1 · locator 进 port（breaking），不要字符串约定**：所有权是安全性质（borrowed 不可删），类型边界是唯一不可绕过的防线；「文档约定 core 会传对 key」在 adapter 第二实现者（OSS）出现时必然磨损。0.x 接受 breaking，不做 deprecation 过渡（AGENTS.md：不留 deprecated 代码）。
-- **D2 · OpenDAL 而非自研签名、而非 S3 兼容开关**：签名 policy 不渗入 S3 adapter；不自持加密/签名实现面（自研 SigV1 是纯负债）；OpenDAL 原生 OSS service 覆盖 port 全部方法含双 endpoint presign。版本 pin `0.58.2`，升级走 dependabot + 契约矩阵。
+- **D2 · OpenDAL 而非自研签名、而非 S3 兼容开关**：签名 policy 不渗入 S3 adapter；不自持加密/签名实现面（自研 OSS 签名是纯负债）；OpenDAL 原生 OSS service 覆盖 port 全部方法含双 endpoint presign。版本 pin `0.58.2`，升级走 dependabot + 契约矩阵。**考虑过统一到 OpenDAL 单栈**（其 `services-s3` 成熟、presign/path-style 齐全，可替掉 object_store）：收益是单一错误分类与升级节奏，但 S3 adapter 当前全绿且有九组合矩阵钉着，重写对宿主零新增能力——留作后续独立 spike（先用 `services-s3` 对 MinIO 跑契约矩阵验证行为等价再谈替换）。locator 抽象使该替换变便宜：adapter 在 port 后面，换实现不动 core。
 - **D3 · 双 endpoint 与 addressing style 是一等配置**：internal/public 分离是 OSS 宿主的常态部署形态（VPC 内网读写 + 公网直传），不是 workaround；配置模型直接表达，不留「给 endpoint 加注释说明哪个用于 presign」的缝隙。
 - **D4 · list 不扩 locator**：列举的唯一消费者是 GC（managed 命名空间），borrowed 永不被列举；为无消费者的面扩类型是 speculative surface。
 - **D5 · borrowed 防线钉在 adapter 层**：core 自觉 + adapter 强制双层；`delete` / `copy` / `put` / `presign_put` 对 `Borrowed` 一律结构化拒绝。
@@ -145,6 +145,7 @@ core 已经只做正确的事（GC 只列 managed、finalize 只 copy managed、
 - S3 adapter 的任何行为变更（除 §2.5 的 borrowed prefix 修复）。
 - OSS bucket 的 versioning / SSE / 生命周期策略管理——宿主 bucket 配置职责；OpenDAL 配置字段保留 seam，不在 `OssConfig` 暴露。
 - 多厂商对象存储（GCS / ABS / OSS之外的 S3 兼容）——locator 机制对它们同样适用，但本 spec 只落 OSS；新增后端是后续独立 spec。
+- 统一到 OpenDAL 单栈（替换 object_store 的 S3 实现）——见 D2，留后续独立 spike。
 
 ## 6. Cross-references
 
