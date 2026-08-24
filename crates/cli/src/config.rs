@@ -49,6 +49,41 @@ pub struct StorageArgs {
     /// S3-compatible backend overrides.
     #[command(flatten)]
     pub s3: S3Args,
+    /// Native Aliyun OSS backend overrides (0015).
+    #[command(flatten)]
+    pub oss: OssArgs,
+}
+
+/// Native Aliyun OSS storage flags (0015).
+#[derive(Clone, Debug, Default, Args)]
+pub struct OssArgs {
+    /// OSS server-request endpoint (use the internal endpoint inside the VPC).
+    #[arg(long = "oss-endpoint", global = true)]
+    pub oss_endpoint: Option<String>,
+    /// OSS endpoint used only for presigned URLs (browser-reachable public endpoint).
+    #[arg(long = "oss-presign-endpoint", global = true)]
+    pub oss_presign_endpoint: Option<String>,
+    /// OSS bucket.
+    #[arg(long = "oss-bucket", global = true)]
+    pub oss_bucket: Option<String>,
+    /// OSS access-key ID.
+    #[arg(long = "oss-access-key-id", global = true)]
+    pub oss_access_key_id: Option<String>,
+    /// OSS access-key secret.
+    #[arg(long = "oss-access-key-secret", global = true)]
+    pub oss_access_key_secret: Option<String>,
+    /// OSS STS security token (prefer environment/role-based refresh for daemons).
+    #[arg(long = "oss-security-token", global = true)]
+    pub oss_security_token: Option<String>,
+    /// Physical prefix for HoltFS-managed objects.
+    #[arg(long = "oss-managed-prefix", global = true)]
+    pub oss_managed_prefix: Option<String>,
+    /// Addressing style for server requests: virtual, path, or cname.
+    #[arg(long = "oss-addressing-style", global = true)]
+    pub oss_addressing_style: Option<String>,
+    /// Addressing style for presigned URLs (defaults to the server style).
+    #[arg(long = "oss-presign-addressing-style", global = true)]
+    pub oss_presign_addressing_style: Option<String>,
 }
 
 /// S3-compatible storage flags.
@@ -184,6 +219,8 @@ pub enum StorageKindArg {
     LocalFs,
     /// S3-compatible object storage.
     S3,
+    /// Native Aliyun OSS (0015).
+    Oss,
 }
 
 impl StorageKindArg {
@@ -192,6 +229,7 @@ impl StorageKindArg {
             Self::Memory => "memory",
             Self::LocalFs => "local_fs",
             Self::S3 => "s3",
+            Self::Oss => "oss",
         }
     }
 }
@@ -217,6 +255,8 @@ fn load_with_environment(
         .and_then(|value| value.set_default("storage.backend.kind", "memory"))
         .and_then(|value| value.set_default("storage.backend.path_style", true))
         .and_then(|value| value.set_default("storage.backend.prefix", ""))
+        .and_then(|value| value.set_default("storage.backend.managed_prefix", "holtfs"))
+        .and_then(|value| value.set_default("storage.backend.addressing_style", "virtual"))
         .and_then(|value| value.set_default("inline_threshold", 64_u64 * 1024))
         .and_then(|value| value.set_default("limits.max_file_size", defaults.max_file_size))
         .and_then(|value| {
@@ -336,6 +376,7 @@ fn apply_overrides(
         "storage.backend.prefix",
         values.storage.s3.options.prefix.clone()
     );
+    builder = apply_oss_overrides(builder, &values.storage.oss)?;
     apply!("inline_threshold", values.limits.files.inline_threshold);
     apply!("limits.max_file_size", values.limits.files.max_file_size);
     apply!(
@@ -381,6 +422,53 @@ fn apply_overrides(
     Ok(builder)
 }
 
+fn apply_oss_overrides(
+    mut builder: ConfigBuilder<DefaultState>,
+    oss: &OssArgs,
+) -> Result<ConfigBuilder<DefaultState>, FsError> {
+    macro_rules! apply {
+        ($key:literal, $value:expr) => {
+            if let Some(value) = $value {
+                builder = builder.set_override($key, value).map_err(|_| {
+                    invalid_configuration("failed to apply a configuration override")
+                })?;
+            }
+        };
+    }
+
+    apply!("storage.backend.endpoint", oss.oss_endpoint.clone());
+    apply!(
+        "storage.backend.presign_endpoint",
+        oss.oss_presign_endpoint.clone()
+    );
+    apply!("storage.backend.bucket", oss.oss_bucket.clone());
+    apply!(
+        "storage.backend.access_key_id",
+        oss.oss_access_key_id.clone()
+    );
+    apply!(
+        "storage.backend.access_key_secret",
+        oss.oss_access_key_secret.clone()
+    );
+    apply!(
+        "storage.backend.security_token",
+        oss.oss_security_token.clone()
+    );
+    apply!(
+        "storage.backend.managed_prefix",
+        oss.oss_managed_prefix.clone()
+    );
+    apply!(
+        "storage.backend.addressing_style",
+        oss.oss_addressing_style.clone()
+    );
+    apply!(
+        "storage.backend.presign_addressing_style",
+        oss.oss_presign_addressing_style.clone()
+    );
+    Ok(builder)
+}
+
 fn environment_args(get: &impl Fn(&str) -> Option<String>) -> Result<ConfigArgs, FsError> {
     Ok(ConfigArgs {
         config: get("HOLTFS_CONFIG").map(PathBuf::from),
@@ -404,6 +492,17 @@ fn environment_args(get: &impl Fn(&str) -> Option<String>) -> Result<ConfigArgs,
                     path_style: parse_environment(get, "HOLTFS_S3_PATH_STYLE")?,
                     prefix: get("HOLTFS_S3_PREFIX"),
                 },
+            },
+            oss: OssArgs {
+                oss_endpoint: get("HOLTFS_OSS_ENDPOINT"),
+                oss_presign_endpoint: get("HOLTFS_OSS_PRESIGN_ENDPOINT"),
+                oss_bucket: get("HOLTFS_OSS_BUCKET"),
+                oss_access_key_id: get("HOLTFS_OSS_ACCESS_KEY_ID"),
+                oss_access_key_secret: get("HOLTFS_OSS_ACCESS_KEY_SECRET"),
+                oss_security_token: get("HOLTFS_OSS_SECURITY_TOKEN"),
+                oss_managed_prefix: get("HOLTFS_OSS_MANAGED_PREFIX"),
+                oss_addressing_style: get("HOLTFS_OSS_ADDRESSING_STYLE"),
+                oss_presign_addressing_style: get("HOLTFS_OSS_PRESIGN_ADDRESSING_STYLE"),
             },
         },
         limits: LimitArgs {
@@ -460,7 +559,7 @@ fn parse_storage_kind(value: Option<String>) -> Result<Option<StorageKindArg>, F
             StorageKindArg::from_str(&value, true).map_err(|_| {
                 FsError::new(
                     ErrorCode::InvalidInput,
-                    "HOLTFS_STORAGE_KIND must be memory, local-fs, or s3",
+                    "HOLTFS_STORAGE_KIND must be memory, local-fs, s3, or oss",
                 )
                 .with_constraint("HOLTFS_STORAGE_KIND")
             })
