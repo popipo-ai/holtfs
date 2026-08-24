@@ -63,7 +63,7 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 13. `feat/0010-agent-output-integrity-impl-plan.md` — 0009 的分阶段落地
 14. `feat/0011-agent-output-integrity-verification-plan.md` — INV-1/2/3 的验证矩阵
 15. 后续 impl-plan / verification-plan 按序号阅读
-16. `feat/0014-db-layout-design.md` — P6 逻辑契约与物理布局分离（ADR-0010 的设计面；先行阅读 `docs/adr/0010`）
+16. `feat/0014-db-layout-design.md` — P6 逻辑契约与物理布局分离（现行决策 ADR-0011 的设计面；先行阅读 `docs/adr/0011`，其被承接的前身是 `docs/adr/0010`）
 17. `feat/0017-db-layout-review.md` — P6 实施前复审与必须关闭的设计发现
 18. `feat/0018-p6-db-layout-impl-plan.md` — P6 实施计划（含 descriptor SSOT 与门禁机制决策）
 19. `feat/0019-bound-capability-profiles-design.md` — bound 能力档位（`revision_chain`）与迁移路线移除
