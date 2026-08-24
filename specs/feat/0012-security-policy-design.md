@@ -78,7 +78,7 @@ PostgreSQL/SQLite · S3/local/memory
 - **R2 输入分层处理**：Tier 0 值（逃逸、NUL 等）在解析期硬拒绝，不清洗、不截断、不规整后继续，且不可配置；Tier 1 策略边界拒绝时必须满足 R10 的教学要求；Tier 2 输入接受并按登记的合理语义执行。任何行为不得在未修订本 spec 的情况下跨层迁移。
 - **R3 受限写**：写路径恒为整体覆写/追加/软删除/移动；不存在部分写、随机写、文件锁的任何入口（含 FFI 与 shell）。
 - **R4 不执行**：不 fork、不执行用户代码、不读宿主 PATH、不 patch 宿主运行时；shell 只分发注册表内命令。
-- **R5 表所有权**：只读写可配 `holtfs` schema 内的自有表；无跨 schema 读写、无访问业务表的 API、无裸 SQL 逃生舱（含 SDK）。
+- **R5 表所有权（字段级）**：能读写的表与列由 `DbLayout` 声明写死——`managed` 布局限于可配 `holtfs` schema 内的自有规范表；`bound` 布局（仅 PostgreSQL）只读写逐列点名的映射列，未映射的宿主扩展列零授权（列级 GRANT 权限系统强制，不靠自律）。两种布局下均**无访问业务表的 API、永不 join 业务表、无裸 SQL 逃生舱（含 SDK）**。bound 的表形状 / 约束 / 列级权限 / 布局指纹四项门禁 fail-closed：任一不符即拒绝打开，不降级运行。边界是字段级而非 schema 级，见 [ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)（§Decision 3 越权硬门禁、§Decision 6 承接列级 GRANT 强制）。
 - **R6 能力诚实**：后端无能力时返回结构化 `unsupported`；不伪造 URL、不伪造同步语义、不静默降级。
 - **R7 输出完整**：agent 不得从成功响应得出假结论——元数据不携带控制字符（INV-1）、有界结果不静默截断（INV-2）、退化参数显式拒绝（INV-3）。引用 0009，不重复定义。
 - **R8 有界执行**：文件/节点/检索/输出/超时/生命周期限额全部非零可配，`orphan_grace > operation_timeout`；超限恒为结构化 `quota_exceeded`/`timeout`。
@@ -111,7 +111,7 @@ PostgreSQL/SQLite · S3/local/memory
 | R2 | `WorkspacePath`/glob/pattern/Actor/配置校验 | core path 拒绝用例 + proptest（接受⇒规范不变量、serde 往返）、INV-1 控制字符语料、shell parser 37 变体语料、CLI 配置非法值早失败测试 | 无 |
 | R3 | L1 write/edit、staging、shell `>`/`>>`、FFI 写面 | 契约矩阵写路径用例、shell append=read+CAS 写测试、Node ENOSYS 面测试 | 无 |
 | R4 | shell registry、executor、SDK | 无 `std::process`（clippy.toml 禁）、just-bash adapter 禁 network/JS/Python 测试、completion 不扫宿主 PATH 测试 | 无 |
-| R5 | db adapter SQL、facade | 全参数化绑定、无跨 schema 引用（review 扫描）、doctor 越权表告警契约用例（`doctor_contract`） | 无 |
+| R5 | db adapter SQL、facade、bound 打开门禁 | 全参数化绑定、布局驱动的 identifier 投影（SQL 不引用未映射列）、doctor 越权表/列告警与 bound 分支契约用例（`doctor_contract`）、bound 门禁 13 个注入负例（`layout_gates`，真实 PG 上逐项破坏后断言拒绝打开） | 无 |
 | R6 | storage `capabilities()`、L1 `read_url`、SDK | 三后端 presign 门控契约用例（s3 真 URL / memory·local structured unsupported） | 无 |
 | R7 | core/fs、shell 输出 | 0011 验证矩阵（INV-1/2/3 不变量→证据映射） | 无 |
 | R8 | `Limits::validate`、core/fs 超时层、adapter 配额检查 | 配置验证单测、六组合限额契约用例（`l1_file_and_direct_node_limits` 等）、并发节点上限竞态用例 | 无 |
@@ -174,5 +174,5 @@ PostgreSQL/SQLite · S3/local/memory
 - ← [0001-holtfs-design](./0001-holtfs-design.md) §10（最小权限、安全模型承诺）与附录 A（本体系出处）
 - ← [0009-agent-output-integrity-design](./0009-agent-output-integrity-design.md)（R7 的完整定义）、[0011 验证计划](./0011-agent-output-integrity-verification-plan.md)
 - ← [spike-http-server-evaluation](../../docs/research/spike-http-server-evaluation.md)（S4：网络面占位）
-- ← [ADR-0001](../../docs/adr/0001-library-not-mount.md)（能力沙箱定位）、[ADR-0003](../../docs/adr/0003-table-ownership-boundary.md)（R5）、[ADR-0009](../../docs/adr/0009-native-binding-generated-unsafe-boundary.md)（R9 的例外边界）
+- ← [ADR-0001](../../docs/adr/0001-library-not-mount.md)（能力沙箱定位）、[ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)（R5 的字段级边界与 fail-closed 门禁；现行决策，承接并收紧 [ADR-0010](../../docs/adr/0010-logical-contract-physical-layout.md)，后者 supersede 了 schema 级的 [ADR-0003](../../docs/adr/0003-table-ownership-boundary.md)）、[ADR-0009](../../docs/adr/0009-native-binding-generated-unsafe-boundary.md)（R9 的例外边界）
 - ← [9000 backlog](./9000-deferred-findings-review.md)（D-005/D-009 等「已知例外」是本契约的登记先例）
