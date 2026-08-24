@@ -6,7 +6,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use bytes::Bytes;
 use futures::{StreamExt as _, TryStreamExt as _};
-use holtfs_core::{ByteStream, ErrorCode, FsError, StorageAdapter};
+use holtfs_core::{ByteStream, ErrorCode, FsError, ObjectLocator, StorageAdapter};
 use holtfs_storage::{LocalFsAdapter, MemoryAdapter};
 
 fn mem() -> MemoryAdapter {
@@ -16,6 +16,14 @@ fn mem() -> MemoryAdapter {
 fn local() -> (LocalFsAdapter, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     (LocalFsAdapter::new(dir.path()), dir)
+}
+
+fn managed(key: &str) -> ObjectLocator {
+    ObjectLocator::managed(key).expect("valid managed locator")
+}
+
+fn borrowed(key: &str) -> ObjectLocator {
+    ObjectLocator::borrowed(key).expect("valid borrowed locator")
 }
 
 fn byte_limit(value: u64) -> NonZeroU64 {
@@ -38,25 +46,31 @@ async fn collect_bytes(stream: ByteStream) -> Result<Bytes, FsError> {
 
 async fn assert_copy_and_list(a: &dyn StorageAdapter, label: &str, source: &Bytes) {
     a.put(
-        "staging/hello-copy.txt",
+        &managed("staging/hello-copy.txt"),
         Bytes::from_static(b"old"),
         "text/plain",
     )
     .await
     .expect("put copy destination");
-    a.copy("staging/hello.txt", "staging/hello-copy.txt")
-        .await
-        .expect("copy");
+    a.copy(
+        &managed("staging/hello.txt"),
+        &managed("staging/hello-copy.txt"),
+    )
+    .await
+    .expect("copy");
     let copied = a
-        .get("staging/hello-copy.txt", None, byte_limit(64))
+        .get(&managed("staging/hello-copy.txt"), None, byte_limit(64))
         .await
         .expect("read copy");
     assert_eq!(&copied, source);
-    a.copy("staging/hello.txt", "staging/hello.txt")
+    a.copy(&managed("staging/hello.txt"), &managed("staging/hello.txt"))
         .await
         .expect("same-key copy is idempotent");
     let missing_copy = a
-        .copy("staging/missing.txt", "staging/unused.txt")
+        .copy(
+            &managed("staging/missing.txt"),
+            &managed("staging/unused.txt"),
+        )
         .await
         .expect_err("missing copy source must fail");
     assert_eq!(missing_copy.code, ErrorCode::NotFound);
@@ -94,16 +108,20 @@ async fn assert_copy_and_list(a: &dyn StorageAdapter, label: &str, source: &Byte
 }
 
 async fn assert_invalid_missing_and_presign(a: &dyn StorageAdapter, label: &str) {
+    // 非法 key 在 locator 构造边界即被拒绝（类型即校验，adapter 永远见不到它们）。
     for invalid in ["/absolute", "../escape", "a/./b", "a//b", "nul\0key"] {
-        let error = a
-            .put(invalid, Bytes::from_static(b"x"), "text/plain")
-            .await
-            .expect_err("invalid object key must fail");
-        assert_eq!(error.code, ErrorCode::InvalidPath, "{label}: {invalid:?}");
+        assert!(
+            ObjectLocator::managed(invalid).is_err(),
+            "{label}: invalid managed key must fail construction: {invalid:?}"
+        );
+        assert!(
+            ObjectLocator::borrowed(invalid).is_err(),
+            "{label}: invalid borrowed key must fail construction: {invalid:?}"
+        );
     }
     let mime_error = a
         .put(
-            "valid-key",
+            &managed("staging/valid-key"),
             Bytes::from_static(b"x"),
             "text/plain\r\nx-bad: 1",
         )
@@ -118,19 +136,23 @@ async fn assert_invalid_missing_and_presign(a: &dyn StorageAdapter, label: &str)
         .expect_err("invalid list prefix must fail");
     assert_eq!(invalid_list.code, ErrorCode::InvalidPath);
 
-    a.delete("staging/hello.txt").await.expect("delete");
-    let after = a.get("staging/hello.txt", None, byte_limit(64)).await;
+    a.delete(&managed("staging/hello.txt"))
+        .await
+        .expect("delete");
+    let after = a
+        .get(&managed("staging/hello.txt"), None, byte_limit(64))
+        .await;
     assert!(after.is_err(), "{label}: deleted object must be gone");
-    a.delete("staging/hello-copy.txt")
+    a.delete(&managed("staging/hello-copy.txt"))
         .await
         .expect("delete copy");
     let missing_head = a
-        .head("staging/missing.txt")
+        .head(&managed("staging/missing.txt"))
         .await
         .expect_err("missing head must fail");
     assert_eq!(missing_head.code, ErrorCode::NotFound);
     let missing_stream = a
-        .get_stream("staging/missing.txt")
+        .get_stream(&managed("staging/missing.txt"))
         .await
         .err()
         .expect("missing stream must fail");
@@ -138,13 +160,81 @@ async fn assert_invalid_missing_and_presign(a: &dyn StorageAdapter, label: &str)
 
     match (
         a.capabilities().presign_get,
-        a.presign_get("k", std::time::Duration::from_mins(5)).await,
+        a.presign_get(&borrowed("k"), std::time::Duration::from_mins(5))
+            .await,
     ) {
         (true, Ok(url)) => assert!(url.starts_with("http"), "{label}: presign url shape"),
         (false, Err(error)) => assert_eq!(error.code, ErrorCode::Unsupported),
         (true, Err(error)) => panic!("{label}: caps say presign_get but got err {error}"),
         (false, Ok(url)) => panic!("{label}: caps say no presign but got url {url}"),
     }
+}
+
+/// 0015 §2.4 防线：borrowed locator 在所有 adapter 上拒绝变更类操作。
+async fn assert_borrowed_defense(a: &dyn StorageAdapter, label: &str) {
+    let borrowed = borrowed("prod/user/a.png");
+    for (operation, error) in [
+        ("delete", a.delete(&borrowed).await),
+        (
+            "put",
+            a.put(&borrowed, Bytes::from_static(b"x"), "text/plain")
+                .await,
+        ),
+    ] {
+        let error = error.expect_err("{operation} on borrowed must fail");
+        assert_eq!(error.code, ErrorCode::InvalidInput, "{label}: {operation}");
+        assert_eq!(
+            error.constraint.as_deref(),
+            Some("borrowed_object_immutable"),
+            "{label}: {operation} constraint"
+        );
+    }
+    let copy_from = a
+        .copy(
+            &borrowed,
+            &managed("content/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        )
+        .await
+        .expect_err("copy from borrowed must fail");
+    assert_eq!(
+        copy_from.code,
+        ErrorCode::InvalidInput,
+        "{label}: copy from"
+    );
+    let copy_to = a
+        .copy(&managed("staging/x"), &borrowed)
+        .await
+        .expect_err("copy to borrowed must fail");
+    assert_eq!(copy_to.code, ErrorCode::InvalidInput, "{label}: copy to");
+    let presign_put_borrowed = a
+        .presign_put(&borrowed, std::time::Duration::from_mins(5))
+        .await
+        .expect_err("presign_put on borrowed must fail");
+    assert_eq!(
+        presign_put_borrowed.code,
+        ErrorCode::InvalidInput,
+        "{label}: presign_put"
+    );
+    // presign_put 只允许 staging 逻辑 key（即使 managed）。
+    let presign_put_content = a
+        .presign_put(
+            &managed("content/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            std::time::Duration::from_mins(5),
+        )
+        .await
+        .expect_err("presign_put on content key must fail");
+    assert_eq!(
+        presign_put_content.code,
+        ErrorCode::InvalidInput,
+        "{label}: staging only"
+    );
+    // borrowed 的只读路径是 adopt 的正当路径：构造合法、错误来自对象不存在而非防线。
+    let read = a.head(&borrowed).await.expect_err("missing borrowed head");
+    assert_eq!(
+        read.code,
+        ErrorCode::NotFound,
+        "{label}: borrowed read reaches backend"
+    );
 }
 
 /// 后端无关的核心行为套件：put/get/range/delete/list + presign 能力语义。
@@ -157,43 +247,48 @@ async fn contract_suite(a: &dyn StorageAdapter, label: &str) {
 
     // put/get roundtrip
     a.put(
-        "staging/hello.txt",
+        &managed("staging/hello.txt"),
         Bytes::from_static(b"hello holtfs"),
         "text/plain",
     )
     .await
     .expect("put");
     let got = a
-        .get("staging/hello.txt", None, byte_limit(64))
+        .get(&managed("staging/hello.txt"), None, byte_limit(64))
         .await
         .expect("get");
     assert_eq!(&got[..], b"hello holtfs", "{label}: put/get roundtrip");
 
     // range read
     let r = a
-        .get("staging/hello.txt", Some(0..5), byte_limit(5))
+        .get(&managed("staging/hello.txt"), Some(0..5), byte_limit(5))
         .await
         .expect("range");
     assert_eq!(&r[..], b"hello", "{label}: range read");
 
     let too_large = a
-        .get("staging/hello.txt", None, byte_limit(4))
+        .get(&managed("staging/hello.txt"), None, byte_limit(4))
         .await
         .expect_err("bounded get must reject oversized aggregation");
     assert_eq!(too_large.code, ErrorCode::QuotaExceeded);
 
     // head + owned byte stream
-    let info = a.head("staging/hello.txt").await.expect("head");
+    let info = a.head(&managed("staging/hello.txt")).await.expect("head");
     assert_eq!(info.key, "staging/hello.txt");
     assert_eq!(info.size_bytes, 12);
     assert!(info.last_modified.timestamp() > 0);
-    let streamed = collect_bytes(a.get_stream("staging/hello.txt").await.expect("get stream"))
-        .await
-        .expect("consume stream");
+    let streamed = collect_bytes(
+        a.get_stream(&managed("staging/hello.txt"))
+            .await
+            .expect("get stream"),
+    )
+    .await
+    .expect("consume stream");
     assert_eq!(&streamed[..], b"hello holtfs");
 
     assert_copy_and_list(a, label, &got).await;
     assert_invalid_missing_and_presign(a, label).await;
+    assert_borrowed_defense(a, label).await;
 }
 
 #[tokio::test]
@@ -210,13 +305,10 @@ async fn local_fs_contract() {
 
 #[tokio::test]
 async fn local_fs_path_traversal_rejected() {
-    let (a, _dir) = local();
-    let err = a
-        .put("../escape.txt", Bytes::from_static(b"x"), "text/plain")
-        .await;
-    assert!(err.is_err(), "traversal must be rejected");
-    let err = a.get("/../etc/passwd", None, byte_limit(1024)).await;
-    assert!(err.is_err(), "absolute escape must be rejected");
+    // 路径穿越在 locator 构造边界拒绝（类型即校验，adapter 永远见不到它们）。
+    assert!(ObjectLocator::managed("../escape.txt").is_err());
+    assert!(ObjectLocator::managed("/../etc/passwd").is_err());
+    assert!(ObjectLocator::borrowed("../escape.txt").is_err());
 }
 
 #[cfg(unix)]
@@ -227,28 +319,30 @@ async fn local_fs_streaming_surfaces_reject_symlink_escape() {
     tokio::fs::write(outside.path().join("secret.txt"), b"secret")
         .await
         .expect("write outside file");
-    tokio::fs::symlink(outside.path(), root.path().join("link"))
+    // managed 逻辑 key 必须落在保留前缀下——把 symlink 放在 content 位置。
+    tokio::fs::symlink(outside.path(), root.path().join("content"))
         .await
         .expect("create symlink");
 
+    let locator = managed("content/secret.txt");
     let head = adapter
-        .head("link/secret.txt")
+        .head(&locator)
         .await
         .expect_err("head must reject symlink escape");
     assert_eq!(head.code, ErrorCode::InvalidPath);
     let stream = adapter
-        .get_stream("link/secret.txt")
+        .get_stream(&locator)
         .await
         .err()
         .expect("stream must reject symlink escape");
     assert_eq!(stream.code, ErrorCode::InvalidPath);
     let copy = adapter
-        .copy("link/secret.txt", "safe.txt")
+        .copy(&locator, &managed("staging/safe.txt"))
         .await
         .expect_err("copy must reject symlink escape");
     assert_eq!(copy.code, ErrorCode::InvalidPath);
     let listed = adapter
-        .list_stream("link/")
+        .list_stream("content/")
         .next()
         .await
         .expect("list stream must report an error")

@@ -13,11 +13,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use holtfs_core::{
-    ByteStream, ErrorCode, FsError, ObjectInfo, ObjectInfoStream, StorageAdapter, StorageCaps,
+    ByteStream, ErrorCode, FsError, ObjectInfo, ObjectInfoStream, ObjectLocator, StorageAdapter,
+    StorageCaps,
 };
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
-use crate::{bounded_read_range, validate_mime_type, validate_object_key, validate_prefix};
+use crate::{bounded_read_range, validate_mime_type, validate_prefix};
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -230,9 +231,10 @@ impl StorageAdapter for LocalFsAdapter {
         StorageCaps::local()
     }
 
-    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError> {
-        validate_object_key(key)?;
+    async fn put(&self, locator: &ObjectLocator, data: Bytes, mime: &str) -> Result<(), FsError> {
+        locator.ensure_mutable("put")?;
         validate_mime_type(mime)?;
+        let key = locator.key();
         let path = self.full_path(key);
         self.reject_symlink_path(&path).await?;
         if let Some(parent) = path.parent() {
@@ -248,11 +250,11 @@ impl StorageAdapter for LocalFsAdapter {
 
     async fn get(
         &self,
-        key: &str,
+        locator: &ObjectLocator,
         range: Option<Range<u64>>,
         max_bytes: NonZeroU64,
     ) -> Result<Bytes, FsError> {
-        validate_object_key(key)?;
+        let key = locator.key();
         let path = self.full_path(key);
         self.reject_symlink_path(&path).await?;
         let mut file = tokio::fs::File::open(&path).await.map_err(|e| {
@@ -290,8 +292,8 @@ impl StorageAdapter for LocalFsAdapter {
         Ok(Bytes::from(data))
     }
 
-    async fn head(&self, key: &str) -> Result<ObjectInfo, FsError> {
-        validate_object_key(key)?;
+    async fn head(&self, locator: &ObjectLocator) -> Result<ObjectInfo, FsError> {
+        let key = locator.key();
         let path = self.full_path(key);
         self.reject_symlink_path(&path).await?;
         let metadata = tokio::fs::symlink_metadata(&path).await.map_err(|error| {
@@ -324,8 +326,8 @@ impl StorageAdapter for LocalFsAdapter {
         ))
     }
 
-    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError> {
-        validate_object_key(key)?;
+    async fn get_stream(&self, locator: &ObjectLocator) -> Result<ByteStream, FsError> {
+        let key = locator.key();
         let path = self.full_path(key);
         self.reject_symlink_path(&path).await?;
         let file = tokio::fs::File::open(&path).await.map_err(|error| {
@@ -382,16 +384,16 @@ impl StorageAdapter for LocalFsAdapter {
         Box::pin(futures::stream::unfold(state, next_local_object))
     }
 
-    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError> {
-        validate_object_key(from)?;
-        validate_object_key(to)?;
-        if from == to {
-            self.head(from).await?;
+    async fn copy(&self, from: &ObjectLocator, to: &ObjectLocator) -> Result<(), FsError> {
+        from.ensure_mutable("copy")?;
+        to.ensure_mutable("copy")?;
+        self.head(from).await?;
+        let (from_key, to_key) = (from.key(), to.key());
+        if from_key == to_key {
             return Ok(());
         }
-        self.head(from).await?;
-        let source = self.full_path(from);
-        let destination = self.full_path(to);
+        let source = self.full_path(from_key);
+        let destination = self.full_path(to_key);
         self.reject_symlink_path(&source).await?;
         self.reject_symlink_path(&destination).await?;
         if let Some(parent) = destination.parent() {
@@ -405,31 +407,42 @@ impl StorageAdapter for LocalFsAdapter {
             .map(|_size| ())
             .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
-                    FsError::not_found(format!("object {from}"))
+                    FsError::not_found(format!("object {from_key}"))
                 } else {
-                    FsError::new(ErrorCode::Backend, format!("copy {from} to {to}: {error}"))
+                    FsError::new(
+                        ErrorCode::Backend,
+                        format!("copy {from_key} to {to_key}: {error}"),
+                    )
                 }
             })
     }
 
-    async fn presign_get(&self, key: &str, _ttl: Duration) -> Result<String, FsError> {
-        validate_object_key(key)?;
+    async fn presign_get(
+        &self,
+        locator: &ObjectLocator,
+        _ttl: Duration,
+    ) -> Result<String, FsError> {
         Err(FsError::unsupported(
-            format!("presign_get for {key}"),
+            format!("presign_get for {}", locator.key()),
             "local-fs",
         ))
     }
 
-    async fn presign_put(&self, key: &str, _ttl: Duration) -> Result<String, FsError> {
-        validate_object_key(key)?;
+    async fn presign_put(
+        &self,
+        locator: &ObjectLocator,
+        _ttl: Duration,
+    ) -> Result<String, FsError> {
+        locator.ensure_staging("presign_put")?;
         Err(FsError::unsupported(
-            format!("presign_put for {key}"),
+            format!("presign_put for {}", locator.key()),
             "local-fs",
         ))
     }
 
-    async fn delete(&self, key: &str) -> Result<(), FsError> {
-        validate_object_key(key)?;
+    async fn delete(&self, locator: &ObjectLocator) -> Result<(), FsError> {
+        locator.ensure_mutable("delete")?;
+        let key = locator.key();
         let path = self.full_path(key);
         self.reject_symlink_path(&path).await?;
         match tokio::fs::remove_file(&path).await {

@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt as _, TryStreamExt as _};
 use holtfs_core::{
-    ByteStream, ErrorCode, FsError, ObjectInfo, ObjectInfoStream, S3Config, StorageAdapter,
-    StorageCaps,
+    ByteStream, ErrorCode, FsError, ObjectInfo, ObjectInfoStream, ObjectLocator, S3Config,
+    StorageAdapter, StorageCaps,
 };
 use object_store::{
     Attribute, Attributes, ObjectStore as _, ObjectStoreExt as _, PutPayload,
@@ -19,7 +19,7 @@ use object_store::{
     signer::Signer as _,
 };
 
-use crate::{bounded_read_range, validate_mime_type, validate_object_key, validate_prefix};
+use crate::{bounded_read_range, validate_mime_type, validate_prefix};
 
 /// 把 object_store 错误归类为稳定的粗粒度原因——原始 `Display` 可能携带
 /// endpoint/bucket/请求 URL（reqwest source），不得进入 agent 面向的错误消息。
@@ -117,12 +117,14 @@ impl S3Adapter {
         })
     }
 
-    /// key 加前缀。
-    fn full_key(&self, key: &str) -> StorePath {
-        if self.prefix.is_empty() {
-            StorePath::from(key)
-        } else {
-            StorePath::from(format!("{}/{key}", self.prefix))
+    /// locator 映射物理 key（0015 §2.2）：managed 逻辑 key 叠加配置前缀，
+    /// borrowed 原始 key 原样（修复：此前 borrowed + 非空 prefix 的读取必然错位）。
+    fn full_key(&self, locator: &ObjectLocator) -> StorePath {
+        match locator {
+            ObjectLocator::Managed { logical_key } if !self.prefix.is_empty() => {
+                StorePath::from(format!("{}/{logical_key}", self.prefix))
+            }
+            _ => StorePath::from(locator.key()),
         }
     }
 }
@@ -133,12 +135,17 @@ impl StorageAdapter for S3Adapter {
         StorageCaps::full()
     }
 
-    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError> {
-        validate_object_key(key)?;
+    async fn put(&self, locator: &ObjectLocator, data: Bytes, mime: &str) -> Result<(), FsError> {
+        locator.ensure_mutable("put")?;
         validate_mime_type(mime)?;
+        let key = locator.key();
         let options = Attributes::from_iter([(Attribute::ContentType, mime.to_string())]).into();
         self.store
-            .put_opts(&self.full_key(key), PutPayload::from_bytes(data), options)
+            .put_opts(
+                &self.full_key(locator),
+                PutPayload::from_bytes(data),
+                options,
+            )
             .await
             .map(|_put_result| ())
             .map_err(|e| map_s3_error("put", key, &e))
@@ -146,12 +153,12 @@ impl StorageAdapter for S3Adapter {
 
     async fn get(
         &self,
-        key: &str,
+        locator: &ObjectLocator,
         range: Option<Range<u64>>,
         max_bytes: NonZeroU64,
     ) -> Result<Bytes, FsError> {
-        validate_object_key(key)?;
-        let path = self.full_key(key);
+        let key = locator.key();
+        let path = self.full_key(locator);
         if let Some(requested) = range {
             let metadata = self
                 .store
@@ -180,11 +187,11 @@ impl StorageAdapter for S3Adapter {
         }
     }
 
-    async fn head(&self, key: &str) -> Result<ObjectInfo, FsError> {
-        validate_object_key(key)?;
+    async fn head(&self, locator: &ObjectLocator) -> Result<ObjectInfo, FsError> {
+        let key = locator.key();
         let metadata = self
             .store
-            .head(&self.full_key(key))
+            .head(&self.full_key(locator))
             .await
             .map_err(|error| map_s3_error("head", key, &error))?;
         Ok(ObjectInfo::new(
@@ -195,11 +202,11 @@ impl StorageAdapter for S3Adapter {
         ))
     }
 
-    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError> {
-        validate_object_key(key)?;
+    async fn get_stream(&self, locator: &ObjectLocator) -> Result<ByteStream, FsError> {
+        let key = locator.key();
         let result = self
             .store
-            .get(&self.full_key(key))
+            .get(&self.full_key(locator))
             .await
             .map_err(|error| map_s3_error("get", key, &error))?;
         let stream_key = key.to_string();
@@ -218,10 +225,13 @@ impl StorageAdapter for S3Adapter {
         let scope = prefix
             .strip_suffix('/')
             .unwrap_or_else(|| prefix.rsplit_once('/').map_or("", |(parent, _name)| parent));
+        // list 语义 = managed 命名空间（0015 §2.1）：物理 scope 恒叠加后端前缀。
         let physical_scope = if scope.is_empty() {
             (!self.prefix.is_empty()).then(|| StorePath::from(self.prefix.clone()))
+        } else if self.prefix.is_empty() {
+            Some(StorePath::from(scope))
         } else {
-            Some(self.full_key(scope))
+            Some(StorePath::from(format!("{}/{scope}", self.prefix)))
         };
         let exact_prefix = prefix.to_string();
         let backend_prefix = self.prefix.clone();
@@ -260,41 +270,44 @@ impl StorageAdapter for S3Adapter {
         )
     }
 
-    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError> {
-        validate_object_key(from)?;
-        validate_object_key(to)?;
+    async fn copy(&self, from: &ObjectLocator, to: &ObjectLocator) -> Result<(), FsError> {
+        from.ensure_mutable("copy")?;
+        to.ensure_mutable("copy")?;
         if from == to {
             self.head(from).await?;
             return Ok(());
         }
+        let from_key = from.key();
         self.store
             .copy(&self.full_key(from), &self.full_key(to))
             .await
-            .map_err(|error| map_s3_error("copy", from, &error))
+            .map_err(|error| map_s3_error("copy", from_key, &error))
     }
 
-    async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
-        validate_object_key(key)?;
+    async fn presign_get(&self, locator: &ObjectLocator, ttl: Duration) -> Result<String, FsError> {
+        let key = locator.key();
         self.store
-            .signed_url(http::Method::GET, &self.full_key(key), ttl)
+            .signed_url(http::Method::GET, &self.full_key(locator), ttl)
             .await
             .map(|u| u.to_string())
             .map_err(|e| map_s3_error("presign_get", key, &e))
     }
 
-    async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
-        validate_object_key(key)?;
+    async fn presign_put(&self, locator: &ObjectLocator, ttl: Duration) -> Result<String, FsError> {
+        locator.ensure_staging("presign_put")?;
+        let key = locator.key();
         self.store
-            .signed_url(http::Method::PUT, &self.full_key(key), ttl)
+            .signed_url(http::Method::PUT, &self.full_key(locator), ttl)
             .await
             .map(|u| u.to_string())
             .map_err(|e| map_s3_error("presign_put", key, &e))
     }
 
-    async fn delete(&self, key: &str) -> Result<(), FsError> {
-        validate_object_key(key)?;
+    async fn delete(&self, locator: &ObjectLocator) -> Result<(), FsError> {
+        locator.ensure_mutable("delete")?;
+        let key = locator.key();
         self.store
-            .delete(&self.full_key(key))
+            .delete(&self.full_key(locator))
             .await
             .map_err(|e| map_s3_error("delete", key, &e))
     }
