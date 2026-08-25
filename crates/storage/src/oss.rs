@@ -107,6 +107,9 @@ impl OssAdapter {
     /// 缺省回落在配置层已表达（见 [`OssConfig`] 字段文档）。
     pub fn new(cfg: &OssConfig) -> Result<Self, FsError> {
         validate_prefix(&cfg.managed_prefix)?;
+        // OpenDAL 0.58 的 HTTP transport 是显式进程级安装（first-installed-wins）：
+        // 宿主若已安装自有 transport，此调用不覆盖；否则装上 reqwest-rustls 默认实现。
+        opendal::install_default();
         let mut builder = Oss::default()
             .endpoint(&cfg.endpoint)
             .bucket(&cfg.bucket)
