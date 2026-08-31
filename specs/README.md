@@ -37,6 +37,7 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | [feat/0018-p6-db-layout-impl-plan](./feat/0018-p6-db-layout-impl-plan.md) | Impl-plan | Implemented | P6 实施计划：contract descriptor → layout 模型 → compiled SQL plan/PG 重构 → bound 三门禁 → 九组合矩阵 → doctor 分支 → legacy-adoption 验收，含退出判据 |
 | [feat/0019-bound-capability-profiles-design](./feat/0019-bound-capability-profiles-design.md) | Design | Draft | bound 能力档位：`revision_chain: full | current_only`——语义对不齐的 legacy 表单表承载、逐方法降级矩阵、capabilities() 发现 API；安全门禁不降档（ADR-0012） |
 | [feat/0020-p6-db-layout-review](./feat/0020-p6-db-layout-review.md) | Review | Implemented | P6 bound 实现评审：已验证成立的安全性质取证、9 项缺陷与处置、`ORDER BY` 别名解析的否决结论、CI 缺失的过程要求 |
+| [feat/0021-agent-command-discovery-design](./feat/0021-agent-command-discovery-design.md) | Design | Implemented | Agent 命令发现：handler 自描述 `CommandSpec`、versioned canonical catalog、registry/help/SDK/skill 单一事实源，以及静态命令与动态 capabilities 分层 |
 
 ### schema/
 
@@ -70,3 +71,4 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 19. `feat/0019-bound-capability-profiles-design.md` — bound 能力档位（`revision_chain`）与迁移路线移除
 20. `feat/0020-p6-db-layout-review.md` — P6 bound 实现评审（发现处置、取证、延后项去向）
 21. `feat/0015-native-oss-design.md` — P6 原生 OSS adapter 与 typed `ObjectLocator`（对象存储侧的物理命名绑定，与 0014 的 DB 侧同族）
+22. `feat/0021-agent-command-discovery-design.md` — Rust L2 的 agent 命令发现、catalog 单一事实源与双 surface 边界

@@ -26,7 +26,7 @@ pub(crate) async fn run(
     source: Option<&str>,
 ) -> Result<CommandResult, FsError> {
     let filesystem = open(config, workspace, Actor::user("holtfs-cli")?).await?;
-    let shell = Shell::new(filesystem);
+    let shell = Shell::new(filesystem).map_err(FsError::from)?;
     if let Some(source) = source {
         return Ok(CommandResult::from_shell(shell.exec(source).await));
     }

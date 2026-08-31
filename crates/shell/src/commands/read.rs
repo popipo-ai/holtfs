@@ -6,10 +6,167 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use holtfs_core::{ErrorCode, FsError, GrepHit, NodeKind, WorkspacePath};
 
-use super::args::{argument_error, parse_u64, paths, unknown_option};
+use super::{
+    SUCCESS,
+    args::{argument_error, parse_u64, paths, unknown_option},
+};
 use crate::{
+    CommandCategory, CommandSpec, ExampleSpec, ExitStatusSpec, MutationSpec, OptionSpec,
+    OutputKind, StdinBehavior,
     output::BoundedOutput,
     registry::{CommandContext, CommandHandler, CommandOutput},
+};
+
+const CAT_SPEC: CommandSpec = CommandSpec {
+    name: "cat",
+    usage: "cat [--] [path...]",
+    summary: "concatenate file bytes or pipeline input",
+    category: CommandCategory::Read,
+    stdin: StdinBehavior::FallbackWhenPathAbsent,
+    stdout: OutputKind::Bytes,
+    mutation: MutationSpec::NEVER,
+    options: &[],
+    statuses: &[SUCCESS],
+    runtime_requirements: &[],
+    examples: &[ExampleSpec {
+        source: "cat -- /notes/a.md",
+        description: "read one workspace file as raw bytes",
+    }],
+};
+
+const HEAD_SPEC: CommandSpec = CommandSpec {
+    name: "head",
+    usage: "head [-n N] [--] [path]",
+    summary: "return the first lines of a file or pipeline input",
+    category: CommandCategory::Read,
+    stdin: StdinBehavior::FallbackWhenPathAbsent,
+    stdout: OutputKind::Bytes,
+    mutation: MutationSpec::NEVER,
+    options: &[OptionSpec {
+        forms: &["-n"],
+        value_name: Some("N"),
+        description: "positive number of lines; defaults to 10",
+    }],
+    statuses: &[SUCCESS],
+    runtime_requirements: &[],
+    examples: &[ExampleSpec {
+        source: "head -n 5 -- /notes/a.md",
+        description: "read the first five lines",
+    }],
+};
+
+const TAIL_SPEC: CommandSpec = CommandSpec {
+    name: "tail",
+    usage: "tail [-n N] [--] [path]",
+    summary: "return the last lines of a file or pipeline input",
+    category: CommandCategory::Read,
+    stdin: StdinBehavior::FallbackWhenPathAbsent,
+    stdout: OutputKind::Bytes,
+    mutation: MutationSpec::NEVER,
+    options: &[OptionSpec {
+        forms: &["-n"],
+        value_name: Some("N"),
+        description: "positive number of lines; defaults to 10",
+    }],
+    statuses: &[SUCCESS],
+    runtime_requirements: &[],
+    examples: &[ExampleSpec {
+        source: "tail -n 5 -- /notes/a.md",
+        description: "read the last five lines",
+    }],
+};
+
+const WC_SPEC: CommandSpec = CommandSpec {
+    name: "wc",
+    usage: "wc [-c|-l|-w] [--] [path]",
+    summary: "count bytes, lines, or ASCII-delimited words",
+    category: CommandCategory::Read,
+    stdin: StdinBehavior::FallbackWhenPathAbsent,
+    stdout: OutputKind::Utf8Text,
+    mutation: MutationSpec::NEVER,
+    options: &[
+        OptionSpec {
+            forms: &["-c"],
+            value_name: None,
+            description: "print byte count",
+        },
+        OptionSpec {
+            forms: &["-l"],
+            value_name: None,
+            description: "print newline count",
+        },
+        OptionSpec {
+            forms: &["-w"],
+            value_name: None,
+            description: "print ASCII-delimited word count",
+        },
+    ],
+    statuses: &[SUCCESS],
+    runtime_requirements: &[],
+    examples: &[ExampleSpec {
+        source: "wc -l -- /notes/a.md",
+        description: "count lines in one file",
+    }],
+};
+
+const URL_SPEC: CommandSpec = CommandSpec {
+    name: "url",
+    usage: "url [--ttl SEC] -- path",
+    summary: "create a presigned download URL for externally stored content",
+    category: CommandCategory::Read,
+    stdin: StdinBehavior::Ignored,
+    stdout: OutputKind::Utf8Text,
+    mutation: MutationSpec::NEVER,
+    options: &[OptionSpec {
+        forms: &["--ttl"],
+        value_name: Some("SEC"),
+        description: "positive URL lifetime in seconds; defaults to 300",
+    }],
+    statuses: &[SUCCESS],
+    runtime_requirements: &["storage.presign_get"],
+    examples: &[ExampleSpec {
+        source: "url --ttl 60 -- /assets/report.pdf",
+        description: "create a one-minute download URL",
+    }],
+};
+
+const GREP_SPEC: CommandSpec = CommandSpec {
+    name: "grep",
+    usage: "grep [-rni] [--] pattern [path]",
+    summary: "find a non-empty literal byte substring in content",
+    category: CommandCategory::Search,
+    stdin: StdinBehavior::FallbackWhenPathAbsent,
+    stdout: OutputKind::Utf8Text,
+    mutation: MutationSpec::NEVER,
+    options: &[
+        OptionSpec {
+            forms: &["-r"],
+            value_name: None,
+            description: "accepted for Unix compatibility; workspace search is recursive",
+        },
+        OptionSpec {
+            forms: &["-n"],
+            value_name: None,
+            description: "include one-based line numbers",
+        },
+        OptionSpec {
+            forms: &["-i"],
+            value_name: None,
+            description: "compare ASCII letters without case",
+        },
+    ],
+    statuses: &[
+        SUCCESS,
+        ExitStatusSpec {
+            status: 1,
+            meaning: "no match; stderr remains empty",
+        },
+    ],
+    runtime_requirements: &[],
+    examples: &[ExampleSpec {
+        source: "grep -rn -- draft /notes",
+        description: "recursively find draft with line numbers",
+    }],
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +174,10 @@ pub(super) struct Cat;
 
 #[async_trait]
 impl CommandHandler for Cat {
+    fn spec(&self) -> &'static CommandSpec {
+        &CAT_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let parsed = paths("cat", context.args)?;
         if let Some(stdin) = context.stdin {
@@ -45,6 +206,10 @@ pub(super) struct Head;
 
 #[async_trait]
 impl CommandHandler for Head {
+    fn spec(&self) -> &'static CommandSpec {
+        &HEAD_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let options = LineOptions::parse("head", context.args)?;
         let input = read_single_input(context, options.path.as_ref(), "head").await?;
@@ -64,6 +229,10 @@ pub(super) struct Tail;
 
 #[async_trait]
 impl CommandHandler for Tail {
+    fn spec(&self) -> &'static CommandSpec {
+        &TAIL_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let options = LineOptions::parse("tail", context.args)?;
         let input = read_single_input(context, options.path.as_ref(), "tail").await?;
@@ -136,6 +305,10 @@ pub(super) struct WordCount;
 
 #[async_trait]
 impl CommandHandler for WordCount {
+    fn spec(&self) -> &'static CommandSpec {
+        &WC_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let options = WordCountOptions::parse(context.args)?;
         let input = read_single_input(context, options.path.as_ref(), "wc").await?;
@@ -222,6 +395,10 @@ pub(super) struct Url;
 
 #[async_trait]
 impl CommandHandler for Url {
+    fn spec(&self) -> &'static CommandSpec {
+        &URL_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let (ttl, path) = parse_url_args(context.args)?;
         let url = context.fs.read_url(&path, Duration::from_secs(ttl)).await?;
@@ -272,6 +449,10 @@ pub(super) struct Grep;
 
 #[async_trait]
 impl CommandHandler for Grep {
+    fn spec(&self) -> &'static CommandSpec {
+        &GREP_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let options = GrepOptions::parse(context.args)?;
         if let Some(stdin) = context.stdin {

@@ -26,6 +26,7 @@ use holtfs::{
     Actor, AdoptMode, ConflictPolicy, DbConfig, DbLayout, ErrorCode, FsConfig, FsError, GcOptions,
     Limits, NodeStat, OssAddressingStyle, OssConfig, S3Config, Savepoint, Shell, StagingSession,
     StorageBackend, StorageConfig, UndoOpts, WorkspaceFs, WorkspacePath, WriteOpts,
+    builtin_command_catalog_json as shell_command_catalog_json,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Runtime, sync::Notify, task::JoinError};
@@ -594,6 +595,16 @@ impl FfiStringOutcome {
             value: String::new(),
             error: Some(error),
         }
+    }
+}
+
+/// Return the canonical Rust L2 command catalog without opening a workspace.
+#[cfg_attr(feature = "uniffi-bindings", uniffi::export)]
+#[must_use]
+pub fn builtin_command_catalog_json() -> FfiStringOutcome {
+    match shell_command_catalog_json() {
+        Ok(value) => FfiStringOutcome::success(value),
+        Err(error) => FfiStringOutcome::failure(FfiError::from(FsError::from(error))),
     }
 }
 
@@ -1550,7 +1561,10 @@ impl HoltFsBridge {
         let result = self
             .run_operation(operation_id, async move {
                 let fs = opened_filesystem(&filesystem).await?;
-                let execution = Shell::new(fs).exec(&source).await;
+                let shell = Shell::new(fs)
+                    .map_err(FsError::from)
+                    .map_err(FfiError::from)?;
+                let execution = shell.exec(&source).await;
                 Ok(FfiShellOutcome {
                     status: execution.status,
                     stdout: execution.stdout.to_vec(),
@@ -1848,6 +1862,19 @@ uniffi::setup_scaffolding!();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_catalog_is_available_without_a_bridge() -> Result<(), Box<dyn std::error::Error>> {
+        let outcome = builtin_command_catalog_json();
+        if let Some(error) = outcome.error {
+            return Err(format!("catalog failed: {error:?}").into());
+        }
+        let value: serde_json::Value = serde_json::from_str(&outcome.value)?;
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["surface_id"], "holtfs.shell.rust-l2");
+        assert_eq!(value["commands"].as_array().map(Vec::len), Some(19));
+        Ok(())
+    }
 
     fn memory_config(database_url: String) -> FfiConfig {
         FfiConfig::builder()

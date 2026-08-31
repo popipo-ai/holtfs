@@ -62,6 +62,8 @@ func main() {
 
 Every I/O method accepts a context. Cancellation returns the context cause only after the native future has settled. `Close` is concurrency-safe and idempotent. A Go finalizer is installed only as a best-effort leak safety net; callers must not rely on it for lifecycle completion.
 
+`holtfs.BuiltinCommandCatalog()` returns the canonical Rust L2 shell catalog without opening a client or touching a database or storage adapter. Use its `SurfaceID`, `SurfaceVersion`, and `Fingerprint` to cache or compare agent tool descriptions. The catalog reports statically registered commands; runtime backend support remains a separate capability check.
+
 ## Errors and storage
 
 Use `errors.As(err, &failure)` with `var failure *holtfs.FsError` to inspect `Code`, `Message`, `Hint`, `Path`, `Constraint`, and `Retryable`. Configuration debug formatting redacts database and S3 credentials.

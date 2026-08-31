@@ -14,6 +14,7 @@ use std::sync::Arc;
 use holtfs_sdk_ffi::{
     FfiConfig, FfiError, FfiJsonOutcome, FfiReadOutcome, FfiShellOutcome, FfiStringOutcome,
     FfiU64Outcome, FfiUndoOptions, FfiVoidOutcome, FfiWriteOptions, HoltFsBridge,
+    builtin_command_catalog_json as ffi_builtin_command_catalog_json,
 };
 use napi::{
     Status,
@@ -23,6 +24,12 @@ use napi_derive::napi;
 use serde::Deserialize;
 
 const ERROR_PREFIX: &str = "HOLTFS_STRUCTURED_ERROR:";
+
+/// Return the canonical Rust L2 command catalog without constructing a client.
+#[napi]
+pub fn builtin_command_catalog_json() -> Result<String> {
+    string_outcome(ffi_builtin_command_catalog_json())
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

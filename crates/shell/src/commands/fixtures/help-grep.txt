@@ -1,0 +1,23 @@
+grep [-rni] [--] pattern [path]
+
+find a non-empty literal byte substring in content
+category: search
+stdin: used when no path is supplied
+stdout: UTF-8 text
+mutation: never
+
+Options:
+  -r
+      accepted for Unix compatibility; workspace search is recursive
+  -n
+      include one-based line numbers
+  -i
+      compare ASCII letters without case
+
+Exit statuses:
+  0  success
+  1  no match; stderr remains empty
+
+Examples:
+  grep -rn -- draft /notes
+      recursively find draft with line numbers

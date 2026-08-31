@@ -24,7 +24,7 @@ async fn fixture(limits: Limits) -> (WorkspaceFs, Shell) {
     let filesystem = open_with_migration(config, Uuid::new_v4(), Actor::system())
         .await
         .expect("open shell fixture");
-    let shell = Shell::new(filesystem.clone());
+    let shell = Shell::new(filesystem.clone()).expect("built-in command catalog");
     (filesystem, shell)
 }
 
@@ -36,10 +36,48 @@ fn stderr_error(execution: &holtfs::ShellExecution) -> FsError {
     FsError::from_json_line(&execution.stderr).expect("structured stderr")
 }
 
+async fn assert_recursive_remove_option(shell: &Shell) {
+    assert_eq!(shell.exec("mkdir -p -- /discard/sub").await.status, 0);
+    assert_eq!(
+        shell.exec("echo gone > /discard/sub/file.txt").await.status,
+        0
+    );
+    assert_eq!(shell.exec("rm -r -- /discard").await.status, 0);
+    assert_eq!(
+        stderr_error(&shell.exec("stat -- /discard").await).code,
+        ErrorCode::NotFound
+    );
+}
+
 #[tokio::test]
 async fn registry_control_flow_and_parse_before_execute_are_enforced() {
     let (filesystem, shell) = fixture(Limits::default()).await;
-    assert_eq!(shell.commands().len(), 18);
+    assert_eq!(shell.commands().len(), 19);
+
+    let before_help = filesystem.log(None, 100).await.expect("op log before help");
+    let help = shell.exec("help --json").await;
+    assert_eq!(help.status, 0, "{}", help.stderr);
+    let catalog: serde_json::Value =
+        serde_json::from_slice(&help.stdout).expect("help catalog JSON");
+    assert_eq!(catalog["surface_id"], "holtfs.shell.rust-l2");
+    assert_eq!(
+        catalog["commands"]
+            .as_array()
+            .expect("catalog command array")
+            .len(),
+        19
+    );
+    let grep_help = shell.exec("help --json grep").await;
+    let grep: serde_json::Value =
+        serde_json::from_slice(&grep_help.stdout).expect("grep help JSON");
+    assert_eq!(grep["name"], "grep");
+    let catalog_grep = catalog["commands"]
+        .as_array()
+        .and_then(|commands| commands.iter().find(|command| command["name"] == "grep"))
+        .expect("grep descriptor in complete catalog");
+    assert_eq!(&grep, catalog_grep);
+    let after_help = filesystem.log(None, 100).await.expect("op log after help");
+    assert_eq!(before_help, after_help, "help must not append an operation");
 
     let execution = shell
         .exec("echo one | grep missing || echo fallback; echo final")
@@ -57,11 +95,7 @@ async fn registry_control_flow_and_parse_before_execute_are_enforced() {
     assert!(unknown.stdout.is_empty());
     let error = stderr_error(&unknown);
     assert_eq!(error.code, ErrorCode::Unsupported);
-    assert!(
-        error
-            .hint
-            .is_some_and(|hint| hint.contains("cat, cp, echo"))
-    );
+    assert!(error.hint.is_some_and(|hint| hint.contains("help --json")));
 
     let rejected = shell.exec("echo side-effect > /side.txt; echo $HOME").await;
     assert_eq!(stderr_error(&rejected).code, ErrorCode::UnsupportedSyntax);
@@ -106,6 +140,14 @@ async fn all_builtin_command_groups_execute_through_the_registry() {
         &shell.exec("wc -l -- /notes/a.txt").await.stdout[..],
         b"2 /notes/a.txt\n"
     );
+    assert_eq!(
+        &shell.exec("wc -c -- /notes/a.txt").await.stdout[..],
+        b"12 /notes/a.txt\n"
+    );
+    assert_eq!(
+        &shell.exec("wc -w -- /notes/a.txt").await.stdout[..],
+        b"2 /notes/a.txt\n"
+    );
 
     let grep = shell.exec("grep -rni GAMMA /notes").await;
     assert_eq!(grep.status, 0, "{}", grep.stderr);
@@ -147,6 +189,8 @@ async fn all_builtin_command_groups_execute_through_the_registry() {
         &shell.exec("cat -- /notes/moved.txt").await.stdout[..],
         b"alpha\ngamma\n"
     );
+
+    assert_recursive_remove_option(&shell).await;
 
     assert_eq!(shell.exec("rm -- /notes/moved.txt").await.status, 0);
     let removed = shell.exec("cat -- /notes/moved.txt").await;
@@ -300,6 +344,7 @@ async fn every_builtin_has_a_structured_error_path() {
         ("head", ErrorCode::InvalidInput),
         ("tail", ErrorCode::InvalidInput),
         ("wc", ErrorCode::InvalidInput),
+        ("help missing-command", ErrorCode::Unsupported),
         // INV-3：退化参数在边界拒绝，不静默接受。
         ("head -n 0 -- /notes/a.txt", ErrorCode::InvalidInput),
         ("tail -n 0 -- /notes/a.txt", ErrorCode::InvalidInput),
@@ -314,6 +359,23 @@ async fn every_builtin_has_a_structured_error_path() {
         assert!(execution.stdout.is_empty(), "source: {source}");
         assert_eq!(stderr_error(&execution).code, expected, "source: {source}");
     }
+
+    for command in shell.commands() {
+        let source = format!("{command} --catalog-unknown-option");
+        let execution = shell.exec(&source).await;
+        assert!(execution.stdout.is_empty(), "source: {source}");
+        assert_eq!(
+            stderr_error(&execution).code,
+            ErrorCode::InvalidInput,
+            "every handler must reject an undeclared option: {source}"
+        );
+        let expected_constraint = format!("{command}_arguments");
+        assert_eq!(
+            stderr_error(&execution).constraint.as_deref(),
+            Some(expected_constraint.as_str()),
+            "undeclared-option constraint must identify its command: {source}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -322,7 +384,12 @@ async fn output_and_append_limits_fail_without_partial_file_writes() {
     let exact = shell.exec("echo 1234").await;
     assert_eq!(&exact.stdout[..], b"1234\n");
 
-    for source in ["echo 12345", "echo aa; echo bb", "echo 12345 > /too-big"] {
+    for source in [
+        "echo 12345",
+        "echo aa; echo bb",
+        "echo 12345 > /too-big",
+        "help --json grep",
+    ] {
         let execution = shell.exec(source).await;
         assert!(execution.stdout.is_empty(), "source: {source}");
         let error = stderr_error(&execution);

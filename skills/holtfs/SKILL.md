@@ -24,7 +24,7 @@ Both forms execute the same restricted operation set; neither can escape the wor
 
 ## Files in this skill
 
-- [commands.md](commands.md) — the 18 shell commands, flags, pipeline rules, rejected syntax
+- [commands.md](commands.md) — the generated Rust L2 command catalog, flags, pipeline rules, and rejected syntax
 - [errors.md](errors.md) — every error code and how to recover from it
 - [recipes.md](recipes.md) — copy-paste workflows: save context, produce artifacts, stage a reviewed change set, undo mistakes
 
@@ -34,3 +34,4 @@ Both forms execute the same restricted operation set; neither can escape the wor
 - Every write is audited; `log -- path` shows the operation history and `undo -- path <revision-id>` rolls a file back to an earlier revision.
 - Search prefers `grep`/`find` over reading whole directories: single-command `grep pattern /path` is pushed down to the database.
 - Limits exist (file size, result counts, output bytes). Hitting one returns `quota_exceeded` with the limit name in `constraint` — narrow your operation instead of retrying.
+- If the runtime surface may differ from this installed skill, run `help --json` and trust its `surface_id`, `surface_version`, `fingerprint`, grammar, and command descriptors over model memory.

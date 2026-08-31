@@ -39,7 +39,7 @@ use crate::{
 
 /// PostgreSQL `DbAdapter`。
 ///
-/// SQL 文本在 open 期由 [`PgSqlPlan::compile`] 一次性物化（managed 与 bound 共用一条
+/// SQL 文本在 open 期由 `PgSqlPlan::compile` 一次性物化（managed 与 bound 共用一条
 /// 投影代码路径）；热路径只取预编译字符串 + bind。layout 只经构造器进入，
 /// 不进 `DbAdapter` trait 方法（红线 8 object safety 不变量）。
 #[derive(Debug)]

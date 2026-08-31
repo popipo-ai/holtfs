@@ -17,6 +17,7 @@
     "dist",
     "holtfs-sdk-node.*.node",
     "README.md",
+    "THREAT_MODEL.md",
     "LICENSE-APACHE",
     "LICENSE-MIT"
   ],

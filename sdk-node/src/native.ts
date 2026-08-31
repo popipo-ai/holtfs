@@ -53,6 +53,7 @@ export interface NativeClient {
 
 interface NativeModule {
   readonly NativeClient: new (configJson: string, workspace: string, actor: string) => NativeClient;
+  readonly builtinCommandCatalogJson: () => string;
 }
 
 const bindingPath = path.join(__dirname, "..", "holtfs-sdk-node.linux-x64-gnu.node");
@@ -61,3 +62,7 @@ const bindingPath = path.join(__dirname, "..", "holtfs-sdk-node.linux-x64-gnu.no
 const nativeModule = require(bindingPath) as NativeModule;
 
 export const NativeClientConstructor = nativeModule.NativeClient;
+
+export function nativeBuiltinCommandCatalogJson(): string {
+  return nativeModule.builtinCommandCatalogJson();
+}

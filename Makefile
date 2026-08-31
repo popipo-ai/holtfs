@@ -30,9 +30,16 @@ build:
 
 check:
 	@cargo check --workspace --all-targets --all-features --locked
+	@$(MAKE) command-catalog-check
 
-test:
+test: command-catalog-check
 	@cargo nextest run --all-features --locked
+
+command-catalog-generate:
+	@cargo run -p holtfs-devtools --locked -- command-catalog generate
+
+command-catalog-check:
+	@cargo run -p holtfs-devtools --locked -- command-catalog check
 
 test-contract:
 	@cargo test -p holtfs --test contract_matrix --all-features --locked -- --ignored --nocapture
@@ -315,7 +322,8 @@ package-sdk-go: sdk-go-generate
 		mkdir -p "$$stage" "$$stage/internal/native/linux_amd64_glibc" \
 			"$$stage/sdk-contract"; \
 		tar -C sdk-golang --exclude='./internal/native' -cf - . | tar -C "$$stage" -xf -; \
-		cp sdk-contract/fixture-v1.json sdk-contract/README.md "$$stage/sdk-contract/"; \
+		cp sdk-contract/fixture-v1.json sdk-contract/command-catalog-v1.json \
+			sdk-contract/README.md "$$stage/sdk-contract/"; \
 		cp LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md "$$stage/"; \
 		cp "$(SDK_GO_RELEASE_LIBRARY)" \
 			"$$stage/internal/native/linux_amd64_glibc/libholtfs_sdk_ffi.a"; \
@@ -529,4 +537,4 @@ test-package-sdk: package-sdk
 		 /tmp/venv/bin/pip install --no-index --find-links=/packages holtfs==$(SDK_VERSION) >/dev/null && \
 		 /tmp/venv/bin/python /package_smoke.py'
 
-.PHONY: build check test test-contract example-legacy-adoption fmt fmt-check clippy clippy-strict doc audit deny typos error-redaction-lint run changelog prepare-release release sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev test-sdk-go test-sdk-go-musl test-sdk-go-contract sdk-node-install sdk-node-build test-sdk-node sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk sdk-version-check sdk-package-reset package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk sdk-artifact-audit test-package-sdk
+.PHONY: build check test test-contract command-catalog-generate command-catalog-check example-legacy-adoption fmt fmt-check clippy clippy-strict doc audit deny typos error-redaction-lint run changelog prepare-release release sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev test-sdk-go test-sdk-go-musl test-sdk-go-contract sdk-node-install sdk-node-build test-sdk-node sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk sdk-version-check sdk-package-reset package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk sdk-artifact-audit test-package-sdk

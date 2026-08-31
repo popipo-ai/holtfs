@@ -570,6 +570,12 @@ uint64_t uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_undo_to(uint64_t ptr, uint
 uint64_t uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_write(uint64_t ptr, uint64_t operation_id, RustBuffer path, RustBuffer content, RustBuffer options
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_FN_FUNC_BUILTIN_COMMAND_CATALOG_JSON
+#define UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_FN_FUNC_BUILTIN_COMMAND_CATALOG_JSON
+RustBuffer uniffi_holtfs_sdk_ffi_fn_func_builtin_command_catalog_json(RustCallStatus *out_status
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_FFI_HOLTFS_SDK_FFI_RUSTBUFFER_ALLOC
 #define UNIFFI_FFIDEF_FFI_HOLTFS_SDK_FFI_RUSTBUFFER_ALLOC
 RustBuffer ffi_holtfs_sdk_ffi_rustbuffer_alloc(uint64_t size, RustCallStatus *out_status
@@ -828,6 +834,12 @@ void ffi_holtfs_sdk_ffi_rust_future_free_void(uint64_t handle
 #ifndef UNIFFI_FFIDEF_FFI_HOLTFS_SDK_FFI_RUST_FUTURE_COMPLETE_VOID
 #define UNIFFI_FFIDEF_FFI_HOLTFS_SDK_FFI_RUST_FUTURE_COMPLETE_VOID
 void ffi_holtfs_sdk_ffi_rust_future_complete_void(uint64_t handle, RustCallStatus *out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_CHECKSUM_FUNC_BUILTIN_COMMAND_CATALOG_JSON
+#define UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_CHECKSUM_FUNC_BUILTIN_COMMAND_CATALOG_JSON
+uint16_t uniffi_holtfs_sdk_ffi_checksum_func_builtin_command_catalog_json(void
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_HOLTFS_SDK_FFI_CHECKSUM_METHOD_HOLTFSBRIDGE_ABANDON_OPERATION

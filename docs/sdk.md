@@ -124,6 +124,13 @@ staging session；业务事务成功后 commit，失败时 abort，残留对象�
 
 Rust↔just-bash golden alignment is deferred to appendix A (v1.1). Do not assume identical output.
 
+Rust 的 `builtin_command_catalog()` / `builtin_command_catalog_json()`、Go 的
+`BuiltinCommandCatalog()`、Node 的 `builtinCommandCatalog()` 与 Python 的
+`builtin_command_catalog()` 都可在不打开 workspace、DB 或 storage adapter 的情况下返回同一份
+canonical Rust L2 目录。`surface_id`、`surface_version` 与 SHA-256 fingerprint 可用于 agent 工具描述的
+缓存和一致性检查。该目录只证明命令已静态注册；例如 `url` 是否可执行仍取决于当前 storage 的
+`presign_get` 动态能力。Node 的目录只描述 `Client.exec`，不描述 `createRestrictedBash`。
+
 ## Browser upload、adopt 与 GC
 
 Browser upload 只适用于支持 presign PUT 的 S3-compatible backend：声明 hash、size、mime 申请

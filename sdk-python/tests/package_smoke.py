@@ -5,10 +5,25 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from holtfs import Client, Config, DatabaseConfig, HoltFsError, MemoryStorage
+from holtfs import (
+    Client,
+    Config,
+    DatabaseConfig,
+    HoltFsError,
+    MemoryStorage,
+    builtin_command_catalog,
+)
 
 
 async def main() -> None:
+    catalog = builtin_command_catalog()
+    if catalog["surface_id"] != "holtfs.shell.rust-l2":
+        raise AssertionError("installed wheel returned the wrong command surface")
+    if not catalog["fingerprint"].startswith("sha256:"):
+        raise AssertionError("installed wheel returned an invalid catalog fingerprint")
+    if not any(command["name"] == "help" for command in catalog["commands"]):
+        raise AssertionError("installed wheel omitted the help command")
+
     with tempfile.TemporaryDirectory(prefix="holtfs-python-package-") as directory:
         database = Path(directory, "holtfs.db").as_posix()
         client = await Client.open(

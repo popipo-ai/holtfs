@@ -85,8 +85,11 @@ All commands are resolved through `CommandRegistry`; HoltFS never looks at the h
 - Read/filter: `cat`, `head`, `tail`, `wc`, `url`
 - Mutate: `echo`, `mkdir`, `mv`, `cp`, `rm`, `restore`
 - History: `log`, `undo`
+- Discovery: `help`
 
 The grammar supports quoting, escaping, `;`, `&&`, `||`, `|`, and `echo`-only `>`/`>>`. It deliberately rejects command/parameter expansion, assignments, background jobs, compound syntax, arbitrary redirects, and every external command. Writes remain whole-file operations, `>>` is a checked read-concatenate-write, and `rm` is always a soft delete.
+
+Use `help` for a human-readable summary or `help --json` for the canonical, versioned command catalog. Rust, Go, Node.js, and Python also expose the same catalog without opening a workspace. The catalog describes the static Rust L2 command surface; a registered command such as `url` can still return `unsupported` when the selected storage backend lacks its required dynamic capability.
 
 `grep` matching is a substring match over whole-file content (no regex, no `LIKE` wildcards, so no ReDoS or escaping surprises), case-sensitive by default. `-i` folds case through the database's `LOWER()` on both sides: ASCII folding is byte-identical on PostgreSQL and SQLite, but Unicode case folding is **not** part of the contract — the database candidate gate folds ASCII only, while the per-line filter applies Unicode-aware folding, so a cross-case non-ASCII match surfaces only in files that also contain an ASCII-equivalent match of the pattern. Matching is line-oriented, so patterns containing control characters are rejected outright rather than silently never matching. Whether a hit carries a path prefix is decided by the target, not by a flag: a directory target always emits `path:…` so multi-file hits stay attributable, a single-file target emits bare lines, and `-r` is accepted for GNU familiarity without changing either (search is always subtree-wide).
 

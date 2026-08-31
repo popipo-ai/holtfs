@@ -161,7 +161,10 @@ async fn shared_sdk_facade_contract() {
     // 0013 parity：savepoint → 写批 → undo_to → 报告形状四端一致。
     assert_savepoint_undo_contract(&filesystem, &fixture).await;
 
-    let execution = Shell::new(filesystem).exec(&fixture.shell_source).await;
+    let execution = Shell::new(filesystem)
+        .expect("built-in command catalog")
+        .exec(&fixture.shell_source)
+        .await;
     assert_eq!(execution.status, 0, "{}", execution.stderr);
     assert_eq!(&execution.stdout[..], fixture.content_bytes);
     assert!(execution.stderr.is_empty());

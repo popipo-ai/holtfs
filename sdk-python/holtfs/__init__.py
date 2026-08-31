@@ -1,5 +1,6 @@
 """HoltFS async Python SDK."""
 
+from .catalog import builtin_command_catalog
 from .client import Client, StagingSession
 from .config import (
     Config,
@@ -13,6 +14,7 @@ from .config import (
 from .errors import ClientClosedError, HoltFsError
 from .types import (
     DeclareAdopt,
+    CommandCatalog,
     FileContent,
     GcOptions,
     ShellResult,
@@ -25,6 +27,7 @@ from .types import (
 __all__ = [
     "Client",
     "ClientClosedError",
+    "CommandCatalog",
     "Config",
     "DatabaseConfig",
     "DeclareAdopt",
@@ -42,4 +45,5 @@ __all__ = [
     "UploadOptions",
     "VerifyAdopt",
     "WriteOptions",
+    "builtin_command_catalog",
 ]

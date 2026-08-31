@@ -375,6 +375,15 @@ func uniffiCheckChecksums() {
 	}
 	{
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_holtfs_sdk_ffi_checksum_func_builtin_command_catalog_json()
+		})
+		if checksum != 12234 {
+			// If this happens try cleaning and rebuilding your project
+			panic("holtfs_sdk_ffi: uniffi_holtfs_sdk_ffi_checksum_func_builtin_command_catalog_json: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_abandon_operation()
 		})
 		if checksum != 7986 {
@@ -3115,4 +3124,13 @@ func bindings_uniffiFreeGorutine(data C.uint64_t) {
 
 	guard := handle.Value().(chan struct{})
 	guard <- struct{}{}
+}
+
+// Return the canonical Rust L2 command catalog without opening a workspace.
+func BuiltinCommandCatalogJson() FfiStringOutcome {
+	return FfiConverterFfiStringOutcomeINSTANCE.Lift(rustCall(func(_uniffiStatus *C.RustCallStatus) RustBufferI {
+		return GoRustBuffer{
+			inner: C.uniffi_holtfs_sdk_ffi_fn_func_builtin_command_catalog_json(_uniffiStatus),
+		}
+	}))
 }

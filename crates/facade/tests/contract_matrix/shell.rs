@@ -121,6 +121,24 @@ pub(crate) async fn shell_capability_and_control_contract(
     storage: &dyn StorageAdapter,
     label: &str,
 ) -> Result<()> {
+    let help = shell_success(shell, "help --json", label).await?;
+    let catalog: serde_json::Value = serde_json::from_slice(&help)
+        .with_context(|| format!("{label}: help did not return catalog JSON"))?;
+    ensure!(
+        catalog["surface_id"] == "holtfs.shell.rust-l2"
+            && catalog["commands"]
+                .as_array()
+                .is_some_and(|commands| commands.len() == 19),
+        "{label}: help catalog described the wrong surface"
+    );
+    let grep_help = shell_success(shell, "help --json grep", label).await?;
+    let grep: serde_json::Value = serde_json::from_slice(&grep_help)
+        .with_context(|| format!("{label}: command help did not return JSON"))?;
+    ensure!(
+        grep["name"] == "grep",
+        "{label}: command help selected the wrong descriptor"
+    );
+
     shell_success(
         shell,
         "echo 0123456789012345678901234567890123456789 > /shell/external.txt",
@@ -166,8 +184,8 @@ pub(crate) async fn shell_contract(
         Actor::agent("matrix-shell", label)?,
         RuntimeOptions::new(32, Limits::default())?,
     )?;
-    let shell = Shell::new(fs.clone());
-    ensure!(shell.commands().len() == 18, "{label}: incomplete registry");
+    let shell = Shell::new(fs.clone())?;
+    ensure!(shell.commands().len() == 19, "{label}: incomplete registry");
     let initial_revision = shell_read_contract(&shell, &fs, label).await?;
     shell_write_history_contract(&shell, initial_revision, label).await?;
     shell_capability_and_control_contract(&shell, &*storage, label).await

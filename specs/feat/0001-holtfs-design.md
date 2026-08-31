@@ -50,7 +50,7 @@ HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定**�
 
 **v1 边界**：
 - IN：文件树 + revision 版本链、DB/存储多后端 adapter、三层 API（op/语义/shell，shell 含命令注册表）、op log + 幂等键 + CAS + 软删除 + staging 提交、单节点 undo、schema 契约与迁移分层、迁移 CLI、doctor、人用交互 shell、Rust/Node/Python/Go 四 SDK
-- OUT：通用 DB 表挂载（TigerFS 领域）、FUSE、MCP server、多 agent 框架适配（首个宿主先行）、HTTP server（留 v2 评估）、审批 webhook/独立事件接口（审批流由宿主经 staging + 轮询自实现）、savepoint/会话级 undo（v1.1）、SKILL.md（v1.1，见附录 A）、安全策略体系（v1.1，见附录 A）、绑定宿主既有表的 `bound` 物理布局（v1.2，见 [ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)）
+- OUT：通用 DB 表挂载（TigerFS 领域）、FUSE、MCP server、多 agent 框架适配（首个宿主先行）、HTTP server（留 v2 评估）、审批 webhook/独立事件接口（审批流由宿主经 staging + 轮询自实现）、savepoint/会话级 undo（v1.1）、安全策略体系（v1.1，见附录 A）、绑定宿主既有表的 `bound` 物理布局（v1.2，见 [ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)）
 
 **写保护双模式（repo 级立场）**：HoltFS 并立支持两种写保护模式，地位相等、实现完整、互不排他——**staging（事前评审）**：改动提交前不可见，适用于评审流与沙箱回写；**undo（事后回滚）**：已生效改动可补偿倒回（v1 单节点、v1.1 起会话级 savepoint），适用于直写流与 shell 直通。宿主按产品形态单用、混用或叠加，HoltFS 不设偏好。
 
@@ -432,14 +432,15 @@ impl StagingSession {
 
 ### L2 shell（`holtfs-shell`，「抽象命令层」本体）
 
-- **命令注册表（day 1 内建）**：所有内置命令经由统一的 `CommandRegistry` 注册与分发，不硬编码 switch——registry 抽象从第一天就是架构的一部分；`register_command(name, impl)` 自定义注册接口预留（v1.1 开放给 host，例如宿主 agent 注册领域命令映射自家工具）。
-- 命令子集：`ls cat stat tree find grep echo(> >>) mv rm mkdir cp url log undo restore head tail wc`；flags 取常用子集（`ls -l/-R`、`grep -r/-n/-i`、`find -name/-type`）。
+- **命令注册表（day 1 内建）**：所有内置命令经由统一的 `CommandRegistry` 注册与分发，不硬编码 switch。每个 handler 与其 `CommandSpec` 原子注册，命令名只来自 spec，重复名或无效 spec 在构造期 fail early；当前不开放运行时自定义注册。未来若向可信进程内代码开放扩展，也必须保持 handler + spec 原子注册，禁止从 workspace、prompt 或配置加载命令。
+- 命令子集：`ls cat stat tree find grep echo(> >>) mv rm mkdir cp url log undo restore head tail wc help`；flags 取常用子集（`ls -l/-R`、`grep -r/-n/-i`、`find -name/-type`）。
+- **命令发现契约**：`help` / `help --json` 与 Rust、Go、Node、Python 的静态 API 暴露同一份 canonical、版本化、带 fingerprint 的 Rust L2 catalog；查询不打开 workspace，不访问 DB/storage。catalog 表示静态注册，当前 backend/layout 能否满足 `runtime_requirements` 仍由独立的动态 capability 契约决定，详见 [`0021-agent-command-discovery-design`](./0021-agent-command-discovery-design.md)。
 - **语义与 Unix 对齐但受限**：写只经 `>`（整体覆写）/`>>`（append，inline 限定）；无部分写；`rm` 即软删除。
 - 管道：内存流式连接；**下推规则**：`grep pattern path` 单命令整条下推为 SQL；含管道的序列第一段下推、后续内存处理。
 - 输出：与 coreutils 对齐（`ls -l` 列格式、`grep -n` 前缀）；**stderr 通道输出单行 JSON 结构化错误**（`{"code":"not_found","hint":"...","path":"..."}`），agent 可机器解析自纠正——TigerFS 的错误只到 errno，这是差异化要点。
 - **有界结果必须显式失败**：`find` / `grep` 超过配置上限时返回 `quota_exceeded` 结构化错误，**不返回截断结果**。一个可机器解析的通道，其价值建立在「解析结果为真」之上；静默截断会让 agent 从一次成功响应里得出「匹配就这些」的假结论。契约与决策见 [`0009-agent-output-integrity-design`](./0009-agent-output-integrity-design.md)（§4.2 INV-2、D1），同族的元数据完整性（INV-1）与退化参数拒绝（INV-3）同处该 spec。
 - 解析器**复用 `brush-parser`**（MIT）只做解析、自研受限执行器（对不支持的 AST 节点显式拒绝并产出结构化错误），不再自研词法——[ADR-0004](../../docs/adr/0004-shell-layer-reuse-strategy.md)（`Accepted`）。Node 侧以 just-bash `IFileSystem` 为主要集成面，并另提供 `Client.exec()` 经 FFI 调用同一套 Rust L2（跨 SDK parity）；两套 shell 行为允许漂移，golden 对齐 defer 到附录 A。
-- **SKILL.md** 延后至 v1.1（见附录 A）；v1 期 agent 集成方自行编写 prompt 约定。
+- **Agent skill 契约已交付**：`skills/holtfs/` 提供 surface 选择、结构化错误与生命周期 recipes；其中命令参考由 canonical catalog 生成并受 CI exactness 门禁保护，避免 prompt 与实现漂移。
 
 三层 API 在 Rust/Node/Python/Go 四个 SDK 中全部暴露（shell 以 `fs.shell.exec("ls -la /notes")` 形式；Node 侧仍按上条实现 `IFileSystem`）。
 
@@ -449,7 +450,7 @@ impl StagingSession {
 - **语义工具映射**：将 L1 命令映射为宿主 agent 的一组结构化工具（list/read/write/edit/grep…），适合对 agent 自由度收紧的场景
 - **shell 直通**：注册单个 shell 工具传入 shell 字符串（`workspace_shell("ls -la /notes")`），适合追求组合表达力的场景
 
-宿主的 actor/session/turn 身份通过 `OpCtx` 传入 op log。本项目只保证 Rust crate 的 API 稳定；agent 面向的 prompt 约定在 v1.1 以 SKILL.md 解决（附录 A）。
+宿主的 actor/session/turn 身份通过 `OpCtx` 传入 op log。agent 面向契约由 `skills/holtfs/` 提供；Rust L2 命令应在运行时通过 catalog 自发现，而不是依赖模型记忆或宿主复制一份静态命令表。
 
 ## 10. CLI、配置与 DX
 
@@ -483,7 +484,7 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 | P2 ✅ | schema v2 + staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + facade/config + CLI migrate/doctor/demo | 可运维的 Rust API + 单二进制基础 |
 | P3 ✅ | shell L2（含命令注册表）+ 错误 JSON + `holtfs sh` + shell demo 场景 | shell 可用 |
 | P4 ✅ | sdk-node + sdk-python + **sdk-golang（§4.1：先竖切 gate，再扩全 API）** + 可验证发布制品 + SDK/安全文档；实施/验证 SSOT 为 0007/0008 | OSS 首发 |
-| P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
+| P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、~~SKILL.md~~ ✅、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
 | P6 | `DbLayout`（managed/bound，ADR-0011 + 0014）✅、原生 OSS adapter 与 typed object locator、integration APIs（ID 反查/历史与递归分页/mutation receipt/结构 op CAS 前置/staging session view） | v1.2 |
 
 ## 13. 验证方式
@@ -517,9 +518,9 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 - ~~文件名 flag 注入防护~~（已落地：shell 层对文件参数统一 `--` 分隔；文件名本身的控制字符注入由 [`0009`](./0009-agent-output-integrity-design.md) INV-1 提前到 v1 解决，理由见该 spec D6）
 - ~~ReDoS 防护~~（不适用：grep 是子串匹配语义，无正则）
 
-**skill 文件**（TigerFS skills/ 模式）
-- skills/holtfs/ 模块化布局：SKILL.md（入口+决策表）/ commands.md（shell 子集参考）/ errors.md（错误 JSON schema+自纠正提示）/ recipes.md（场景食谱：存上下文、产出 artifact、staging 提交、undo）
-- frontmatter（name/description）供 agent 自动发现
+**skill 文件（已交付）**
+- `skills/holtfs/` 模块化布局：`SKILL.md`（入口+决策表）/ `commands.md`（由 command catalog 生成的 shell 参考）/ `errors.md`（错误 JSON schema+自纠正提示）/ `recipes.md`（场景食谱：存上下文、产出 artifact、staging 提交、undo）
+- frontmatter（name/description）供 agent 自动发现；catalog fingerprint 与 CI exactness check 约束实现、SDK 和命令文档一致
 
 **L1 读 API 细化**（just-bash fs/interface.ts 模式）
 - `read_text(path) -> String`（校验 UTF-8）/ `read_bytes(path) -> Bytes` 类型层分离，消灭「二进制当文本」bug 类

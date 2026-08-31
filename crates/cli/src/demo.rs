@@ -72,6 +72,7 @@ pub async fn run() -> Result<CommandResult, FsError> {
     filesystem.undo(&final_path, initial_revision).await?;
     let final_content = filesystem.read(&final_path).await?;
     let shell_execution = Shell::new(filesystem)
+        .map_err(FsError::from)?
         .exec("echo shell-ready > /demo/shell.txt; cat -- /demo/shell.txt | grep ready")
         .await;
     if shell_execution.status != 0 {

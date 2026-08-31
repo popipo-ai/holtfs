@@ -30,6 +30,7 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifi
 COPY --from=builder /out/tmp /tmp
 COPY --from=builder /out/holtfs-sdk-go.test /holtfs-sdk-go.test
 COPY sdk-contract/fixture-v1.json /sdk-contract/fixture-v1.json
+COPY sdk-contract/command-catalog-v1.json /sdk-contract/command-catalog-v1.json
 
 ENTRYPOINT ["/holtfs-sdk-go.test", "-test.run", "TestVerticalFacade|TestStructuredErrorAndLifecycle|TestConcurrentCloseIsIdempotent", "-test.v"]
 
@@ -58,7 +59,8 @@ RUN package_root="$(mktemp -d)" && \
     tar -C sdk-golang --exclude='./internal/native/linux_amd64_glibc' -cf - . | \
       tar -C "$stage" -xf - && \
     mkdir -p "$stage/sdk-contract" && \
-    cp sdk-contract/fixture-v1.json sdk-contract/README.md "$stage/sdk-contract/" && \
+    cp sdk-contract/fixture-v1.json sdk-contract/command-catalog-v1.json \
+      sdk-contract/README.md "$stage/sdk-contract/" && \
     cp LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md "$stage/" && \
     tar -C "$package_root" -czf \
       /out/holtfs-sdk-go-0.1.0-linux-amd64-musl.tar.gz \

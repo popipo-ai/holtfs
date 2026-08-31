@@ -1,0 +1,54 @@
+HoltFS restricted shell (holtfs.shell.rust-l2, surface 1.0)
+Usage: help [--json] [command]
+
+Browse:
+  ls [-lR] [--] [path]
+      list directory children in stable lexical order
+  stat -- path
+      print stable metadata for one node
+  tree [--] [path]
+      render an indented subtree
+
+Read:
+  cat [--] [path...]
+      concatenate file bytes or pipeline input
+  head [-n N] [--] [path]
+      return the first lines of a file or pipeline input
+  tail [-n N] [--] [path]
+      return the last lines of a file or pipeline input
+  url [--ttl SEC] -- path
+      create a presigned download URL for externally stored content
+  wc [-c|-l|-w] [--] [path]
+      count bytes, lines, or ASCII-delimited words
+
+Search:
+  find [path] [-name GLOB] [-type f|d]
+      find descendants by basename glob and node kind
+  grep [-rni] [--] pattern [path]
+      find a non-empty literal byte substring in content
+
+Write:
+  cp -- source destination
+      copy one complete file into a new revision
+  echo [--] [text...]
+      print text; an allowed redirect overwrites or appends a whole file
+  mkdir [-p] -- path...
+      create one or more directories
+  mv -- source destination
+      move or rename one node while preserving identity
+  restore -- path...
+      restore nodes from their soft-delete batch
+  rm [-r] -- path...
+      soft-delete files or directory subtrees
+
+History:
+  log [--last N] [--] [path]
+      print newest-first append-only operation history
+  undo -- path revision-id
+      append a revision that restores earlier immutable content
+
+Discovery:
+  help [--json] [command]
+      describe the registered Rust L2 command surface
+
+Use `help <command>` for details or `help --json` for the stable machine contract.

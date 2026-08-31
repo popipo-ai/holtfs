@@ -4,7 +4,8 @@ use bytes::{Bytes, BytesMut};
 use holtfs_core::{ErrorCode, FsError, WorkspaceFs, WriteOpts};
 
 use crate::{
-    ConditionalPipeline, Invocation, OutputMode, OutputRedirect, Pipeline, Program,
+    CatalogError, CommandCatalog, ConditionalPipeline, Invocation, OutputMode, OutputRedirect,
+    Pipeline, Program,
     output::{BoundedOutput, ensure_within_limit, output_quota_error},
     parse,
     registry::{CommandContext, CommandRegistry},
@@ -50,18 +51,23 @@ pub struct Shell {
 
 impl Shell {
     /// Bind the complete built-in registry to a workspace.
-    #[must_use]
-    pub fn new(filesystem: WorkspaceFs) -> Self {
-        Self {
+    pub fn new(filesystem: WorkspaceFs) -> Result<Self, CatalogError> {
+        Ok(Self {
             filesystem,
-            registry: CommandRegistry::builtins(),
-        }
+            registry: CommandRegistry::builtins()?,
+        })
     }
 
     /// Return all available command names in stable lexical order.
     #[must_use]
     pub fn commands(&self) -> Vec<&'static str> {
         self.registry.commands()
+    }
+
+    /// Return the validated static command catalog for this shell instance.
+    #[must_use]
+    pub const fn command_catalog(&self) -> &CommandCatalog {
+        self.registry.catalog()
     }
 
     /// Parse and execute a complete source without exposing parser or backend internals.
@@ -130,6 +136,7 @@ impl Shell {
                     command_name,
                     CommandContext {
                         fs: &self.filesystem,
+                        catalog: self.registry.catalog(),
                         args: invocation.argv.get(1..).unwrap_or_default(),
                         stdin: stdin.as_ref(),
                         output_limit: limit,

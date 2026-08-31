@@ -52,11 +52,11 @@ All I/O is asynchronous. Pass an `AbortSignal` as the final method argument when
 
 ## Shell surfaces
 
-`Client.exec(source)` runs the **Rust** restricted shell over the Node-API addon (same L2 as Go/Python; used by shared parity fixtures).
+`Client.exec(source)` runs the **Rust** restricted shell over the Node-API addon (same L2 as Go/Python; used by shared parity fixtures). `builtinCommandCatalog()` returns that Rust L2 surface's canonical catalog without opening a client or touching an adapter.
 
 `HoltFsFileSystem` + `createRestrictedBash` is the **primary Node shell UX**: just-bash drives the session, HoltFS is the async whole-file backend. JavaScript, Python, and network commands are disabled. Path traversal above the workspace root and NUL bytes are **rejected** (`invalid_path`), not clamped. File descriptors, random/partial writes, permissions, links, and timestamps return stable `ENOSYS`.
 
-The two surfaces are different implementations; do not assume identical output. Golden Rust↔just-bash alignment is deferred.
+The two surfaces are different implementations; do not assume identical output. In particular, `builtinCommandCatalog()` describes `Client.exec()` only and must not be used as a just-bash capability claim. Golden Rust↔just-bash alignment is deferred.
 
 Memory storage is for tests. Local storage should use a dedicated root. S3-compatible credentials should be restricted to one bucket prefix; the database runtime role should have no permissions outside the HoltFS-owned schema.
 

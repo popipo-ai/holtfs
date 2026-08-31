@@ -1,4 +1,5 @@
 export { Client, StagingSession } from "./client.js";
+export { builtinCommandCatalog } from "./catalog.js";
 export type { Config, DatabaseConfig, Limits, StorageConfig } from "./config.js";
 export { ClientClosedError, HoltFsError } from "./errors.js";
 export type { FsErrorFields } from "./errors.js";
@@ -43,4 +44,12 @@ export type {
   UploadOptions,
   UploadTicket,
   WriteOptions,
+  CommandCatalog,
+  CommandExample,
+  CommandOption,
+  CommandSpec,
+  ExitStatusSpec,
+  MutationSpec,
+  RedirectionSpec,
+  ShellGrammar,
 } from "./types.js";

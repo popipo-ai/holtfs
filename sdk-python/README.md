@@ -41,6 +41,8 @@ asyncio.run(main())
 
 Task cancellation waits for the Rust future to settle before propagating `CancelledError`. `close()` is idempotent and safe under concurrent callers. Catch `HoltFsError` to inspect the stable `code`, `message`, `hint`, `path`, `constraint`, and `retryable` fields.
 
+`builtin_command_catalog()` returns the canonical Rust L2 shell catalog without opening a client or touching a database or storage adapter. Its surface identity and fingerprint are stable discovery keys; the listed commands are statically registered, while current backend support remains dynamic.
+
 Memory storage is intended for tests. Local storage requires a dedicated root. S3-compatible credentials should be limited to one bucket prefix; the database runtime role should have no permissions outside the HoltFS-owned schema.
 
 See the repository [SDK and release guide](https://github.com/popipo-ai/holtfs/blob/main/docs/sdk.md) for transaction limits, migration roles,

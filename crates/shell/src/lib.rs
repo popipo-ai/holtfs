@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod catalog;
 mod commands;
 mod executor;
 mod output;
@@ -13,6 +14,11 @@ mod parser;
 mod registry;
 mod syntax;
 
+pub use catalog::{
+    CatalogError, CommandCatalog, CommandCategory, CommandSpec, ExampleSpec, ExitStatusSpec,
+    MutationBehavior, MutationSpec, OptionSpec, OutputKind, RedirectionSpec, ShellGrammarSpec,
+    StdinBehavior, builtin_command_catalog, builtin_command_catalog_json,
+};
 pub use executor::{Shell, ShellExecution};
 pub use parser::parse;
 pub use registry::CommandRegistry;

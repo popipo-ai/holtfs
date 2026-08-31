@@ -4,10 +4,104 @@ use async_trait::async_trait;
 use chrono::SecondsFormat;
 use holtfs_core::{FsError, NodeEntry, NodeKind, WorkspacePath};
 
-use super::args::{argument_error, one_path, unknown_option};
+use super::{
+    SUCCESS,
+    args::{argument_error, one_path, unknown_option},
+};
 use crate::{
+    CommandCategory, CommandSpec, ExampleSpec, MutationSpec, OptionSpec, OutputKind, StdinBehavior,
     output::BoundedOutput,
     registry::{CommandContext, CommandHandler, CommandOutput},
+};
+
+const LS_SPEC: CommandSpec = CommandSpec {
+    name: "ls",
+    usage: "ls [-lR] [--] [path]",
+    summary: "list directory children in stable lexical order",
+    category: CommandCategory::Browse,
+    stdin: StdinBehavior::Ignored,
+    stdout: OutputKind::Utf8Text,
+    mutation: MutationSpec::NEVER,
+    options: &[
+        OptionSpec {
+            forms: &["-l"],
+            value_name: None,
+            description: "print type, size, modification time, and path",
+        },
+        OptionSpec {
+            forms: &["-R"],
+            value_name: None,
+            description: "list descendants recursively",
+        },
+    ],
+    statuses: &[SUCCESS],
+    runtime_requirements: &[],
+    examples: &[ExampleSpec {
+        source: "ls -l -- /notes",
+        description: "list one directory with metadata",
+    }],
+};
+
+const TREE_SPEC: CommandSpec = CommandSpec {
+    name: "tree",
+    usage: "tree [--] [path]",
+    summary: "render an indented subtree",
+    category: CommandCategory::Browse,
+    stdin: StdinBehavior::Ignored,
+    stdout: OutputKind::Utf8Text,
+    mutation: MutationSpec::NEVER,
+    options: &[],
+    statuses: &[SUCCESS],
+    runtime_requirements: &[],
+    examples: &[ExampleSpec {
+        source: "tree -- /notes",
+        description: "show the notes subtree",
+    }],
+};
+
+const STAT_SPEC: CommandSpec = CommandSpec {
+    name: "stat",
+    usage: "stat -- path",
+    summary: "print stable metadata for one node",
+    category: CommandCategory::Browse,
+    stdin: StdinBehavior::Ignored,
+    stdout: OutputKind::Utf8Text,
+    mutation: MutationSpec::NEVER,
+    options: &[],
+    statuses: &[SUCCESS],
+    runtime_requirements: &[],
+    examples: &[ExampleSpec {
+        source: "stat -- /notes/a.md",
+        description: "inspect one file without reading its content",
+    }],
+};
+
+const FIND_SPEC: CommandSpec = CommandSpec {
+    name: "find",
+    usage: "find [path] [-name GLOB] [-type f|d]",
+    summary: "find descendants by basename glob and node kind",
+    category: CommandCategory::Search,
+    stdin: StdinBehavior::Ignored,
+    stdout: OutputKind::Utf8Text,
+    mutation: MutationSpec::NEVER,
+    options: &[
+        OptionSpec {
+            forms: &["-name"],
+            value_name: Some("GLOB"),
+            description: "case-sensitive basename glob using * and ?",
+        },
+        OptionSpec {
+            forms: &["-type"],
+            value_name: Some("f|d"),
+            description: "restrict results to files or directories",
+        },
+    ],
+    statuses: &[SUCCESS],
+    runtime_requirements: &[],
+    examples: &[ExampleSpec {
+        source: "find /notes -name '*.md' -type f",
+        description: "find Markdown files under notes",
+    }],
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -15,6 +109,10 @@ pub(super) struct List;
 
 #[async_trait]
 impl CommandHandler for List {
+    fn spec(&self) -> &'static CommandSpec {
+        &LS_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let options = ListOptions::parse(context.args)?;
         let mut entries = if options.recursive {
@@ -108,6 +206,10 @@ pub(super) struct Tree;
 
 #[async_trait]
 impl CommandHandler for Tree {
+    fn spec(&self) -> &'static CommandSpec {
+        &TREE_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let path = optional_path("tree", context.args)?;
         let mut entries = context.fs.find(&path, "*").await?;
@@ -144,6 +246,10 @@ pub(super) struct Stat;
 
 #[async_trait]
 impl CommandHandler for Stat {
+    fn spec(&self) -> &'static CommandSpec {
+        &STAT_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let path = one_path("stat", context.args)?;
         let stat = context.fs.stat(&path).await?;
@@ -176,6 +282,10 @@ pub(super) struct Find;
 
 #[async_trait]
 impl CommandHandler for Find {
+    fn spec(&self) -> &'static CommandSpec {
+        &FIND_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let options = FindOptions::parse(context.args)?;
         let mut entries = context.fs.find(&options.path, &options.name).await?;

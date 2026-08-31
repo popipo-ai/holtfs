@@ -9,7 +9,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use holtfs_core::{ErrorCode, FsError, WorkspaceFs};
 
-use crate::commands;
+use crate::{
+    CommandCatalog, CommandSpec,
+    catalog::{CatalogError, validate_command},
+    commands,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommandOutput {
@@ -34,6 +38,7 @@ impl CommandOutput {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CommandContext<'a> {
     pub(crate) fs: &'a WorkspaceFs,
+    pub(crate) catalog: &'a CommandCatalog,
     pub(crate) args: &'a [String],
     pub(crate) stdin: Option<&'a Bytes>,
     pub(crate) output_limit: u64,
@@ -41,6 +46,8 @@ pub(crate) struct CommandContext<'a> {
 
 #[async_trait]
 pub(crate) trait CommandHandler: Send + Sync {
+    fn spec(&self) -> &'static CommandSpec;
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError>;
 }
 
@@ -48,6 +55,7 @@ pub(crate) trait CommandHandler: Send + Sync {
 #[derive(Clone)]
 pub struct CommandRegistry {
     handlers: BTreeMap<&'static str, Arc<dyn CommandHandler>>,
+    catalog: CommandCatalog,
 }
 
 impl std::fmt::Debug for CommandRegistry {
@@ -61,23 +69,28 @@ impl std::fmt::Debug for CommandRegistry {
 
 impl CommandRegistry {
     /// Construct the complete v1 built-in command registry.
-    #[must_use]
-    pub fn builtins() -> Self {
-        let mut registry = Self {
+    pub fn builtins() -> Result<Self, CatalogError> {
+        let mut builder = CommandRegistryBuilder {
             handlers: BTreeMap::new(),
         };
-        commands::register(&mut registry);
-        registry
+        commands::register(&mut builder)?;
+        builder.finish()
     }
 
     /// Return all registered names in stable lexical order.
     #[must_use]
     pub fn commands(&self) -> Vec<&'static str> {
-        self.handlers.keys().copied().collect()
+        self.catalog
+            .commands
+            .iter()
+            .map(|command| command.name)
+            .collect()
     }
 
-    pub(crate) fn add(&mut self, name: &'static str, handler: impl CommandHandler + 'static) {
-        let _ = self.handlers.insert(name, Arc::new(handler));
+    /// Return the validated catalog for this exact registry instance.
+    #[must_use]
+    pub const fn catalog(&self) -> &CommandCatalog {
+        &self.catalog
     }
 
     pub(crate) async fn dispatch(
@@ -90,18 +103,44 @@ impl CommandRegistry {
                 ErrorCode::Unsupported,
                 format!("unknown shell command: {name}"),
             )
-            .with_hint(format!(
-                "use one of the registered commands: {}",
-                self.commands().join(", ")
-            ))
+            .with_hint("run `help --json` to inspect the registered Rust L2 commands")
         })?;
         handler.execute(context).await
     }
 }
 
-impl Default for CommandRegistry {
-    fn default() -> Self {
-        Self::builtins()
+pub(crate) struct CommandRegistryBuilder {
+    handlers: BTreeMap<&'static str, Arc<dyn CommandHandler>>,
+}
+
+impl CommandRegistryBuilder {
+    pub(crate) fn try_add(
+        &mut self,
+        handler: impl CommandHandler + 'static,
+    ) -> Result<(), CatalogError> {
+        let spec = handler.spec();
+        validate_command(spec)?;
+        let name = spec.name;
+        if self.handlers.contains_key(name) {
+            return Err(CatalogError::DuplicateCommand {
+                name: name.to_string(),
+            });
+        }
+        self.handlers.insert(name, Arc::new(handler));
+        Ok(())
+    }
+
+    fn finish(self) -> Result<CommandRegistry, CatalogError> {
+        let commands = self
+            .handlers
+            .values()
+            .map(|handler| *handler.spec())
+            .collect();
+        let catalog = CommandCatalog::new(commands)?;
+        Ok(CommandRegistry {
+            handlers: self.handlers,
+            catalog,
+        })
     }
 }
 
@@ -109,41 +148,88 @@ impl Default for CommandRegistry {
 mod tests {
     use super::*;
 
-    #[test]
-    fn builtins_are_complete_unique_and_sorted() {
-        let registry = CommandRegistry::builtins();
-        assert_eq!(
-            registry.commands(),
-            [
-                "cat", "cp", "echo", "find", "grep", "head", "log", "ls", "mkdir", "mv", "restore",
-                "rm", "stat", "tail", "tree", "undo", "url", "wc",
-            ]
-        );
+    const INVALID_SPEC: CommandSpec = CommandSpec {
+        name: "INVALID",
+        usage: "INVALID",
+        summary: "invalid test command",
+        category: crate::CommandCategory::Discovery,
+        stdin: crate::StdinBehavior::Ignored,
+        stdout: crate::OutputKind::Utf8Text,
+        mutation: crate::MutationSpec::NEVER,
+        options: &[],
+        statuses: &[crate::ExitStatusSpec {
+            status: 0,
+            meaning: "success",
+        }],
+        runtime_requirements: &[],
+        examples: &[crate::ExampleSpec {
+            source: "INVALID",
+            description: "invalid test invocation",
+        }],
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    struct InvalidHandler;
+
+    #[async_trait]
+    impl CommandHandler for InvalidHandler {
+        fn spec(&self) -> &'static CommandSpec {
+            &INVALID_SPEC
+        }
+
+        async fn execute(&self, _context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
+            Err(FsError::new(
+                ErrorCode::Internal,
+                "invalid test handler must never execute",
+            ))
+        }
     }
 
     #[test]
-    fn commands_doc_covers_the_registry() {
-        // AGENTS.md「Skill 同步」规则：命令集变动必须同 PR 更新 skills/holtfs/commands.md。
-        const DOCS: &str = include_str!("../../../skills/holtfs/commands.md");
-        let registry = CommandRegistry::builtins();
-        for name in registry.commands() {
-            let anchor = format!("`{name}`");
-            assert!(
-                DOCS.contains(&anchor),
-                "skills/holtfs/commands.md is missing `{name}`"
-            );
-        }
-        // 反向：文档命令表里的每个命令必须是注册表成员（防文档写了不存在的命令）。
-        // 只看每行第一列（命令列），flags 列里的反引号内容不参与。
-        for line in DOCS.lines().filter(|line| line.starts_with("| `")) {
-            let command_cell = line.split('|').nth(1).unwrap_or_default();
-            for token in command_cell.split('`').skip(1).step_by(2) {
-                let name = token.split_whitespace().next().unwrap_or(token);
-                assert!(
-                    registry.commands().contains(&name),
-                    "commands.md documents unregistered command `{name}`"
-                );
-            }
-        }
+    fn builtins_are_complete_unique_and_sorted() -> Result<(), CatalogError> {
+        let registry = CommandRegistry::builtins()?;
+        assert_eq!(
+            registry.commands(),
+            [
+                "cat", "cp", "echo", "find", "grep", "head", "help", "log", "ls", "mkdir", "mv",
+                "restore", "rm", "stat", "tail", "tree", "undo", "url", "wc",
+            ]
+        );
+        assert_eq!(
+            registry.commands(),
+            registry
+                .catalog()
+                .commands
+                .iter()
+                .map(|command| command.name)
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_registration_fails_without_overwriting() -> Result<(), CatalogError> {
+        let mut builder = CommandRegistryBuilder {
+            handlers: BTreeMap::new(),
+        };
+        builder.try_add(commands::help::Help)?;
+        let error = builder
+            .try_add(commands::help::Help)
+            .expect_err("duplicate registration must fail");
+        assert!(matches!(error, CatalogError::DuplicateCommand { name } if name == "help"));
+        assert_eq!(builder.handlers.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_spec_fails_before_registration() {
+        let mut builder = CommandRegistryBuilder {
+            handlers: BTreeMap::new(),
+        };
+        let error = builder
+            .try_add(InvalidHandler)
+            .expect_err("invalid descriptor must fail registration");
+        assert!(matches!(error, CatalogError::InvalidSpec { .. }));
+        assert!(builder.handlers.is_empty());
     }
 }

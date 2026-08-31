@@ -19,6 +19,68 @@ class Node(TypedDict):
     modified_at: str
 
 
+class RedirectionSpec(TypedDict):
+    operator: str
+    commands: list[str]
+    effect: str
+
+
+class ShellGrammar(TypedDict):
+    quoting: list[str]
+    composition: list[str]
+    redirections: list[RedirectionSpec]
+    option_terminator: str
+    unsupported_error_code: str
+    limits: list[str]
+
+
+class MutationSpec(TypedDict):
+    behavior: str
+    forms: list[str]
+
+
+class CommandOption(TypedDict):
+    forms: list[str]
+    value_name: str | None
+    description: str
+
+
+class ExitStatusSpec(TypedDict):
+    status: int
+    meaning: str
+
+
+class CommandExample(TypedDict):
+    source: str
+    description: str
+
+
+class CommandSpec(TypedDict):
+    name: str
+    usage: str
+    summary: str
+    category: str
+    stdin: str
+    stdout: str
+    mutation: MutationSpec
+    options: list[CommandOption]
+    statuses: list[ExitStatusSpec]
+    runtime_requirements: list[str]
+    examples: list[CommandExample]
+
+
+class CommandCatalog(TypedDict):
+    """Static, versioned discovery contract for the restricted Rust L2 shell."""
+
+    schema_version: int
+    surface_id: str
+    surface_version: str
+    implementation_version: str
+    fingerprint: str
+    grammar: ShellGrammar
+    commands: list[CommandSpec]
+
+
 class NodeEntry(TypedDict):
     node: Node
     path: str

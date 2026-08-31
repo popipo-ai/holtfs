@@ -14,17 +14,25 @@ use std::sync::Arc;
 use holtfs_sdk_ffi::{
     FfiConfig, FfiError, FfiJsonOutcome, FfiReadOutcome, FfiShellOutcome, FfiStringOutcome,
     FfiU64Outcome, FfiUndoOptions, FfiVoidOutcome, FfiWriteOptions, HoltFsBridge,
+    builtin_command_catalog_json as ffi_builtin_command_catalog_json,
 };
 use pyo3::{
     Bound, Py, PyAny, PyErr, PyResult, Python, create_exception,
     exceptions::PyException,
     prelude::{PyModule, PyModuleMethods, PyResult as PreludePyResult},
-    pyclass, pymethods, pymodule,
+    pyclass, pyfunction, pymethods, pymodule,
     types::PyBytes,
+    wrap_pyfunction,
 };
 use serde::Deserialize;
 
 const ERROR_PREFIX: &str = "HOLTFS_STRUCTURED_ERROR:";
+
+/// Return the canonical Rust L2 command catalog without constructing a client.
+#[pyfunction]
+fn builtin_command_catalog_json() -> PyResult<String> {
+    string_outcome(ffi_builtin_command_catalog_json())
+}
 
 create_exception!(
     holtfs_sdk_python,
@@ -658,6 +666,7 @@ fn native_error(error: FfiError) -> PyErr {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PreludePyResult<()> {
     module.add_class::<NativeClient>()?;
+    module.add_function(wrap_pyfunction!(builtin_command_catalog_json, module)?)?;
     module.add("NativeError", module.py().get_type::<NativeError>())?;
     Ok(())
 }

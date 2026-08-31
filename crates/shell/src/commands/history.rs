@@ -5,10 +5,52 @@ use chrono::SecondsFormat;
 use holtfs_core::{FsError, WorkspacePath};
 use uuid::Uuid;
 
-use super::args::{argument_error, literal_positionals, parse_u64, unknown_option};
+use super::{
+    SUCCESS,
+    args::{argument_error, literal_positionals, parse_u64, unknown_option},
+};
 use crate::{
+    CommandCategory, CommandSpec, ExampleSpec, MutationSpec, OptionSpec, OutputKind, StdinBehavior,
     output::BoundedOutput,
     registry::{CommandContext, CommandHandler, CommandOutput},
+};
+
+const LOG_SPEC: CommandSpec = CommandSpec {
+    name: "log",
+    usage: "log [--last N] [--] [path]",
+    summary: "print newest-first append-only operation history",
+    category: CommandCategory::History,
+    stdin: StdinBehavior::Ignored,
+    stdout: OutputKind::Utf8Text,
+    mutation: MutationSpec::NEVER,
+    options: &[OptionSpec {
+        forms: &["--last"],
+        value_name: Some("N"),
+        description: "positive maximum result count; defaults to 20",
+    }],
+    statuses: &[SUCCESS],
+    runtime_requirements: &[],
+    examples: &[ExampleSpec {
+        source: "log --last 5 -- /notes/a.md",
+        description: "show the five newest operations for one path",
+    }],
+};
+
+const UNDO_SPEC: CommandSpec = CommandSpec {
+    name: "undo",
+    usage: "undo -- path revision-id",
+    summary: "append a revision that restores earlier immutable content",
+    category: CommandCategory::History,
+    stdin: StdinBehavior::Ignored,
+    stdout: OutputKind::Utf8Text,
+    mutation: MutationSpec::ALWAYS,
+    options: &[],
+    statuses: &[SUCCESS],
+    runtime_requirements: &[],
+    examples: &[ExampleSpec {
+        source: "undo -- /notes/a.md 0198c511-4328-7a41-8ea2-cb554956d245",
+        description: "restore an earlier revision without rewriting history",
+    }],
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +58,10 @@ pub(super) struct Log;
 
 #[async_trait]
 impl CommandHandler for Log {
+    fn spec(&self) -> &'static CommandSpec {
+        &LOG_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let options = LogOptions::parse(context.args)?;
         let entries = context.fs.log(options.path.as_ref(), options.last).await?;
@@ -103,6 +149,10 @@ pub(super) struct Undo;
 
 #[async_trait]
 impl CommandHandler for Undo {
+    fn spec(&self) -> &'static CommandSpec {
+        &UNDO_SPEC
+    }
+
     async fn execute(&self, context: CommandContext<'_>) -> Result<CommandOutput, FsError> {
         let values = literal_positionals("undo", context.args)?;
         let [path, revision] = values.as_slice() else {

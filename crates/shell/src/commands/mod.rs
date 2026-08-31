@@ -1,30 +1,38 @@
 //! Built-in command handlers grouped by filesystem responsibility.
 
 mod args;
+pub(crate) mod help;
 mod history;
 mod read;
 mod tree;
 mod write;
 
-use crate::registry::CommandRegistry;
+use crate::{ExitStatusSpec, catalog::CatalogError, registry::CommandRegistryBuilder};
 
-pub(crate) fn register(registry: &mut CommandRegistry) {
-    registry.add("cat", read::Cat);
-    registry.add("cp", write::Copy);
-    registry.add("echo", write::Echo);
-    registry.add("find", tree::Find);
-    registry.add("grep", read::Grep);
-    registry.add("head", read::Head);
-    registry.add("log", history::Log);
-    registry.add("ls", tree::List);
-    registry.add("mkdir", write::MakeDirectory);
-    registry.add("mv", write::Move);
-    registry.add("restore", write::Restore);
-    registry.add("rm", write::Remove);
-    registry.add("stat", tree::Stat);
-    registry.add("tail", read::Tail);
-    registry.add("tree", tree::Tree);
-    registry.add("undo", history::Undo);
-    registry.add("url", read::Url);
-    registry.add("wc", read::WordCount);
+pub(super) const SUCCESS: ExitStatusSpec = ExitStatusSpec {
+    status: 0,
+    meaning: "success",
+};
+
+pub(crate) fn register(registry: &mut CommandRegistryBuilder) -> Result<(), CatalogError> {
+    registry.try_add(read::Cat)?;
+    registry.try_add(write::Copy)?;
+    registry.try_add(write::Echo)?;
+    registry.try_add(tree::Find)?;
+    registry.try_add(read::Grep)?;
+    registry.try_add(read::Head)?;
+    registry.try_add(help::Help)?;
+    registry.try_add(history::Log)?;
+    registry.try_add(tree::List)?;
+    registry.try_add(write::MakeDirectory)?;
+    registry.try_add(write::Move)?;
+    registry.try_add(write::Restore)?;
+    registry.try_add(write::Remove)?;
+    registry.try_add(tree::Stat)?;
+    registry.try_add(read::Tail)?;
+    registry.try_add(tree::Tree)?;
+    registry.try_add(history::Undo)?;
+    registry.try_add(read::Url)?;
+    registry.try_add(read::WordCount)?;
+    Ok(())
 }

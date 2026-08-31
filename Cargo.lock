@@ -1520,6 +1520,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "holtfs-devtools"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "holtfs-shell",
+ "tokio",
+]
+
+[[package]]
 name = "holtfs-schema"
 version = "0.1.0"
 dependencies = [
@@ -1583,6 +1592,10 @@ dependencies = [
  "chrono",
  "holtfs-core",
  "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
  "uuid",
 ]
 

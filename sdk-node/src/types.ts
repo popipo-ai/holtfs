@@ -21,6 +21,67 @@ export interface ShellResult {
   readonly stderr: string;
 }
 
+/** Static, versioned discovery contract for the restricted Rust L2 shell. */
+export interface CommandCatalog {
+  readonly schema_version: number;
+  readonly surface_id: string;
+  readonly surface_version: string;
+  readonly implementation_version: string;
+  readonly fingerprint: string;
+  readonly grammar: ShellGrammar;
+  readonly commands: readonly CommandSpec[];
+}
+
+export interface ShellGrammar {
+  readonly quoting: readonly string[];
+  readonly composition: readonly string[];
+  readonly redirections: readonly RedirectionSpec[];
+  readonly option_terminator: string;
+  readonly unsupported_error_code: string;
+  readonly limits: readonly string[];
+}
+
+export interface RedirectionSpec {
+  readonly operator: string;
+  readonly commands: readonly string[];
+  readonly effect: string;
+}
+
+export interface CommandSpec {
+  readonly name: string;
+  readonly usage: string;
+  readonly summary: string;
+  readonly category: string;
+  readonly stdin: string;
+  readonly stdout: string;
+  readonly mutation: MutationSpec;
+  readonly options: readonly CommandOption[];
+  readonly statuses: readonly ExitStatusSpec[];
+  readonly runtime_requirements: readonly string[];
+  readonly examples: readonly CommandExample[];
+}
+
+export interface MutationSpec {
+  readonly behavior: string;
+  readonly forms: readonly string[];
+}
+
+export interface CommandOption {
+  readonly forms: readonly string[];
+  readonly value_name: string | null;
+  readonly description: string;
+}
+
+export interface ExitStatusSpec {
+  readonly status: number;
+  readonly meaning: string;
+}
+
+export interface CommandExample {
+  readonly source: string;
+  readonly description: string;
+}
+
 export interface Node {
   readonly id: string;
   readonly workspace_id: string;
