@@ -1,6 +1,6 @@
 # HoltFS — 设计文档
 
-> 状态：Implemented（P0–P4 于 2026-08-21 完成并通过各阶段验证矩阵；P6 的 `DbLayout` managed/bound 已实现，P6 其余项与 P5 进行中，见 §12）
+> 状态：Implemented（P0–P4 于 2026-08-21 完成并通过各阶段验证矩阵；P5 savepoint/会话 undo（0013）与 P6 `DbLayout` managed/bound（0018 实施、0020 评审）已实现；P6 其余项（0015 原生 OSS 已设计待实施、0016 integration APIs 未启动）与 P5 回访项进行中，见 §12）
 > 仓库：git@github.com:popipo-ai/holtfs.git
 > 命名：holt（古英语「小树林」）+ fs —— 每个 workspace 是一片小树林。
 

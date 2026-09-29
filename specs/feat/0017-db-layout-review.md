@@ -1,6 +1,6 @@
 # 0017-db-layout-review —— `DbLayout` 设计与市场前景复审
 
-Status: Draft · Owner: holtfs 团队 · Last updated: 2026-08-23
+Status: Implemented · Owner: holtfs 团队 · Last updated: 2026-09-29（F1–F7 已全部被 ADR-0011、0014 修订与 0018 吸收；实施后评审见 0020）
 Reviews: [0014-db-layout-design](./0014-db-layout-design.md)
 Depends on: [ADR-0010](../../docs/adr/0010-logical-contract-physical-layout.md)、[schema/0001-contract](../schema/0001-contract.md)、[schema/0002-staging-contract](../schema/0002-staging-contract.md)
 

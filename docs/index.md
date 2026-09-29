@@ -2,6 +2,8 @@
 
 项目文档索引。spec（设计契约）在 [`../specs`](../specs/README.md)；本目录放 ADR、调研 memo 与其他文档。
 
+当前 P7 草案及评审修订： [0019 能力档位](../specs/feat/0019-bound-capability-profiles-design.md)、[0021 接管流程](../specs/feat/0021-adoption-scan-and-skill-design.md)、[0022 实施计划与 R1–R10 验收](../specs/feat/0022-p7-current-only-impl-plan.md)；逻辑字段与结果载荷以 [current_only layout v2 契约](../specs/schema/0005-current-only-layout-contract.md) 为准。均为 Draft，尚未实现。
+
 ## Guides
 
 - [SDK 与发布指南](./sdk.md) — 平台兼容、安装、最小权限、事务边界、adopt/GC 与升级
@@ -38,6 +40,7 @@ P0 架构决策已冻结；P1–P4 已实现。PostgreSQL 17 + MinIO testcontain
 
 | Memo | Date | Topic |
 |------|------|-------|
+| [spike-http-server-evaluation](./research/spike-http-server-evaluation.md) | 2026-09-29 | DECIDED/DEFER：HTTP server 形态结构性拿不到同事务域、偏离库定位、需求证据不足；GO 重新评估触发条件成文（决策补写落盘，闭合 THREAT_MODEL 与 0012 的引用） |
 | [study-legacy-workspace-native-oss-integration](./research/study-legacy-workspace-native-oss-integration.md) | 2026-08-23 | 既有 workspace 产品接入 HoltFS 的完整调研：logical contract/physical `DbLayout`、原地 DB 接管、原生 OSS、Asset 文件语义与 no-copy 迁移 |
 | [study-tigerfs-just-bash-agentfs](./research/2026-08-15-tigerfs-just-bash-agentfs-research.md) | 2026-08-15 | 三个参考项目的深度调研：TigerFS / just-bash / AgentFS 的设计借鉴与回避 |
 | [survey-agent-workspace-landscape-2026-08](./research/survey-agent-workspace-landscape-2026-08.md) | 2026-08-15 | 竞争格局重校准：S3 Files / `@cloudflare/computer` / Vercel Drives 进场后，HoltFS 仅剩三条结构性独占能力（同事务域、行级多租户、无沙箱库形态） |

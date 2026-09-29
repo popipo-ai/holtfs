@@ -1,6 +1,6 @@
 # 9000 Deferred findings backlog
 
-Status: Living document · Last updated: 2026-08-23
+Status: Living document · Last updated: 2026-09-29
 
 本文件登记**已确认为真、但有意不在当前范围内修复**的发现。每条必须写明：证据、不做的理由、以及触发重新评估的条件。
 
@@ -50,6 +50,8 @@ Status: Living document · Last updated: 2026-08-23
 
 **重新评估的触发条件**：Node SDK 的下一次 breaking 变更窗口（与其他 ABI 调整合并落地），或 `operation_id` 改为由 native 侧分配。
 
+**2026-09-29 方案已定、待实施**：breaking 窗口随 0022 的 capabilities() SDK 贯穿到来。处置方案见 [0022](./0022-p7-current-only-impl-plan.md) Phase 7 / D-impl-7：napi `operation_id` u32→i64、`remove()` 返回 `i64`（不引 BigInt），TS `#allocateOperationId` 空间放宽至 `Number.MAX_SAFE_INTEGER` 内回绕；保留安全整数边界校验，随 SDK 0.2.0 实施并验证后本条关闭。
+
 ## D-005 · 取消语义不以 `FsError` 形态暴露
 
 **事实**：FFI 层的取消产生 `FfiError::cancelled()`（`code=timeout`、`constraint=operation_cancelled`），但四个语言 SDK 都在包装层把它替换为各自生态的取消语义：Go 返回 `context.Cause(ctx)`、Node 抛 `AbortError`、Python 抛 `asyncio.CancelledError`。结构化错误在此处**有意**不透传。
@@ -72,6 +74,8 @@ Status: Living document · Last updated: 2026-08-23
 
 **重新评估的触发条件**：出现「映射列上的多余权限被其他组件借用」的实际路径（例如 HoltFS 之外的代码复用同一个 runtime role），或引入 capability profile 使 manifest 本身随 profile 收缩——届时"多余权限"会从无害变成 profile 降级的绕过口。
 
+**2026-09-29 方案已定、待实施**：触发条件已至（0019 引入 `revision_chain` 档位，manifest 随档位分形）。处置方案见 [0022](./0022-p7-current-only-impl-plan.md) D-impl-9：Phase 2 准备接口，Phase 3 从真实语句机械聚合并核对两态 manifest，Phase 5 验证最小授权全矩阵后关闭。current_only 不编译或访问 revisions 系语句，bound nodes 内未映射列零权限门保留。该论证不声称门禁检查全库所有未绑定表；映射列权限 exactness 仍不强制，不能只凭方案修订标记已解决。
+
 ## D-007 · `TableSql::col()` 缺映射时静默回退 canonical 名
 
 **来源**：[`0020`](./0020-p6-db-layout-review.md) R11。
@@ -83,6 +87,8 @@ Status: Living document · Last updated: 2026-08-23
 **不做的理由**：改成 fail-fast 需要把 `col()` 的返回类型改为 `Result`，而它在 plan 构建里被调用上百次（`cols9`/`cols12` 等解构式）；为一个由类型系统保证不可达的分支引入到处 `?` 的噪声，可维护性上是净负。
 
 **重新评估的触发条件**：逻辑契约转向「部分列可选」（例如 capability profile 让某些列在低 profile 下不绑定），此时映射不再天然完备，miss 分支会变成可达路径，必须同时改为 fail-fast。
+
+**2026-09-29 复审修订、待实施**：构造点覆盖 descriptor 的检查不能阻止 `col(&str)` 收到 descriptor 之外的逻辑名，不能据此关闭本条。采用 [0022](./0022-p7-current-only-impl-plan.md) Phase 2 / D-impl-4：`col` 及 projection/insert/usage 全链传播 Result，managed/bound 均先校验 descriptor 成员资格，bound 再查实际映射，移除所有 canonical fallback；失败返回结构化 `internal`，不 panic。必须通过「缺映射」与「映射完整但请求未知列（含 current_only 误用 storage/status）」两类负例，才标记已处置。
 
 ## Cross-references
 
