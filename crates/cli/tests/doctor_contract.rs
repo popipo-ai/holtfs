@@ -13,9 +13,12 @@ use holtfs_cli::{Cli, CommandResult, doctor, execute};
 use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
 use sqlx::{Connection as _, Executor as _};
 use testcontainers_modules::{
-    minio::MinIO,
     postgres::Postgres,
-    testcontainers::{ImageExt as _, runners::AsyncRunner as _},
+    testcontainers::{
+        Image, ImageExt as _,
+        core::{ContainerPort, WaitFor},
+        runners::AsyncRunner as _,
+    },
 };
 use tokio::process::Command;
 use uuid::Uuid;
@@ -27,6 +30,61 @@ const S3_SECRET_KEY: &str = "minioadmin";
 const S3_BUCKET: &str = "holtfs-doctor-contract";
 const S3_REGION: &str = "us-east-1";
 
+/// MinIO server 的 testcontainers 镜像（Chainguard 构建；与 contract_matrix 同一定义）。
+///
+/// 上游事实（2026-09）：MinIO 归档社区版仓库并从 Docker Hub/Quay 移除全部官方镜像；
+/// 这里用 Chainguard 维护的 minio 构建——同一 MinIO server，S3 语义不变。Chainguard
+/// 免费层只有浮动的 `latest`，故以 manifest list digest 钉住（升级 = 显式 bump
+/// digest）。该镜像没有 EXPOSE 元数据，故经 `expose_ports` 显式声明 S3 API 端口。
+#[derive(Debug, Clone)]
+struct DoctorMinio {
+    env_vars: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for DoctorMinio {
+    fn default() -> Self {
+        Self {
+            env_vars: std::collections::BTreeMap::from([(
+                "MINIO_CONSOLE_ADDRESS".to_string(),
+                ":9001".to_string(),
+            )]),
+        }
+    }
+}
+
+impl Image for DoctorMinio {
+    fn name(&self) -> &'static str {
+        "cgr.dev/chainguard/minio"
+    }
+
+    fn tag(&self) -> &'static str {
+        "latest@sha256:71674988a1c7ddd5724928633199152b11e4ddefd6c6ce2d60772ff4a8f22ca9"
+    }
+
+    fn ready_conditions(&self) -> Vec<WaitFor> {
+        vec![WaitFor::message_on_stderr("API:")]
+    }
+
+    fn env_vars(
+        &self,
+    ) -> impl IntoIterator<
+        Item = (
+            impl Into<std::borrow::Cow<'_, str>>,
+            impl Into<std::borrow::Cow<'_, str>>,
+        ),
+    > {
+        &self.env_vars
+    }
+
+    fn cmd(&self) -> impl IntoIterator<Item = impl Into<std::borrow::Cow<'_, str>>> {
+        ["server", "/data"]
+    }
+
+    fn expose_ports(&self) -> &[ContainerPort] {
+        &[ContainerPort::Tcp(MINIO_PORT)]
+    }
+}
+
 fn rendered(result: &CommandResult, json: bool) -> String {
     String::from_utf8_lossy(&result.render(json)).into_owned()
 }
@@ -36,19 +94,35 @@ async fn create_bucket(endpoint: &str) -> Result<()> {
     let bucket = Bucket::new(endpoint, UrlStyle::Path, S3_BUCKET, S3_REGION)
         .context("build bucket request")?;
     let credentials = Credentials::new(S3_ACCESS_KEY, S3_SECRET_KEY);
-    let response = reqwest::Client::new()
-        .put(
-            bucket
-                .create_bucket(&credentials)
-                .sign(Duration::from_mins(1)),
-        )
-        .send()
-        .await
-        .context("create MinIO bucket")?;
-    if !response.status().is_success() {
-        bail!("MinIO create bucket returned {}", response.status());
+    // Chainguard 构建在 "API:" 日志之后到 S3 网关可写之间仍有窗口
+    //（XMinioServerNotInitialized 503）；有界重试收敛之。
+    let client = reqwest::Client::new();
+    let mut last_status = None;
+    for _ in 0..20 {
+        let response = client
+            .put(
+                bucket
+                    .create_bucket(&credentials)
+                    .sign(Duration::from_mins(1)),
+            )
+            .send()
+            .await
+            .context("create MinIO bucket")?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        last_status = Some(status);
+        if !body.contains("ServerNotInitialized") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    Ok(())
+    bail!(
+        "MinIO create bucket returned {}",
+        last_status.map_or_else(|| "unknown".to_string(), |s| s.to_string())
+    )
 }
 
 fn config(database_url: &str, schema: &str, endpoint: &str, bucket: &str) -> FsConfig {
@@ -296,7 +370,7 @@ async fn doctor_detects_real_endpoint_failures_and_warnings() -> Result<()> {
     let database_url =
         format!("postgres://postgres:postgres@{postgres_host}:{postgres_port}/postgres");
 
-    let minio = MinIO::default()
+    let minio = DoctorMinio::default()
         .with_env_var("MINIO_ROOT_USER", S3_ACCESS_KEY)
         .with_env_var("MINIO_ROOT_PASSWORD", S3_SECRET_KEY)
         .start()

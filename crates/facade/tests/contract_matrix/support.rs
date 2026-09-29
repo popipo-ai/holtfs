@@ -633,21 +633,35 @@ pub(crate) async fn create_minio_bucket(endpoint: &str) -> Result<()> {
     let bucket = Bucket::new(endpoint, UrlStyle::Path, S3_BUCKET, S3_REGION)
         .context("build MinIO bucket request")?;
     let credentials = Credentials::new(S3_ACCESS_KEY, S3_SECRET_KEY);
-    let url = bucket
-        .create_bucket(&credentials)
-        .sign(Duration::from_mins(1));
-    let response = reqwest::Client::new()
-        .put(url)
-        .send()
-        .await
-        .context("send MinIO create-bucket request")?;
-    if !response.status().is_success() {
+    // Chainguard 构建在打出 "API:" 日志后到 S3 网关可写之间仍有窗口
+    //（XMinioServerNotInitialized 503）；有界重试收敛之。
+    let client = reqwest::Client::new();
+    let mut last_error: Option<String> = None;
+    for _ in 0..20 {
+        let url = bucket
+            .create_bucket(&credentials)
+            .sign(Duration::from_mins(1));
+        let response = client
+            .put(url)
+            .send()
+            .await
+            .context("send MinIO create-bucket request")?;
+        if response.status().is_success() {
+            return Ok(());
+        }
         let status = response.status();
         let body = response
             .text()
             .await
             .context("read MinIO create-bucket error")?;
-        bail!("MinIO create bucket failed with {status}: {body}");
+        last_error = Some(format!("{status}: {body}"));
+        if !body.contains("ServerNotInitialized") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    Ok(())
+    bail!(
+        "MinIO create bucket failed with {}",
+        last_error.unwrap_or_else(|| "unknown error".to_string())
+    )
 }

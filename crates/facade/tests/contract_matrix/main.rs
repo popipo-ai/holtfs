@@ -18,9 +18,12 @@ mod undo;
 
 use anyhow::{Context as _, Result};
 use testcontainers_modules::{
-    minio::MinIO,
     postgres::Postgres,
-    testcontainers::{ImageExt as _, runners::AsyncRunner as _},
+    testcontainers::{
+        Image, ImageExt as _,
+        core::{ContainerPort, WaitFor},
+        runners::AsyncRunner as _,
+    },
 };
 use uuid::Uuid;
 
@@ -36,6 +39,63 @@ use crate::{
     },
     undo::undo_contract,
 };
+
+/// MinIO server 的 testcontainers 镜像（Chainguard 构建）。
+///
+/// 上游事实（2026-09）：MinIO 归档社区版仓库并从 Docker Hub/Quay 移除全部官方镜像
+/// （`minio/minio` 不再可拉取）；这里改用 Chainguard 维护的 minio 构建——同一
+/// MinIO server，S3 语义不变。Chainguard 免费层只发布浮动的 `latest`，故以
+/// manifest list digest 钉住（升级 = 显式 bump digest）。该镜像缺少 EXPOSE 元数据，
+/// `publish_all_ports` 只映射 EXPOSE 过的端口，故经 `expose_ports` 显式声明
+/// S3 API 端口。
+#[derive(Debug, Clone)]
+struct ContractMinio {
+    env_vars: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for ContractMinio {
+    fn default() -> Self {
+        Self {
+            env_vars: std::collections::BTreeMap::from([(
+                "MINIO_CONSOLE_ADDRESS".to_string(),
+                ":9001".to_string(),
+            )]),
+        }
+    }
+}
+
+impl Image for ContractMinio {
+    fn name(&self) -> &'static str {
+        "cgr.dev/chainguard/minio"
+    }
+
+    fn tag(&self) -> &'static str {
+        "latest@sha256:71674988a1c7ddd5724928633199152b11e4ddefd6c6ce2d60772ff4a8f22ca9"
+    }
+
+    fn ready_conditions(&self) -> Vec<WaitFor> {
+        vec![WaitFor::message_on_stderr("API:")]
+    }
+
+    fn env_vars(
+        &self,
+    ) -> impl IntoIterator<
+        Item = (
+            impl Into<std::borrow::Cow<'_, str>>,
+            impl Into<std::borrow::Cow<'_, str>>,
+        ),
+    > {
+        &self.env_vars
+    }
+
+    fn cmd(&self) -> impl IntoIterator<Item = impl Into<std::borrow::Cow<'_, str>>> {
+        ["server", "/data"]
+    }
+
+    fn expose_ports(&self) -> &[ContainerPort] {
+        &[ContainerPort::Tcp(MINIO_PORT)]
+    }
+}
 
 async fn run_case(
     db_kind: DbKind,
@@ -93,7 +153,7 @@ async fn all_nine_adapter_combinations() -> Result<()> {
         format!("postgres://postgres:postgres@{postgres_host}:{postgres_port}/postgres");
     verify_postgres_v1_upgrade(&postgres_url).await?;
 
-    let minio = MinIO::default()
+    let minio = ContractMinio::default()
         .with_env_var("MINIO_ROOT_USER", S3_ACCESS_KEY)
         .with_env_var("MINIO_ROOT_PASSWORD", S3_SECRET_KEY)
         .start()

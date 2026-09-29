@@ -80,15 +80,27 @@ Status: Living document · Last updated: 2026-09-29
 
 **来源**：[`0020`](./0020-p6-db-layout-review.md) R11。
 
-**事实**：`db/src/postgres/plan.rs` 的 `TableSql::col()` 在物理映射表里查不到逻辑列时，回退使用 canonical 名而不是报错。若真发生，生成的 SQL 会引用宿主表上不存在的列。
+**已处置（2026-09-30，[0022](./0022-p7-current-only-impl-plan.md) Phase 2 / D-impl-4）**：
+`TableSql::col` / `pcol` / `projection` / `partial_projection` / `insert_columns` 与 usage
+注册（`record`）全链改返 `Result` 并在 `compile()` 传播——managed/bound 都先验证逻辑名
+属于当前 descriptor 列集，bound 再要求实际映射存在；未知列或缺映射在任何 SQL 成形前
+返回结构化 `internal`，canonical 名静默回退已移除，无 panic/unwrap。既有
+`golden_managed_sql_matches_reviewed_literals` / `bound_rendering_quotes_and_aliases` /
+`statement_usage_matches_descriptor_manifest` 原样通过，证明 full 输出逐字节不变。
 
-**当前不可达的原因**：物理映射表由 `ValidatedTable::columns().entries()` 构建，与 descriptor 的逻辑列集同源；`DbLayout` 反序列化要求列字段全必填（`deny_unknown_fields` + 无 `Option`），layout 校验又查完备性。三道门叠加后 `col()` 的 miss 分支不可达。
+证据测试（`crates/db/src/postgres/plan.rs`）：
 
-**不做的理由**：改成 fail-fast 需要把 `col()` 的返回类型改为 `Result`，而它在 plan 构建里被调用上百次（`cols9`/`cols12` 等解构式）；为一个由类型系统保证不可达的分支引入到处 `?` 的噪声，可维护性上是净负。
+- 缺映射：`column_lookup_fails_fast_on_missing_bound_mapping`（含 projection 同路径）；
+- 映射完整但请求 descriptor 之外列：`column_lookup_fails_fast_on_unknown_logical_column`
+  （managed + bound；col/pcol/partial_projection/insert_columns/record 全入口）；
+- current_only 的 nodes 误用 full revisions 逻辑名：
+  `current_only_nodes_reject_full_revision_column_names`（`storage`/`status` 拒绝，
+  内容列正常解析）。
 
-**重新评估的触发条件**：逻辑契约转向「部分列可选」（例如 capability profile 让某些列在低 profile 下不绑定），此时映射不再天然完备，miss 分支会变成可达路径，必须同时改为 fail-fast。
-
-**2026-09-29 复审修订、待实施**：构造点覆盖 descriptor 的检查不能阻止 `col(&str)` 收到 descriptor 之外的逻辑名，不能据此关闭本条。采用 [0022](./0022-p7-current-only-impl-plan.md) Phase 2 / D-impl-4：`col` 及 projection/insert/usage 全链传播 Result，managed/bound 均先校验 descriptor 成员资格，bound 再查实际映射，移除所有 canonical fallback；失败返回结构化 `internal`，不 panic。必须通过「缺映射」与「映射完整但请求未知列（含 current_only 误用 storage/status）」两类负例，才标记已处置。
+~~**事实**~~（处置前状态，存档）：`TableSql::col()` 在物理映射表里查不到逻辑列时回退
+canonical 名；当时靠「映射完备性由 `DbLayout` 校验保证」论证不可达。0022 引入
+current_only 档位后映射形状随档位分形，2026-09-29 复审裁定构造点检查不足以关闭本条，
+按上述方案落地。
 
 ## Cross-references
 

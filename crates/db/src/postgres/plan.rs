@@ -72,56 +72,87 @@ impl TableSql {
     }
 
     /// 物理列名（WHERE/SET/JOIN 用；bound 已 quote，不带 AS）。
-    fn col(&self, logical: &str) -> String {
+    ///
+    /// D-007（0022 D-impl-4）：查列 fail-fast——先验证逻辑名属于本表的 descriptor
+    /// 列集（managed/bound 同规），bound 再要求实际映射存在；未知列或缺映射返回
+    /// 结构化 `internal`。不存在 canonical 名静默回退：回退会让生成的 SQL 引用
+    /// 宿主表上不存在的列，把配置缺陷推迟成运行期事故。
+    fn col(&self, logical: &str) -> Result<String, FsError> {
+        if self.def().column(logical).is_none() {
+            return Err(FsError::new(
+                ErrorCode::Internal,
+                format!(
+                    "logical column `{logical}` is not in the contract descriptor for table `{}`",
+                    self.def().name
+                ),
+            ));
+        }
         match self {
-            Self::Managed { .. } => logical.to_string(),
-            Self::Bound { phys, .. } => phys
-                .get(logical)
-                .cloned()
-                .unwrap_or_else(|| quote_pg_ident(logical)),
+            Self::Managed { .. } => Ok(logical.to_string()),
+            Self::Bound { phys, .. } => phys.get(logical).cloned().ok_or_else(|| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "bound table `{}` has no mapping for logical column `{logical}`",
+                        self.def().name
+                    ),
+                )
+            }),
         }
     }
 
     /// 带表别名的物理列名（`n."phys"` / `n.col`）。
-    fn pcol(&self, prefix: &str, logical: &str) -> String {
-        format!("{}.{}", prefix, self.col(logical))
+    fn pcol(&self, prefix: &str, logical: &str) -> Result<String, FsError> {
+        Ok(format!("{}.{}", prefix, self.col(logical)?))
     }
 
-    fn record(&self, usage: &mut Usage, context: UseContext, logicals: &[&'static str]) {
+    fn record(
+        &self,
+        usage: &mut Usage,
+        context: UseContext,
+        logicals: &[&'static str],
+    ) -> Result<(), FsError> {
+        // usage 注册同样走 descriptor 成员校验（D-impl-4）：登记的列名若漂出
+        // descriptor，manifest 会统计到幽灵列，必须在编译期暴露。
+        for logical in logicals {
+            if self.def().column(logical).is_none() {
+                return Err(FsError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "usage registration references unknown logical column `{}`.{logical}",
+                        self.def().name
+                    ),
+                ));
+            }
+        }
         usage.mark(self.def().name, context, logicals);
+        Ok(())
     }
 
     /// 全列 canonical 投影（`id, …` / `n.id, …` / `"phys" AS id, …` / `n."phys" AS id, …`）。
-    fn projection(&self, usage: &mut Usage, prefix: Option<&str>) -> String {
+    fn projection(&self, usage: &mut Usage, prefix: Option<&str>) -> Result<String, FsError> {
         let mut out = String::new();
         for (i, column) in self.def().columns.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
             let name = column.name;
+            let physical = self.col(name)?;
             match (self, prefix) {
-                (Self::Managed { .. }, None) => out.push_str(name),
+                (Self::Managed { .. }, None) => out.push_str(&physical),
                 (Self::Managed { .. }, Some(p)) => {
-                    let _ = write!(out, "{p}.{name}");
+                    let _ = write!(out, "{p}.{physical}");
                 }
-                (Self::Bound { phys, .. }, None) => {
-                    let phys_name = phys
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_else(|| quote_pg_ident(name));
-                    let _ = write!(out, "{phys_name} AS {name}");
+                (Self::Bound { .. }, None) => {
+                    let _ = write!(out, "{physical} AS {name}");
                 }
-                (Self::Bound { phys, .. }, Some(p)) => {
-                    let phys_name = phys
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_else(|| quote_pg_ident(name));
-                    let _ = write!(out, "{p}.{phys_name} AS {name}");
+                (Self::Bound { .. }, Some(p)) => {
+                    let _ = write!(out, "{p}.{physical} AS {name}");
                 }
             }
         }
-        self.record(usage, UseContext::Select, &self.def().column_names());
-        out
+        self.record(usage, UseContext::Select, &self.def().column_names())?;
+        Ok(out)
     }
 
     /// 部分列 canonical 投影（带别名；如 `r.content_text`）。
@@ -130,37 +161,42 @@ impl TableSql {
         usage: &mut Usage,
         prefix: Option<&str>,
         logicals: &[&'static str],
-    ) -> String {
+    ) -> Result<String, FsError> {
         let mut out = String::new();
         for (i, name) in logicals.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
+            let physical = self.col(name)?;
             match (self, prefix) {
-                (Self::Managed { .. }, None) => out.push_str(name),
+                (Self::Managed { .. }, None) => out.push_str(&physical),
                 (Self::Managed { .. }, Some(p)) => {
-                    let _ = write!(out, "{p}.{name}");
+                    let _ = write!(out, "{p}.{physical}");
                 }
                 (Self::Bound { .. }, None) => {
-                    let _ = write!(out, "{} AS {name}", self.col(name));
+                    let _ = write!(out, "{physical} AS {name}");
                 }
                 (Self::Bound { .. }, Some(p)) => {
-                    let _ = write!(out, "{} AS {name}", self.pcol(p, name));
+                    let _ = write!(out, "{p}.{physical} AS {name}");
                 }
             }
         }
-        self.record(usage, UseContext::Select, logicals);
-        out
+        self.record(usage, UseContext::Select, logicals)?;
+        Ok(out)
     }
 
     /// INSERT 物理列清单（不带 AS；`,` 无空格，与历史字符串一致）。
-    fn insert_columns(&self, usage: &mut Usage, logicals: &[&'static str]) -> String {
-        self.record(usage, UseContext::Insert, logicals);
-        logicals
-            .iter()
-            .map(|name| self.col(name))
-            .collect::<Vec<_>>()
-            .join(",")
+    fn insert_columns(
+        &self,
+        usage: &mut Usage,
+        logicals: &[&'static str],
+    ) -> Result<String, FsError> {
+        self.record(usage, UseContext::Insert, logicals)?;
+        let mut names = Vec::with_capacity(logicals.len());
+        for name in logicals {
+            names.push(self.col(name)?);
+        }
+        Ok(names.join(","))
     }
 }
 
@@ -281,7 +317,8 @@ impl PgSqlPlan {
     /// 编译入口。`schema` 为 managed 命名空间（已校验）；layout 已边界校验。
     ///
     /// # Errors
-    /// `internal`：descriptor 静态常量缺表（编译期违约，不可由外部输入触发）。
+    /// `internal`：descriptor 静态常量缺表，或语句引用的逻辑列不在 descriptor /
+    /// bound 映射内（D-007：查列 fail-fast，任何 SQL 成形之前）。
     // 单趟物化 ~55 条语句：每条语句的文本与其 usage 登记必须同处可视，拆函数反而
     // 割裂这条不变量（同 adapter.rs 既有 too_many_lines 论证）。
     #[allow(clippy::too_many_lines)]
@@ -346,8 +383,8 @@ impl PgSqlPlan {
         let acc = &mut usage;
         let node_sql = &nodes;
         let nodes_from = node_sql.from();
-        let nodes_proj = node_sql.projection(acc, None);
-        let (id, ws, parent, name, _kind, cur_rev, deleted, created, modified) = cols9(node_sql);
+        let nodes_proj = node_sql.projection(acc, None)?;
+        let (id, ws, parent, name, _kind, cur_rev, deleted, created, modified) = cols9(node_sql)?;
         let _ = created;
 
         // ---- nodes ----
@@ -358,7 +395,7 @@ impl PgSqlPlan {
             acc,
             UseContext::Select,
             &["workspace_id", "id", "deleted_at"],
-        );
+        )?;
         // 含软删除的点位读（0013 undo_to 的 delete/restore 冲突检测）。
         let nodes_get_any =
             format!("SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$1 AND {id}=$2");
@@ -370,7 +407,7 @@ impl PgSqlPlan {
             acc,
             UseContext::Select,
             &["workspace_id", "parent_id", "deleted_at", "name"],
-        );
+        )?;
         let nodes_list_parent = format!(
             "SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$1 AND {parent}=$2 AND {deleted} IS \
              NULL ORDER BY {name}"
@@ -379,16 +416,16 @@ impl PgSqlPlan {
             acc,
             UseContext::Select,
             &["workspace_id", "parent_id", "deleted_at", "name"],
-        );
+        )?;
         let nodes_readback = format!("SELECT {nodes_proj} FROM {nodes_from} WHERE {id}=$1");
-        node_sql.record(acc, UseContext::Select, &["id"]);
-        let nodes_insert = format!(
-            "INSERT INTO {nodes_from} ({}) VALUES ($1,$2,$3,$4,$5)",
-            node_sql.insert_columns(acc, &["id", "workspace_id", "parent_id", "name", "kind"])
-        );
+        node_sql.record(acc, UseContext::Select, &["id"])?;
+        let nodes_insert_cols =
+            node_sql.insert_columns(acc, &["id", "workspace_id", "parent_id", "name", "kind"])?;
+        let nodes_insert =
+            format!("INSERT INTO {nodes_from} ({nodes_insert_cols}) VALUES ($1,$2,$3,$4,$5)");
         let nodes_set_current = format!("UPDATE {nodes_from} SET {cur_rev}=$1 WHERE {id}=$2");
-        node_sql.record(acc, UseContext::Update, &["current_revision_id"]);
-        node_sql.record(acc, UseContext::Select, &["id"]);
+        node_sql.record(acc, UseContext::Update, &["current_revision_id"])?;
+        node_sql.record(acc, UseContext::Select, &["id"])?;
         let nodes_set_current_cas =
             format!("UPDATE {nodes_from} SET {cur_rev}=$1 WHERE {id}=$2 AND {cur_rev}=$3");
         let nodes_move = format!(
@@ -399,36 +436,37 @@ impl PgSqlPlan {
             acc,
             UseContext::Update,
             &["parent_id", "name", "modified_at"],
-        );
-        node_sql.record(acc, UseContext::Select, &["id", "deleted_at"]);
+        )?;
+        node_sql.record(acc, UseContext::Select, &["id", "deleted_at"])?;
         let cas_projection = node_sql.partial_projection(
             acc,
             None,
             &["current_revision_id", "workspace_id", "kind"],
-        );
+        )?;
         let nodes_cas_read = format!(
             "SELECT {cas_projection} FROM {nodes_from} WHERE {id}=$1 AND {deleted} IS NULL FOR \
              UPDATE"
         );
-        node_sql.record(acc, UseContext::Select, &["id", "deleted_at"]);
-        let kind_ws_projection = node_sql.partial_projection(acc, None, &["kind", "workspace_id"]);
+        node_sql.record(acc, UseContext::Select, &["id", "deleted_at"])?;
+        let kind_ws_projection =
+            node_sql.partial_projection(acc, None, &["kind", "workspace_id"])?;
         let nodes_kind_ws = format!(
             "SELECT {kind_ws_projection} FROM {nodes_from} WHERE {id}=$1 AND {deleted} IS NULL"
         );
         let nodes_count_children = format!(
             "SELECT count(*) AS c FROM {nodes_from} WHERE {parent}=$1 AND {deleted} IS NULL"
         );
-        node_sql.record(acc, UseContext::Select, &["parent_id", "deleted_at"]);
+        node_sql.record(acc, UseContext::Select, &["parent_id", "deleted_at"])?;
         let nodes_soft_delete_one = format!(
             "UPDATE {nodes_from} SET {deleted}=statement_timestamp() WHERE {id}=$1 AND {deleted} \
              IS NULL"
         );
-        node_sql.record(acc, UseContext::Update, &["deleted_at"]);
-        node_sql.record(acc, UseContext::Select, &["id"]);
-        let path_projection = node_sql.partial_projection(acc, None, &["name", "parent_id"]);
+        node_sql.record(acc, UseContext::Update, &["deleted_at"])?;
+        node_sql.record(acc, UseContext::Select, &["id"])?;
+        let path_projection = node_sql.partial_projection(acc, None, &["name", "parent_id"])?;
         let nodes_path_step =
             format!("SELECT {path_projection} FROM {nodes_from} WHERE {id}=$1 AND {ws}=$2");
-        node_sql.record(acc, UseContext::Select, &["id", "workspace_id"]);
+        node_sql.record(acc, UseContext::Select, &["id", "workspace_id"])?;
         let nodes_resolve_root_live = format!(
             "SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$1 AND {parent} IS NULL AND \
              {name}=$2 AND {deleted} IS NULL"
@@ -437,7 +475,7 @@ impl PgSqlPlan {
             acc,
             UseContext::Select,
             &["workspace_id", "parent_id", "name", "deleted_at"],
-        );
+        )?;
         let nodes_resolve_child_live = format!(
             "SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$1 AND {parent}=$2 AND {name}=$3 \
              AND {deleted} IS NULL"
@@ -456,7 +494,7 @@ impl PgSqlPlan {
                 "deleted_at",
                 "modified_at",
             ],
-        );
+        )?;
         let nodes_resolve_child_any = format!(
             "SELECT {nodes_proj} FROM {nodes_from} WHERE {ws}=$1 AND {parent}=$2 AND {name}=$3  \
              ORDER BY {deleted} NULLS FIRST, {modified} DESC LIMIT 1"
@@ -469,7 +507,7 @@ impl PgSqlPlan {
             acc,
             UseContext::Select,
             &["workspace_id", "deleted_at", "name", "id"],
-        );
+        )?;
         let nodes_find_under = format!(
             "WITH RECURSIVE sub AS (
                SELECT {id} FROM {nodes_from} WHERE {id}=$1 AND {ws}=$2
@@ -480,17 +518,18 @@ impl PgSqlPlan {
                AND {name} LIKE $4 ESCAPE '\\' AND {id} IN (SELECT {id} FROM sub)
                ORDER BY {name},{id} LIMIT $5"
         );
-        let ws_projection = node_sql.partial_projection(acc, None, &["workspace_id"]);
+        let ws_projection = node_sql.partial_projection(acc, None, &["workspace_id"])?;
         let nodes_ws_of = format!("SELECT {ws_projection} FROM {nodes_from} WHERE {id}=$1");
-        node_sql.record(acc, UseContext::Select, &["id"]);
-        let parent_projection = node_sql.partial_projection(acc, None, &["workspace_id", "kind"]);
+        node_sql.record(acc, UseContext::Select, &["id"])?;
+        let parent_projection =
+            node_sql.partial_projection(acc, None, &["workspace_id", "kind"])?;
         let nodes_parent_for_update = format!(
             "SELECT {parent_projection} FROM {nodes_from}
               WHERE {id}=$1 AND {deleted} IS NULL FOR UPDATE"
         );
-        node_sql.record(acc, UseContext::Select, &["id", "deleted_at"]);
+        node_sql.record(acc, UseContext::Select, &["id", "deleted_at"])?;
         let nodes_count_ws = format!("SELECT COUNT(*) FROM {nodes_from} WHERE {ws}=$1");
-        node_sql.record(acc, UseContext::Select, &["workspace_id"]);
+        node_sql.record(acc, UseContext::Select, &["workspace_id"])?;
         let nodes_move_cycle_exists = format!(
             "WITH RECURSIVE sub AS (
                  SELECT {id} FROM {nodes_from} WHERE {id}=$1
@@ -498,7 +537,7 @@ impl PgSqlPlan {
                  SELECT child.{id} FROM {nodes_from} child JOIN sub ON child.{parent}=sub.{id}
              ) SELECT EXISTS(SELECT 1 FROM sub WHERE {id}=$2)"
         );
-        node_sql.record(acc, UseContext::Select, &["id", "parent_id"]);
+        node_sql.record(acc, UseContext::Select, &["id", "parent_id"])?;
         let nodes_soft_delete_recursive = format!(
             "WITH RECURSIVE sub AS (
                SELECT {id} FROM {nodes_from} WHERE {id}=$1 AND {deleted} IS NULL
@@ -508,8 +547,8 @@ impl PgSqlPlan {
              ) UPDATE {nodes_from} SET {deleted}=statement_timestamp()
                 WHERE {id} IN (SELECT {id} FROM sub)"
         );
-        node_sql.record(acc, UseContext::Update, &["deleted_at"]);
-        node_sql.record(acc, UseContext::Select, &["id", "parent_id"]);
+        node_sql.record(acc, UseContext::Update, &["deleted_at"])?;
+        node_sql.record(acc, UseContext::Select, &["id", "parent_id"])?;
         let nodes_restore_subtree = format!(
             "WITH RECURSIVE sub AS (
                SELECT {id}, {deleted} AS marker FROM {nodes_from}
@@ -526,14 +565,17 @@ impl PgSqlPlan {
         let meta_sql = &metadata;
         let rev_from = rev_sql.from();
         let meta_from = meta_sql.from();
-        let rproj = rev_sql.projection(acc, Some("r"));
-        let mproj =
-            meta_sql.partial_projection(acc, Some("m"), &["integrity_status", "content_ownership"]);
+        let rproj = rev_sql.projection(acc, Some("r"))?;
+        let mproj = meta_sql.partial_projection(
+            acc,
+            Some("m"),
+            &["integrity_status", "content_ownership"],
+        )?;
         // JOIN 条件使用 m.revision_id——SELECT 权限必须覆盖（PG 对 JOIN 列同样要求）。
-        meta_sql.record(acc, UseContext::Select, &["revision_id"]);
+        meta_sql.record(acc, UseContext::Select, &["revision_id"])?;
         let (rid, rnode, rbase, rstorage, rct, rck, rhash, rsize, rmime, rstatus, ractor, rcreated) =
-            cols12(rev_sql);
-        let mrid = meta_sql.col("revision_id");
+            cols12(rev_sql)?;
+        let mrid = meta_sql.col("revision_id")?;
         let rev_read_current = format!(
             "SELECT {rproj}, {mproj} FROM {rev_from} r
              JOIN {nodes_from} n ON n.{cur_rev} = r.{rid}
@@ -541,43 +583,40 @@ impl PgSqlPlan {
              WHERE n.{id}=$1 AND r.{rnode}=n.{id} AND n.{deleted} IS NULL AND \
              r.{rstatus}='committed'"
         );
-        rev_sql.record(acc, UseContext::Select, &["id", "node_id", "status"]);
+        rev_sql.record(acc, UseContext::Select, &["id", "node_id", "status"])?;
         let rev_read = format!(
             "SELECT {rproj}, {mproj} FROM {rev_from} r
              LEFT JOIN {meta_from} m ON m.{mrid} = r.{rid} WHERE r.{rid}=$1"
         );
+        let rev_insert_cols = rev_sql.insert_columns(
+            acc,
+            &[
+                "id",
+                "node_id",
+                "base_revision_id",
+                "storage",
+                "content_text",
+                "content_key",
+                "content_hash",
+                "size_bytes",
+                "mime_type",
+                "status",
+                "actor",
+            ],
+        )?;
         let rev_insert = format!(
-            "INSERT INTO {rev_from} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-            rev_sql.insert_columns(
-                acc,
-                &[
-                    "id",
-                    "node_id",
-                    "base_revision_id",
-                    "storage",
-                    "content_text",
-                    "content_key",
-                    "content_hash",
-                    "size_bytes",
-                    "mime_type",
-                    "status",
-                    "actor",
-                ]
-            )
+            "INSERT INTO {rev_from} ({rev_insert_cols}) VALUES \
+             ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
         );
-        let meta_insert = format!(
-            "INSERT INTO {meta_from} ({}) VALUES ($1,$2,$3)",
-            meta_sql.insert_columns(
-                acc,
-                &["revision_id", "integrity_status", "content_ownership"]
-            )
-        );
-        let grep_select = format!(
-            "r.{} AS content_text, {}",
-            rev_sql.col("content_text"),
-            node_sql.projection(acc, Some("n"))
-        );
-        rev_sql.record(acc, UseContext::Select, &["content_text"]);
+        let meta_insert_cols = meta_sql.insert_columns(
+            acc,
+            &["revision_id", "integrity_status", "content_ownership"],
+        )?;
+        let meta_insert = format!("INSERT INTO {meta_from} ({meta_insert_cols}) VALUES ($1,$2,$3)");
+        let grep_content_text = rev_sql.col("content_text")?;
+        let grep_nodes_proj = node_sql.projection(acc, Some("n"))?;
+        let grep_select = format!("r.{grep_content_text} AS content_text, {grep_nodes_proj}");
+        rev_sql.record(acc, UseContext::Select, &["content_text"])?;
         let grep_from = format!(
             "{rev_from} r
              JOIN {nodes_from} n ON n.{cur_rev} = r.{rid}"
@@ -586,7 +625,7 @@ impl PgSqlPlan {
             "n.{ws}=$1 AND n.{deleted} IS NULL AND r.{rstatus}='committed'
                AND r.{rstorage}='inline' AND r.{rct} IS NOT NULL"
         );
-        let grep_ct = rev_sql.pcol("r", "content_text");
+        let grep_ct = rev_sql.pcol("r", "content_text")?;
         let grep_root_literal = format!(
             "SELECT {grep_select} FROM {grep_from}
              WHERE {grep_where_common} AND position($2 in {grep_ct}) > 0 ORDER BY n.{id} LIMIT $3"
@@ -615,7 +654,7 @@ impl PgSqlPlan {
 
         // ---- op_log（managed） ----
         let oplog_sql = &op_log;
-        let oproj = oplog_sql.projection(acc, None);
+        let oproj = oplog_sql.projection(acc, None)?;
         let idem_check = format!(
             "SELECT node_id, to_revision_id, detail FROM {}
          WHERE workspace_id=$1 AND idempotency_key=$2 ORDER BY created_at DESC, log_id DESC LIMIT 1",
@@ -633,35 +672,35 @@ impl PgSqlPlan {
                 "created_at",
                 "log_id",
             ],
-        );
+        )?;
+        let op_insert_cols = oplog_sql.insert_columns(
+            acc,
+            &[
+                "log_id",
+                "workspace_id",
+                "node_id",
+                "op",
+                "actor",
+                "idempotency_key",
+                "from_revision_id",
+                "to_revision_id",
+                "detail",
+                "created_at",
+            ],
+        )?;
         let op_insert = format!(
-            "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now())",
-            oplog_sql.from(),
-            oplog_sql.insert_columns(
-                acc,
-                &[
-                    "log_id",
-                    "workspace_id",
-                    "node_id",
-                    "op",
-                    "actor",
-                    "idempotency_key",
-                    "from_revision_id",
-                    "to_revision_id",
-                    "detail",
-                    "created_at",
-                ]
-            )
+            "INSERT INTO {} ({op_insert_cols}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now())",
+            oplog_sql.from()
         );
         let ops_query_prefix = format!(
             "SELECT {oproj} FROM {} WHERE workspace_id=$1",
             oplog_sql.from()
         );
-        oplog_sql.record(acc, UseContext::Select, &["workspace_id"]);
+        oplog_sql.record(acc, UseContext::Select, &["workspace_id"])?;
 
         // ---- staging（managed） ----
         let sess = &sessions;
-        let sproj = sess.projection(acc, None);
+        let sproj = sess.projection(acc, None)?;
         let staging_idem_for_update = format!(
             "SELECT {sproj} FROM {} WHERE workspace_id=$1 AND idempotency_key=$2 FOR UPDATE",
             sess.from()
@@ -670,65 +709,66 @@ impl PgSqlPlan {
             acc,
             UseContext::Select,
             &["workspace_id", "idempotency_key"],
-        );
+        )?;
+        let staging_insert_cols = sess.insert_columns(
+            acc,
+            &[
+                "id",
+                "workspace_id",
+                "status",
+                "actor",
+                "idempotency_key",
+                "request_fingerprint",
+                "expires_at",
+                "created_at",
+            ],
+        )?;
         let staging_insert = format!(
-            "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING {sproj}",
-            sess.from(),
-            sess.insert_columns(
-                acc,
-                &[
-                    "id",
-                    "workspace_id",
-                    "status",
-                    "actor",
-                    "idempotency_key",
-                    "request_fingerprint",
-                    "expires_at",
-                    "created_at",
-                ]
-            )
+            "INSERT INTO {} ({staging_insert_cols}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING \
+             {sproj}",
+            sess.from()
         );
         let staging_get = format!("SELECT {sproj} FROM {} WHERE id=$1", sess.from());
-        sess.record(acc, UseContext::Select, &["id"]);
+        sess.record(acc, UseContext::Select, &["id"])?;
         let staging_get_for_update =
             format!("SELECT {sproj} FROM {} WHERE id=$1 FOR UPDATE", sess.from());
         let staged_op_get = {
-            let p = staged_ops.projection(acc, None);
+            let p = staged_ops.projection(acc, None)?;
             format!("SELECT {p} FROM {} WHERE op_id=$1", staged_ops.from())
         };
-        staged_ops.record(acc, UseContext::Select, &["op_id"]);
+        staged_ops.record(acc, UseContext::Select, &["op_id"])?;
         let staged_op_insert = {
-            let p = staged_ops.projection(acc, None);
+            let p = staged_ops.projection(acc, None)?;
+            let insert_cols = staged_ops.insert_columns(
+                acc,
+                &[
+                    "op_id",
+                    "session_id",
+                    "ordinal",
+                    "op",
+                    "payload",
+                    "content_key",
+                    "request_fingerprint",
+                ],
+            )?;
             format!(
-                "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING {p}",
-                staged_ops.from(),
-                staged_ops.insert_columns(
-                    acc,
-                    &[
-                        "op_id",
-                        "session_id",
-                        "ordinal",
-                        "op",
-                        "payload",
-                        "content_key",
-                        "request_fingerprint",
-                    ]
-                )
+                "INSERT INTO {} ({insert_cols}) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING {p}",
+                staged_ops.from()
             )
         };
         let staged_op_next_ordinal = format!(
             "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM {} WHERE session_id=$1",
             staged_ops.from()
         );
-        staged_ops.record(acc, UseContext::Select, &["ordinal", "session_id"]);
+        staged_ops.record(acc, UseContext::Select, &["ordinal", "session_id"])?;
         let staged_ops_of_session = {
-            let p = staged_ops.projection(acc, None);
+            let p = staged_ops.projection(acc, None)?;
             format!(
                 "SELECT {p} FROM {} WHERE session_id=$1 ORDER BY ordinal, op_id",
                 staged_ops.from()
             )
         };
-        staged_ops.record(acc, UseContext::Select, &["session_id", "ordinal", "op_id"]);
+        staged_ops.record(acc, UseContext::Select, &["session_id", "ordinal", "op_id"])?;
         let staging_mark_committed = format!(
             "UPDATE {}
              SET status='committed', result=$1, finalized_at=$2
@@ -739,8 +779,8 @@ impl PgSqlPlan {
             acc,
             UseContext::Update,
             &["status", "result", "finalized_at"],
-        );
-        sess.record(acc, UseContext::Select, &["id", "status"]);
+        )?;
+        sess.record(acc, UseContext::Select, &["id", "status"])?;
         let staging_abort = format!(
             "UPDATE {} SET status='aborted', finalized_at=now()
                  WHERE id=$1 AND status='open'",
@@ -754,7 +794,7 @@ impl PgSqlPlan {
 
         // ---- upload（managed） ----
         let upl = &uploads;
-        let uproj = upl.projection(acc, None);
+        let uproj = upl.projection(acc, None)?;
         let upload_idem_for_update = format!(
             "SELECT {uproj} FROM {} WHERE workspace_id=$1 AND idempotency_key=$2 FOR UPDATE",
             upl.from()
@@ -763,33 +803,33 @@ impl PgSqlPlan {
             acc,
             UseContext::Select,
             &["workspace_id", "idempotency_key"],
-        );
+        )?;
         let upload_get = format!("SELECT {uproj} FROM {} WHERE id=$1", upl.from());
-        upl.record(acc, UseContext::Select, &["id"]);
+        upl.record(acc, UseContext::Select, &["id"])?;
         let upload_get_for_update =
             format!("SELECT {uproj} FROM {} WHERE id=$1 FOR UPDATE", upl.from());
+        let upload_insert_cols = upl.insert_columns(
+            acc,
+            &[
+                "id",
+                "workspace_id",
+                "path",
+                "staging_key",
+                "expected_hash",
+                "expected_size",
+                "mime_type",
+                "base_revision_id",
+                "status",
+                "actor",
+                "idempotency_key",
+                "request_fingerprint",
+                "expires_at",
+            ],
+        )?;
         let upload_insert = format!(
-            "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING \
-             {uproj}",
-            upl.from(),
-            upl.insert_columns(
-                acc,
-                &[
-                    "id",
-                    "workspace_id",
-                    "path",
-                    "staging_key",
-                    "expected_hash",
-                    "expected_size",
-                    "mime_type",
-                    "base_revision_id",
-                    "status",
-                    "actor",
-                    "idempotency_key",
-                    "request_fingerprint",
-                    "expires_at",
-                ]
-            )
+            "INSERT INTO {} ({upload_insert_cols}) VALUES \
+             ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING {uproj}",
+            upl.from()
         );
         let upload_mark_committed = format!(
             "UPDATE {} SET status='committed', result=$1, finalized_at=$2
@@ -800,8 +840,8 @@ impl PgSqlPlan {
             acc,
             UseContext::Update,
             &["status", "result", "finalized_at"],
-        );
-        upl.record(acc, UseContext::Select, &["id", "status"]);
+        )?;
+        upl.record(acc, UseContext::Select, &["id", "status"])?;
         let upload_abort = format!(
             "UPDATE {} SET status='aborted', finalized_at=now()
                  WHERE id=$1 AND status='pending'",
@@ -815,43 +855,43 @@ impl PgSqlPlan {
 
         // ---- object_leases（managed） ----
         let lease_sql = &leases;
-        let lproj = lease_sql.projection(acc, None);
+        let lproj = lease_sql.projection(acc, None)?;
         let lease_get = format!("SELECT {lproj} FROM {} WHERE id=$1", lease_sql.from());
-        lease_sql.record(acc, UseContext::Select, &["id"]);
+        lease_sql.record(acc, UseContext::Select, &["id"])?;
+        let lease_insert_cols = lease_sql.insert_columns(
+            acc,
+            &[
+                "id",
+                "workspace_id",
+                "content_key",
+                "expires_at",
+                "created_at",
+            ],
+        )?;
         let lease_insert = format!(
-            "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5)",
-            lease_sql.from(),
-            lease_sql.insert_columns(
-                acc,
-                &[
-                    "id",
-                    "workspace_id",
-                    "content_key",
-                    "expires_at",
-                    "created_at"
-                ]
-            )
+            "INSERT INTO {} ({lease_insert_cols}) VALUES ($1,$2,$3,$4,$5)",
+            lease_sql.from()
         );
         let lease_delete = format!("DELETE FROM {} WHERE id=$1", lease_sql.from());
-        lease_sql.record(acc, UseContext::Select, &["id"]);
+        lease_sql.record(acc, UseContext::Select, &["id"])?;
 
         // ---- referenced_object_keys 三段 ----
+        let rev_status_col = rev_sql.col("status")?;
+        let rev_content_key_col = rev_sql.col("content_key")?;
         let referenced_seg1 = format!(
             ") SELECT DISTINCT key FROM candidates c WHERE
              EXISTS (SELECT 1 FROM {} r
-                     WHERE r.{}='committed' AND r.{}=c.key)
+                     WHERE r.{rev_status_col}='committed' AND r.{rev_content_key_col}=c.key)
              OR EXISTS (SELECT 1 FROM {} o
                         JOIN {} s ON s.id=o.session_id
                         WHERE s.status='open' AND s.expires_at > ",
             rev_from,
-            rev_sql.col("status"),
-            rev_sql.col("content_key"),
             staged_ops.from(),
             sessions.from()
         );
-        rev_sql.record(acc, UseContext::Select, &["status", "content_key"]);
-        staged_ops.record(acc, UseContext::Select, &["session_id", "content_key"]);
-        sessions.record(acc, UseContext::Select, &["id", "status", "expires_at"]);
+        rev_sql.record(acc, UseContext::Select, &["status", "content_key"])?;
+        staged_ops.record(acc, UseContext::Select, &["session_id", "content_key"])?;
+        sessions.record(acc, UseContext::Select, &["id", "status", "expires_at"])?;
         let referenced_seg2 = format!(
             " AND o.content_key=c.key)
              OR EXISTS (SELECT 1 FROM {} u
@@ -862,14 +902,14 @@ impl PgSqlPlan {
             acc,
             UseContext::Select,
             &["status", "expires_at", "staging_key"],
-        );
+        )?;
         let referenced_seg3 = format!(
             " AND u.staging_key=c.key)
              OR EXISTS (SELECT 1 FROM {} l
                         WHERE l.content_key=c.key AND l.expires_at > ",
             leases.from()
         );
-        leases.record(acc, UseContext::Select, &["content_key", "expires_at"]);
+        leases.record(acc, UseContext::Select, &["content_key", "expires_at"])?;
 
         Ok(Self {
             usage,
@@ -948,61 +988,67 @@ impl PgSqlPlan {
 #[allow(clippy::type_complexity)]
 fn cols9(
     t: &TableSql,
-) -> (
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-) {
+) -> Result<
     (
-        t.col("id"),
-        t.col("workspace_id"),
-        t.col("parent_id"),
-        t.col("name"),
-        t.col("kind"),
-        t.col("current_revision_id"),
-        t.col("deleted_at"),
-        t.col("created_at"),
-        t.col("modified_at"),
-    )
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ),
+    FsError,
+> {
+    Ok((
+        t.col("id")?,
+        t.col("workspace_id")?,
+        t.col("parent_id")?,
+        t.col("name")?,
+        t.col("kind")?,
+        t.col("current_revision_id")?,
+        t.col("deleted_at")?,
+        t.col("created_at")?,
+        t.col("modified_at")?,
+    ))
 }
 
 #[allow(clippy::type_complexity)]
 fn cols12(
     t: &TableSql,
-) -> (
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-) {
+) -> Result<
     (
-        t.col("id"),
-        t.col("node_id"),
-        t.col("base_revision_id"),
-        t.col("storage"),
-        t.col("content_text"),
-        t.col("content_key"),
-        t.col("content_hash"),
-        t.col("size_bytes"),
-        t.col("mime_type"),
-        t.col("status"),
-        t.col("actor"),
-        t.col("created_at"),
-    )
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ),
+    FsError,
+> {
+    Ok((
+        t.col("id")?,
+        t.col("node_id")?,
+        t.col("base_revision_id")?,
+        t.col("storage")?,
+        t.col("content_text")?,
+        t.col("content_key")?,
+        t.col("content_hash")?,
+        t.col("size_bytes")?,
+        t.col("mime_type")?,
+        t.col("status")?,
+        t.col("actor")?,
+        t.col("created_at")?,
+    ))
 }
 
 #[cfg(test)]
@@ -1136,6 +1182,156 @@ mod tests {
                 assert!(!sql.contains("SELECT *"), "SELECT * leaked: {sql}");
                 assert!(!sql.contains("RETURNING *"), "RETURNING * leaked: {sql}");
             }
+        }
+    }
+
+    // ---- D-007（0022 Phase 2 / D-impl-4）：查列 fail-fast 负例 ----
+
+    use holtfs_core::contract::table_for;
+
+    /// 用真实 bound layout 构造 nodes 的 bound TableSql；`drop_logical` 模拟缺映射。
+    fn bound_nodes_sql(drop_logical: Option<&'static str>) -> TableSql {
+        let json = r#"{
+          "mode": "bound",
+          "file_graph": {
+            "nodes": {
+              "table": "public.workspace_files",
+              "columns": {
+                "id": "id", "workspace_id": "workspace_id",
+                "parent_id": "parent_file_id", "name": "basename",
+                "kind": "node_kind", "current_revision_id": "current_revision_id",
+                "deleted_at": "deleted_at", "created_at": "created_at",
+                "modified_at": "updated_at"
+              }
+            },
+            "revisions": {
+              "table": "public.workspace_revisions",
+              "columns": {
+                "id": "id", "node_id": "file_id",
+                "base_revision_id": "base_revision_id", "storage": "storage",
+                "content_text": "content", "content_key": "object_key",
+                "content_hash": "content_hash", "size_bytes": "size",
+                "mime_type": "mime", "status": "commit_status",
+                "actor": "actor", "created_at": "created_at"
+              }
+            },
+            "revision_metadata": {
+              "table": "public.workspace_revision_provenance",
+              "columns": {
+                "revision_id": "revision_id",
+                "integrity_status": "integrity_status",
+                "content_ownership": "content_ownership",
+                "created_at": "created_at"
+              }
+            }
+          }
+        }"#;
+        let layout: DbLayout = serde_json::from_str(json).expect("bound json");
+        let layout = layout
+            .validate(holtfs_core::Dialect::Postgres)
+            .expect("bound layout validates");
+        let full = layout
+            .file_graph()
+            .and_then(|graph| graph.as_full())
+            .expect("full closure");
+        let mut entries = full.nodes().columns().entries().to_vec();
+        if let Some(drop_logical) = drop_logical {
+            entries.retain(|(label, _)| *label != drop_logical);
+        }
+        TableSql::bound(
+            table_for("nodes", RevisionChain::Full).expect("nodes descriptor"),
+            full.nodes(),
+            entries,
+        )
+    }
+
+    fn assert_internal(error: &FsError, needle: &str) {
+        assert_eq!(
+            error.code,
+            ErrorCode::Internal,
+            "must be internal: {error:?}"
+        );
+        assert!(
+            error.message.contains(needle),
+            "message must locate {needle}: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn column_lookup_fails_fast_on_missing_bound_mapping() {
+        // (a) bound 缺映射：映射表缺 `name` 时，查 `name` 返回 internal（descriptor
+        // 成员但无映射）；projection 同路径。
+        let table = bound_nodes_sql(Some("name"));
+        assert_internal(
+            &table.col("name").expect_err("missing mapping must fail"),
+            "name",
+        );
+        let err = table
+            .projection(&mut Usage::default(), None)
+            .expect_err("projection must fail on missing mapping");
+        assert_internal(&err, "name");
+    }
+
+    #[test]
+    fn column_lookup_fails_fast_on_unknown_logical_column() {
+        // (b) 映射完整但请求 descriptor 之外的逻辑列：managed 与 bound 同规拒绝。
+        for table in [
+            bound_nodes_sql(None),
+            TableSql::managed(
+                "holtfs",
+                table_for("nodes", RevisionChain::Full).expect("nodes descriptor"),
+            ),
+        ] {
+            let err = table
+                .col("unknown_column")
+                .expect_err("unknown logical column must fail");
+            assert_internal(&err, "unknown_column");
+            // pcol / partial_projection / insert_columns / record 同路径传播。
+            assert!(table.pcol("n", "unknown_column").is_err());
+            assert!(
+                table
+                    .partial_projection(&mut Usage::default(), None, &["unknown_column"])
+                    .is_err()
+            );
+            assert!(
+                table
+                    .insert_columns(&mut Usage::default(), &["unknown_column"])
+                    .is_err()
+            );
+            assert!(
+                table
+                    .record(
+                        &mut Usage::default(),
+                        UseContext::Select,
+                        &["unknown_column"]
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn current_only_nodes_reject_full_revision_column_names() {
+        // (c) current_only 的 nodes descriptor 只含树列 + 内容列：`storage`/`status`
+        // 这类只属于 full revisions 的逻辑名必须拒绝（防止档位串列）。
+        let current_only_nodes = TableSql::managed(
+            "holtfs",
+            table_for("nodes", RevisionChain::CurrentOnly).expect("current_only nodes descriptor"),
+        );
+        for logical in ["storage", "status"] {
+            let err = current_only_nodes
+                .col(logical)
+                .expect_err("full-revision logical name must fail on current_only nodes");
+            assert_internal(&err, logical);
+        }
+        // 内容列是 current_only descriptor 的正式成员：查列成功。
+        for logical in ["content_text", "content_hash", "integrity_status"] {
+            assert_eq!(
+                current_only_nodes.col(logical).as_deref(),
+                Ok(logical),
+                "{logical} must resolve on current_only nodes"
+            );
         }
     }
 

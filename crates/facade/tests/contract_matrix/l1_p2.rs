@@ -571,6 +571,11 @@ pub(crate) async fn l1_cleanup_failure_gc_contract(
             .context("put multi-batch orphan")?;
         orphan_keys.push(key);
     }
+    // 时钟粒度防御：grace=1ns 要求对象的 last_modified 严格早于 GC 采样时刻；
+    // 粗粒度时钟下 put 与采样可能同 tick（对象被判为「太新」而跳过）。1ms 沉降
+    // 保证「老对象」前提可靠成立（2026-09-30 实测间歇失败：5 orphan 缺 1，该 orphan
+    // 未过 eligibility）。
+    tokio::time::sleep(Duration::from_millis(1)).await;
     let first_report = fs
         .gc_orphans(GcOptions::new(
             Duration::from_nanos(1),
@@ -634,6 +639,9 @@ pub(crate) async fn l1_gc_contract(
         )
         .await
         .context("put unmanaged-prefix object")?;
+    // 同 l1_cleanup_failure_gc_contract 的时钟粒度防御：1ns grace 要求 put 严格早于
+    // GC 采样时刻。
+    tokio::time::sleep(Duration::from_millis(1)).await;
     let too_young = fs
         .gc_orphans(GcOptions::new(
             Duration::from_mins(1),

@@ -383,6 +383,9 @@ async fn l1_adopt_and_gc_preserve_owned_and_borrowed_references() {
         )
         .await
         .expect("put orphan fixture");
+    // 时钟粒度防御：1ns grace 要求 put 的 last_modified 严格早于 GC 采样时刻
+    //（粗粒度时钟下同 tick 会被判为「太新」而跳过）。
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
 
     let options = GcOptions::new(
         std::time::Duration::from_nanos(1),
