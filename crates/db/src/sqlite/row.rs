@@ -2,8 +2,9 @@
 
 use holtfs_core::{
     Actor, ContentOwnership, ErrorCode, FsError, IntegrityStatus, Node, NodeKind, OpEntry, OpKind,
-    Revision, RevisionContent, RevisionStatus, StagedCommit, StagedOpRecord, StagingSessionInfo,
-    StagingStatus, Storage, UploadCommit, UploadRequest, UploadStatus, WorkspacePath,
+    Revision, RevisionChain, RevisionContent, RevisionStatus, StagedCommit, StagedOpRecord,
+    StagingSessionInfo, StagingStatus, Storage, StoredUploadResult, UploadRequest, UploadStatus,
+    WorkspacePath,
 };
 use sqlx::Row as _;
 use uuid::Uuid;
@@ -288,11 +289,15 @@ pub(crate) fn row_to_staged_op(row: &sqlx::sqlite::SqliteRow) -> Result<StagedOp
 
 pub(crate) fn row_to_upload_request(
     row: &sqlx::sqlite::SqliteRow,
+    revision_chain: RevisionChain,
 ) -> Result<UploadRequest, FsError> {
     let result = row
         .try_get::<Option<String>, _>("result")
         .map_err(|error| map_db_err("read upload result", &error))?
-        .map(|value| decode_sqlite_json::<UploadCommit>(&value, "upload result"))
+        .map(|value| {
+            let value: serde_json::Value = decode_sqlite_json(&value, "upload result")?;
+            StoredUploadResult::decode_json(value, revision_chain)
+        })
         .transpose()?;
     let expected_size = row
         .try_get::<i64, _>("expected_size")

@@ -567,7 +567,7 @@ impl WorkspaceFs {
             );
         }
         self.db
-            .get_node(self.ws, committed.node_id, DbReadCtx::autonomous())
+            .get_node(self.ws, committed.commit.node_id, DbReadCtx::autonomous())
             .await
     }
 
@@ -769,7 +769,7 @@ impl WorkspaceFs {
             )
         })?;
         self.db
-            .get_node(self.ws, result.node_id, DbReadCtx::autonomous())
+            .get_node(self.ws, result.commit.node_id, DbReadCtx::autonomous())
             .await
     }
 

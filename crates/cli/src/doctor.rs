@@ -9,7 +9,7 @@ use std::{
 use bytes::Bytes;
 use holtfs::{
     Actor, Dialect, ErrorCode, FsConfig, FsError, StorageAdapter, ValidatedFileGraph,
-    ValidatedLayout, database_dialect, open, quote_pg_ident,
+    ValidatedFullFileGraph, ValidatedLayout, database_dialect, open, quote_pg_ident,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -192,11 +192,15 @@ async fn check_database(config: &FsConfig, checks: &mut Vec<DoctorCheck>) -> boo
         dialect,
         &config.db.schema,
         bound.and_then(|layout| {
-            layout.file_graph().map(|graph| {
-                (
-                    graph.nodes().qualified_ref(),
-                    graph.nodes().columns().name.clone(),
-                )
+            layout.file_graph().map(|graph| match graph {
+                ValidatedFileGraph::Full(full) => (
+                    full.nodes().qualified_ref(),
+                    full.nodes().columns().name.clone(),
+                ),
+                ValidatedFileGraph::CurrentOnly(current) => (
+                    current.nodes().qualified_ref(),
+                    current.nodes().columns().name.clone(),
+                ),
             })
         }),
         checks,
@@ -211,11 +215,16 @@ async fn check_database(config: &FsConfig, checks: &mut Vec<DoctorCheck>) -> boo
             &mut connection,
             &config.db.schema,
             bound.and_then(|layout| {
-                layout.file_graph().map(|graph| {
-                    (
-                        graph.revisions().table().to_string(),
-                        graph.revisions().columns().content_text.clone(),
-                    )
+                layout.file_graph().map(|graph| match graph {
+                    ValidatedFileGraph::Full(full) => (
+                        full.revisions().table().to_string(),
+                        full.revisions().columns().content_text.clone(),
+                    ),
+                    // current_only 的内容列在 nodes 表上（schema/0005 §2）。
+                    ValidatedFileGraph::CurrentOnly(current) => (
+                        current.nodes().table().to_string(),
+                        current.nodes().columns().content_text.clone(),
+                    ),
                 })
             }),
             checks,
@@ -227,12 +236,15 @@ async fn check_database(config: &FsConfig, checks: &mut Vec<DoctorCheck>) -> boo
             bound.map(|layout| {
                 layout
                     .file_graph()
-                    .map(|graph| {
-                        vec![
-                            graph.nodes().qualified_ref(),
-                            graph.revisions().qualified_ref(),
-                            graph.revision_metadata().qualified_ref(),
-                        ]
+                    .map(|graph| match graph {
+                        ValidatedFileGraph::Full(full) => vec![
+                            full.nodes().qualified_ref(),
+                            full.revisions().qualified_ref(),
+                            full.revision_metadata().qualified_ref(),
+                        ],
+                        ValidatedFileGraph::CurrentOnly(current) => {
+                            vec![current.nodes().qualified_ref()]
+                        }
                     })
                     .unwrap_or_default()
             }),
@@ -487,10 +499,12 @@ async fn check_bound_layout(
         )),
         Err(error) => {
             let mut message = format!("privilege gate failed: {}", error.message);
-            if let Ok(provenance) = privilege_provenance(connection, layout).await {
-                if !provenance.is_empty() {
-                    use std::fmt::Write as _;
-                    let _ = write!(message, "; current grants: {}", provenance.join(", "));
+            if let Some(full) = layout.file_graph().and_then(ValidatedFileGraph::as_full) {
+                if let Ok(provenance) = privilege_provenance(connection, full).await {
+                    if !provenance.is_empty() {
+                        use std::fmt::Write as _;
+                        let _ = write!(message, "; current grants: {}", provenance.join(", "));
+                    }
                 }
             }
             checks.push(DoctorCheck {
@@ -501,11 +515,24 @@ async fn check_bound_layout(
         }
     }
 
+    // 4–6（约束定义核对 / 存量行不变量 / 写探测）的 current_only 分支在 0022 Phase 6
+    // 落地；本构建对该档位 fail-closed——上面的 catalog/privilege 门禁已先行拒绝。
+    let Some(full) = layout.file_graph().and_then(ValidatedFileGraph::as_full) else {
+        checks.push(DoctorCheck {
+            name: "layout_constraints",
+            status: CheckStatus::Fail,
+            message: "current_only bound layout: constraint, invariant, and write-probe checks \
+                      are not implemented by this build"
+                .to_string(),
+        });
+        return;
+    };
+
     // 4. 约束按定义核对（PK/sibling 唯一/单元内 FK/契约 CHECK；不按名字）。
-    check_layout_constraints(connection, layout, checks).await;
+    check_layout_constraints(connection, full, checks).await;
 
     // 5. 存量行不变量（只读扫描，报告计数与样例 id，不回显内容）。
-    check_layout_data_invariants(connection, layout, checks).await;
+    check_layout_data_invariants(connection, full, checks).await;
 
     // 6. 事务内 representative write probes（结尾 ROLLBACK）。
     check_layout_write_probes(config, checks).await;
@@ -517,11 +544,8 @@ async fn check_bound_layout(
 /// privilege provenance：bound 表上当前生效的列级授权（grantor/privilege/column）。
 async fn privilege_provenance(
     connection: &mut sqlx::AnyConnection,
-    layout: &ValidatedLayout,
+    graph: &ValidatedFullFileGraph,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let Some(graph) = layout.file_graph() else {
-        return Ok(Vec::new());
-    };
     let tables = [
         (graph.nodes().schema(), graph.nodes().table()),
         (graph.revisions().schema(), graph.revisions().table()),
@@ -559,12 +583,9 @@ async fn privilege_provenance(
 #[allow(clippy::too_many_lines)]
 async fn check_layout_constraints(
     connection: &mut sqlx::AnyConnection,
-    layout: &ValidatedLayout,
+    graph: &ValidatedFullFileGraph,
     checks: &mut Vec<DoctorCheck>,
 ) {
-    let Some(graph) = layout.file_graph() else {
-        return;
-    };
     let nodes = graph.nodes().qualified_ref();
     let revisions = graph.revisions().qualified_ref();
     let metadata = graph.revision_metadata().qualified_ref();
@@ -685,7 +706,7 @@ async fn check_layout_constraints(
 /// token 全部由 layout 映射生成（与 sibling 唯一索引检查同源）：写死 fixture 的物理列名
 /// 会让任何不用 fixture 命名的 bound layout 在此误报 FAIL，与「按定义不按名」的设计相悖。
 /// `!~~` 与 `x01-` 是 PG 对 `NOT LIKE` 与控制字符类的规范化渲染，与列名无关，保持字面量。
-fn contract_check_tokens(graph: &ValidatedFileGraph) -> [(String, Vec<String>); 3] {
+fn contract_check_tokens(graph: &ValidatedFullFileGraph) -> [(String, Vec<String>); 3] {
     let nodes = graph.nodes().columns();
     let revisions = graph.revisions().columns();
     let metadata = graph.revision_metadata().columns();
@@ -794,12 +815,9 @@ async fn check_tokens_present(
 #[allow(clippy::too_many_lines)]
 async fn check_layout_data_invariants(
     connection: &mut sqlx::AnyConnection,
-    layout: &ValidatedLayout,
+    graph: &ValidatedFullFileGraph,
     checks: &mut Vec<DoctorCheck>,
 ) {
-    let Some(graph) = layout.file_graph() else {
-        return;
-    };
     let nodes = graph.nodes().qualified_ref();
     let revisions = graph.revisions().qualified_ref();
     let metadata = graph.revision_metadata().qualified_ref();
@@ -1260,7 +1278,11 @@ mod tests {
         let validated = layout
             .validate(Dialect::Postgres)
             .expect("layout must validate");
-        let graph = validated.file_graph().expect("bound graph");
+        let graph = validated
+            .file_graph()
+            .expect("bound graph")
+            .as_full()
+            .expect("full closure");
         let tokens = contract_check_tokens(graph);
 
         let (nodes_table, nodes_tokens) = &tokens[0];

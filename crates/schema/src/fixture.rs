@@ -15,6 +15,7 @@
 
 use holtfs_core::{
     ErrorCode, FsError,
+    capabilities::RevisionChain,
     contract::{self, LogicalTable, UseContext},
     layout::{
         DbLayout, FileGraphBinding, MetadataColumns, NodeColumns, RevisionColumns, TableBinding,
@@ -40,17 +41,33 @@ impl BoundFixture {
         let Some(graph) = self.layout.file_graph.as_ref() else {
             return Vec::new();
         };
+        let FileGraphBinding::Full {
+            nodes,
+            revisions,
+            revision_metadata,
+        } = graph
+        else {
+            // 过渡态约定（0022 Phase 1）：current_only 的 fixture 发射器在 Phase 5 才接入
+            //（emit_current_only_fixture + 收窄 manifest），在此之前收到 CurrentOnly
+            // 绑定返回空 Vec——这是「尚未实现」的显式标记，不是 fail-open：Phase 5 必须
+            // 把它替换为真实的收窄 manifest，届时本分支删除。
+            return Vec::new();
+        };
         let tables: [(Option<&'static LogicalTable>, &dyn BindingColumns, &str); 3] = [
-            (contract::table("nodes"), &graph.nodes, &graph.nodes.table),
             (
-                contract::table("revisions"),
-                &graph.revisions,
-                &graph.revisions.table,
+                contract::table_for("nodes", RevisionChain::Full),
+                nodes,
+                &nodes.table,
             ),
             (
-                contract::table("revision_metadata"),
-                &graph.revision_metadata,
-                &graph.revision_metadata.table,
+                contract::table_for("revisions", RevisionChain::Full),
+                revisions,
+                &revisions.table,
+            ),
+            (
+                contract::table_for("revision_metadata", RevisionChain::Full),
+                revision_metadata,
+                &revision_metadata.table,
             ),
         ];
         let mut out = Vec::new();
@@ -151,62 +168,54 @@ fn column_ddl_line(
 pub fn fixture_layout(host_schema: &str) -> DbLayout {
     DbLayout::builder()
         .mode(holtfs_core::layout::LayoutMode::Bound)
-        .file_graph(
-            FileGraphBinding::builder()
-                .nodes(
-                    TableBinding::builder()
-                        .table(format!("{host_schema}.workspace_files"))
-                        .columns(
-                            NodeColumns::builder()
-                                .id("id")
-                                .workspace_id("workspace_id")
-                                .parent_id("parent_file_id")
-                                .name("basename")
-                                .kind("node_kind")
-                                .current_revision_id("current_revision_id")
-                                .deleted_at("deleted_at")
-                                .created_at("created_at")
-                                .modified_at("updated_at")
-                                .build(),
-                        )
-                        .build(),
-                )
-                .revisions(
-                    TableBinding::builder()
-                        .table(format!("{host_schema}.workspace_revisions"))
-                        .columns(
-                            RevisionColumns::builder()
-                                .id("id")
-                                .node_id("file_id")
-                                .base_revision_id("base_revision_id")
-                                .storage("storage")
-                                .content_text("content")
-                                .content_key("object_key")
-                                .content_hash("content_hash")
-                                .size_bytes("size")
-                                .mime_type("mime")
-                                .status("commit_status")
-                                .actor("actor")
-                                .created_at("created_at")
-                                .build(),
-                        )
-                        .build(),
-                )
-                .revision_metadata(
-                    TableBinding::builder()
-                        .table(format!("{host_schema}.workspace_revision_provenance"))
-                        .columns(
-                            MetadataColumns::builder()
-                                .revision_id("revision_id")
-                                .integrity_status("integrity_status")
-                                .content_ownership("content_ownership")
-                                .created_at("created_at")
-                                .build(),
-                        )
+        .file_graph(FileGraphBinding::full(
+            TableBinding::builder()
+                .table(format!("{host_schema}.workspace_files"))
+                .columns(
+                    NodeColumns::builder()
+                        .id("id")
+                        .workspace_id("workspace_id")
+                        .parent_id("parent_file_id")
+                        .name("basename")
+                        .kind("node_kind")
+                        .current_revision_id("current_revision_id")
+                        .deleted_at("deleted_at")
+                        .created_at("created_at")
+                        .modified_at("updated_at")
                         .build(),
                 )
                 .build(),
-        )
+            TableBinding::builder()
+                .table(format!("{host_schema}.workspace_revisions"))
+                .columns(
+                    RevisionColumns::builder()
+                        .id("id")
+                        .node_id("file_id")
+                        .base_revision_id("base_revision_id")
+                        .storage("storage")
+                        .content_text("content")
+                        .content_key("object_key")
+                        .content_hash("content_hash")
+                        .size_bytes("size")
+                        .mime_type("mime")
+                        .status("commit_status")
+                        .actor("actor")
+                        .created_at("created_at")
+                        .build(),
+                )
+                .build(),
+            TableBinding::builder()
+                .table(format!("{host_schema}.workspace_revision_provenance"))
+                .columns(
+                    MetadataColumns::builder()
+                        .revision_id("revision_id")
+                        .integrity_status("integrity_status")
+                        .content_ownership("content_ownership")
+                        .created_at("created_at")
+                        .build(),
+                )
+                .build(),
+        ))
         .build()
 }
 
@@ -224,8 +233,19 @@ pub fn emit_file_graph_fixture(host_schema: &str) -> Result<BoundFixture, FsErro
             "fixture_layout must always carry a file_graph binding",
         )
     })?;
+    let FileGraphBinding::Full {
+        nodes,
+        revisions,
+        revision_metadata,
+    } = graph
+    else {
+        return Err(FsError::new(
+            ErrorCode::Internal,
+            "emit_file_graph_fixture only emits the full three-table closure",
+        ));
+    };
     let files = format!("{}.workspace_files", quote_pg_ident(host_schema));
-    let revisions = format!("{}.workspace_revisions", quote_pg_ident(host_schema));
+    let revisions_table = format!("{}.workspace_revisions", quote_pg_ident(host_schema));
     let provenance = format!(
         "{}.workspace_revision_provenance",
         quote_pg_ident(host_schema)
@@ -236,15 +256,11 @@ pub fn emit_file_graph_fixture(host_schema: &str) -> Result<BoundFixture, FsErro
     let metadata_def = expect_logical("revision_metadata")?;
 
     let nodes_columns: std::collections::BTreeMap<&str, &str> =
-        graph.nodes.columns.entries().into_iter().collect();
+        nodes.columns.entries().into_iter().collect();
     let revisions_columns: std::collections::BTreeMap<&str, &str> =
-        graph.revisions.columns.entries().into_iter().collect();
-    let metadata_columns: std::collections::BTreeMap<&str, &str> = graph
-        .revision_metadata
-        .columns
-        .entries()
-        .into_iter()
-        .collect();
+        revisions.columns.entries().into_iter().collect();
+    let metadata_columns: std::collections::BTreeMap<&str, &str> =
+        revision_metadata.columns.entries().into_iter().collect();
 
     let mut ddl = vec![format!(
         "CREATE SCHEMA IF NOT EXISTS {}",
@@ -341,17 +357,17 @@ pub fn emit_file_graph_fixture(host_schema: &str) -> Result<BoundFixture, FsErro
             .to_string(),
     );
     ddl.push(format!(
-        "CREATE TABLE IF NOT EXISTS {revisions} (\n    {}\n)",
+        "CREATE TABLE IF NOT EXISTS {revisions_table} (\n    {}\n)",
         revisions_body.join(",\n    ")
     ));
     ddl.push(format!(
-        "CREATE INDEX IF NOT EXISTS workspace_revisions_file_idx ON {revisions} (file_id, \
+        "CREATE INDEX IF NOT EXISTS workspace_revisions_file_idx ON {revisions_table} (file_id, \
          created_at DESC)"
     ));
     // 循环依赖 FK 后置（同 canonical 0001）。
     ddl.push(format!(
         "ALTER TABLE {files} ADD CONSTRAINT workspace_files_current_revision_fk
-            FOREIGN KEY (current_revision_id) REFERENCES {revisions}(id)"
+            FOREIGN KEY (current_revision_id) REFERENCES {revisions_table}(id)"
     ));
 
     // ---- workspace_revision_provenance（revision_metadata） ----
@@ -363,7 +379,7 @@ pub fn emit_file_graph_fixture(host_schema: &str) -> Result<BoundFixture, FsErro
         )
     })?;
     provenance_body.push(format!(
-        "{} UUID PRIMARY KEY REFERENCES {revisions}(id) ON DELETE RESTRICT",
+        "{} UUID PRIMARY KEY REFERENCES {revisions_table}(id) ON DELETE RESTRICT",
         quote_pg_ident(provenance_id)
     ));
     for column in metadata_def
@@ -405,7 +421,7 @@ pub fn emit_file_graph_fixture(host_schema: &str) -> Result<BoundFixture, FsErro
 }
 
 fn expect_logical(name: &str) -> Result<&'static LogicalTable, FsError> {
-    contract::table(name).ok_or_else(|| {
+    contract::table_for(name, RevisionChain::Full).ok_or_else(|| {
         FsError::new(
             ErrorCode::Internal,
             format!("contract descriptor is missing logical table {name}"),

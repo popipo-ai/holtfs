@@ -4,11 +4,11 @@ use std::{collections::HashSet, fmt::Write as _};
 
 use async_trait::async_trait;
 use holtfs_core::{
-    DbAdapter, DbLayout, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit, NewRevision, NewUpload,
-    Node, NodeEntry, NodeKind, ObjectLease, OpCtx, OpEntry, OpFilter, OpKind, Revision,
-    RevisionContent, StagedCommit, StagedOp, StagedOpRecord, StagingSessionInfo, StagingStatus,
-    UploadCommit, UploadRequest, UploadStatus, WorkspacePath, validate_name_glob,
-    validate_schema_name,
+    ContentWriteResult, CurrentContent, DbAdapter, DbLayout, DbReadCtx, Dialect, ErrorCode,
+    FsError, GrepHit, NewRevision, NewUpload, Node, NodeEntry, NodeKind, ObjectLease, OpCtx,
+    OpEntry, OpFilter, OpKind, Revision, RevisionChain, RevisionContent, StagedCommit, StagedOp,
+    StagedOpRecord, StagingSessionInfo, StagingStatus, StoredUploadResult, UploadCommit,
+    UploadRequest, UploadStatus, WorkspacePath, validate_name_glob, validate_schema_name,
 };
 use sqlx::{
     Postgres, QueryBuilder, Row as _,
@@ -39,13 +39,15 @@ use crate::{
 
 /// PostgreSQL `DbAdapter`。
 ///
-/// SQL 文本在 open 期由 [`PgSqlPlan::compile`] 一次性物化（managed 与 bound 共用一条
+/// SQL 文本在 open 期由 `PgSqlPlan::compile` 一次性物化（managed 与 bound 共用一条
 /// 投影代码路径）；热路径只取预编译字符串 + bind。layout 只经构造器进入，
 /// 不进 `DbAdapter` trait 方法（红线 8 object safety 不变量）。
 #[derive(Debug)]
 pub struct PostgresAdapter {
     pool: PgPool,
     sql: PgSqlPlan,
+    /// 布局档位（upload 结果 envelope 的按档解码依据；schema/0005 §3.3）。
+    revision_chain: RevisionChain,
 }
 
 impl PostgresAdapter {
@@ -89,6 +91,7 @@ impl PostgresAdapter {
         Ok(Self {
             pool,
             sql: PgSqlPlan::compile(&validated, schema)?,
+            revision_chain: validated.revision_chain(),
         })
     }
 
@@ -108,6 +111,7 @@ impl PostgresAdapter {
         Ok(Self {
             pool,
             sql: PgSqlPlan::compile(&validated, schema)?,
+            revision_chain: validated.revision_chain(),
         })
     }
 }
@@ -260,7 +264,11 @@ impl DbAdapter for PostgresAdapter {
         Ok(out)
     }
 
-    async fn read_current(&self, node: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
+    async fn read_current(
+        &self,
+        node: Uuid,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<CurrentContent, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
         let row = sqlx::query(&self.sql.rev_read_current)
             .bind(node)
@@ -270,7 +278,7 @@ impl DbAdapter for PostgresAdapter {
         let Some(row) = row else {
             return Err(FsError::not_found(format!("current revision of {node}")));
         };
-        row_to_revision(&row)
+        row_to_revision(&row).map(CurrentContent::Versioned)
     }
 
     async fn read_revision(&self, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
@@ -429,12 +437,12 @@ impl DbAdapter for PostgresAdapter {
         Ok(node)
     }
 
-    async fn write_revision(
+    async fn write_content(
         &self,
         node: Uuid,
         rev: NewRevision,
         ctx: OpCtx<'_>,
-    ) -> Result<Revision, FsError> {
+    ) -> Result<ContentWriteResult, FsError> {
         rev.validate_committed()?;
         let revision_fp = rev.request_fingerprint();
         let fp = ctx.semantic_fingerprint().map_or_else(
@@ -453,19 +461,19 @@ impl DbAdapter for PostgresAdapter {
             .bind(node)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| map_db_err("write_revision read node", &e))?;
+            .map_err(|e| map_db_err("write_content read node", &e))?;
         let Some(row) = row else {
             return Err(FsError::not_found(format!("node {node}")));
         };
         let cur: Option<Uuid> = row
             .try_get("current_revision_id")
-            .map_err(|e| map_db_err("write_revision cur", &e))?;
+            .map_err(|e| map_db_err("write_content cur", &e))?;
         let ws: Uuid = row
             .try_get("workspace_id")
-            .map_err(|e| map_db_err("write_revision ws", &e))?;
+            .map_err(|e| map_db_err("write_content ws", &e))?;
         let kind: String = row
             .try_get("kind")
-            .map_err(|e| map_db_err("write_revision kind", &e))?;
+            .map_err(|e| map_db_err("write_content kind", &e))?;
         if kind != NodeKind::File.as_str() {
             return Err(FsError::new(
                 ErrorCode::WrongKind,
@@ -491,10 +499,10 @@ impl DbAdapter for PostgresAdapter {
                 .bind(rid)
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(|e| map_db_err("write_revision replay readback", &e))?;
+                .map_err(|e| map_db_err("write_content replay readback", &e))?;
             let out = row_to_revision(&row)?;
             tx.commit().await?;
-            return Ok(out);
+            return Ok(ContentWriteResult::Versioned(out));
         }
 
         // CAS 检查：base=None 表示不检查（强制覆盖）；Some(expected) 才比较。
@@ -528,14 +536,14 @@ impl DbAdapter for PostgresAdapter {
             .bind(ctx.actor.as_str())
             .execute(&mut *tx)
             .await
-            .map_err(|e| map_db_err("write_revision insert", &e))?;
+            .map_err(|e| map_db_err("write_content insert", &e))?;
         sqlx::query(&self.sql.meta_insert)
             .bind(rid)
             .bind(rev.integrity_status.as_str())
             .bind(rev.content_ownership.as_str())
             .execute(&mut *tx)
             .await
-            .map_err(|e| map_db_err("write_revision metadata", &e))?;
+            .map_err(|e| map_db_err("write_content metadata", &e))?;
         let updated = if let Some(expected) = rev.base_revision_id {
             sqlx::query(&self.sql.nodes_set_current_cas)
                 .bind(rid)
@@ -550,7 +558,7 @@ impl DbAdapter for PostgresAdapter {
                 .execute(&mut *tx)
                 .await
         }
-        .map_err(|e| map_db_err("write_revision set current", &e))?;
+        .map_err(|e| map_db_err("write_content set current", &e))?;
         if updated.rows_affected() != 1 {
             return Err(FsError::conflict(
                 format!("node {node}"),
@@ -574,10 +582,10 @@ impl DbAdapter for PostgresAdapter {
             .bind(rid)
             .fetch_one(&mut *tx)
             .await
-            .map_err(|e| map_db_err("write_revision readback", &e))?;
+            .map_err(|e| map_db_err("write_content readback", &e))?;
         let out = row_to_revision(&row)?;
         tx.commit().await?;
-        Ok(out)
+        Ok(ContentWriteResult::Versioned(out))
     }
 
     async fn move_node(
@@ -1120,7 +1128,7 @@ impl DbAdapter for PostgresAdapter {
                 .await
                 .map_err(|error| map_db_err("replay upload request", &error))?
             {
-                let request = row_to_upload_request(&row)?;
+                let request = row_to_upload_request(&row, self.revision_chain)?;
                 if request.request_fingerprint != fingerprint {
                     return Err(FsError::idempotency_conflict(key));
                 }
@@ -1134,7 +1142,7 @@ impl DbAdapter for PostgresAdapter {
             .await
             .map_err(|error| map_db_err("replay upload id", &error))?
         {
-            let request = row_to_upload_request(&row)?;
+            let request = row_to_upload_request(&row, self.revision_chain)?;
             if request.request_fingerprint != fingerprint {
                 return Err(FsError::idempotency_conflict(upload.id.to_string()));
             }
@@ -1163,7 +1171,7 @@ impl DbAdapter for PostgresAdapter {
             .fetch_one(&mut *tx)
             .await
             .map_err(|error| map_db_err("create upload request", &error))?;
-        let request = row_to_upload_request(&row)?;
+        let request = row_to_upload_request(&row, self.revision_chain)?;
         tx.commit().await?;
         Ok(request)
     }
@@ -1176,7 +1184,7 @@ impl DbAdapter for PostgresAdapter {
             .await
             .map_err(|error| map_db_err("get upload request", &error))?
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
-        row_to_upload_request(&row)
+        row_to_upload_request(&row, self.revision_chain)
     }
 
     async fn commit_upload(
@@ -1184,7 +1192,7 @@ impl DbAdapter for PostgresAdapter {
         upload: Uuid,
         revision: NewRevision,
         ctx: OpCtx<'_>,
-    ) -> Result<UploadCommit, FsError> {
+    ) -> Result<StoredUploadResult, FsError> {
         let max_nodes_per_workspace = ctx.max_nodes_per_workspace();
         let actor = ctx.actor;
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
@@ -1194,7 +1202,7 @@ impl DbAdapter for PostgresAdapter {
             .await
             .map_err(|error| map_db_err("lock upload request for commit", &error))?
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
-        let request = row_to_upload_request(&row)?;
+        let request = row_to_upload_request(&row, self.revision_chain)?;
         if request.status == UploadStatus::Committed {
             let result = request.result.ok_or_else(|| {
                 FsError::new(
@@ -1232,7 +1240,14 @@ impl DbAdapter for PostgresAdapter {
         )
         .await?;
         let committed_at = chrono::Utc::now();
-        let result = UploadCommit::new(upload, node_id, revision_id, committed_at);
+        // full 档：真实 revision、无回执；持久 JSON 与既有 UploadCommit 形状逐字节一致
+        //（schema/0005 §3.3「full 编码不新增嵌套 commit 层」）。
+        let result = StoredUploadResult::versioned(UploadCommit::new(
+            upload,
+            node_id,
+            Some(revision_id),
+            committed_at,
+        ))?;
         sqlx::query(&self.sql.upload_mark_committed)
             .bind(serde_json::to_value(&result).map_err(|error| {
                 FsError::new(
@@ -1257,7 +1272,7 @@ impl DbAdapter for PostgresAdapter {
             .await
             .map_err(|error| map_db_err("lock upload request for abort", &error))?
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
-        let request = row_to_upload_request(&row)?;
+        let request = row_to_upload_request(&row, self.revision_chain)?;
         if upload_abort_action(request.status)? == TerminalAction::Apply {
             sqlx::query(&self.sql.upload_abort)
                 .bind(upload)
@@ -1281,7 +1296,7 @@ impl DbAdapter for PostgresAdapter {
             .await
             .map_err(|error| map_db_err("lock upload request for expiry", &error))?
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
-        let request = row_to_upload_request(&row)?;
+        let request = row_to_upload_request(&row, self.revision_chain)?;
         if upload_expire_action(request.status, request.expires_at, now)? == TerminalAction::Apply {
             sqlx::query(&self.sql.upload_expire)
                 .bind(now)

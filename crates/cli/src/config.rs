@@ -574,9 +574,15 @@ file_graph:
         .expect("layout file config");
         assert_eq!(config.db.layout.mode, holtfs::LayoutMode::Bound);
         let graph = config.db.layout.file_graph.as_ref().expect("file_graph");
-        assert_eq!(graph.nodes.table, "public.workspace_files");
-        assert_eq!(graph.nodes.columns.name, "basename");
-        assert_eq!(graph.revisions.columns.node_id, "file_id");
+        let holtfs::FileGraphBinding::Full {
+            nodes, revisions, ..
+        } = graph
+        else {
+            panic!("layout file fixture is the full closure");
+        };
+        assert_eq!(nodes.table, "public.workspace_files");
+        assert_eq!(nodes.columns.name, "basename");
+        assert_eq!(revisions.columns.node_id, "file_id");
     }
 
     #[test]

@@ -21,8 +21,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt as _;
 use holtfs_core::{
-    Actor, ByteStream, DbAdapter, ErrorCode, FsError, ObjectInfoStream, OpCtx, S3Config,
-    StorageAdapter, StorageCaps, WorkspacePath,
+    Actor, ByteStream, ContentWriteResult, CurrentContent, DbAdapter, ErrorCode, FsError,
+    ObjectInfoStream, OpCtx, Revision, S3Config, StorageAdapter, StorageCaps, WorkspacePath,
 };
 use holtfs_db::{PostgresAdapter, SqliteAdapter};
 use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
@@ -162,6 +162,22 @@ pub(crate) fn idempotent_ctx(key: &str) -> OpCtx<'static> {
     op_ctx().with_idempotency_key(key)
 }
 
+/// full 档位的两态解包：本矩阵的既有臂全部携带 revision 链（0022 Phase 5 才引入
+/// current_only 臂），Unversioned 分支在这些臂上不可达。
+pub(crate) fn expect_versioned_content(content: CurrentContent) -> Result<Revision> {
+    match content {
+        CurrentContent::Versioned(revision) => Ok(revision),
+        CurrentContent::Unversioned(_) => bail!("expected a versioned current content"),
+    }
+}
+
+pub(crate) fn expect_versioned_write(result: ContentWriteResult) -> Result<Revision> {
+    match result {
+        ContentWriteResult::Versioned(revision) => Ok(revision),
+        ContentWriteResult::Unversioned(_) => bail!("expected a versioned write result"),
+    }
+}
+
 pub(crate) fn byte_limit(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN)
 }
@@ -236,20 +252,26 @@ pub(crate) fn constraint_names(kind: DbKind, db: &DbHandle) -> ConstraintNames {
                 .file_graph
                 .as_ref()
                 .expect("PostgresBound handle must carry a file_graph binding");
+            let holtfs_core::FileGraphBinding::Full {
+                nodes, revisions, ..
+            } = graph
+            else {
+                panic!("PostgresBound is the full closure");
+            };
             ConstraintNames {
-                nodes: graph.nodes.table.clone(),
-                revisions: graph.revisions.table.clone(),
+                nodes: nodes.table.clone(),
+                revisions: revisions.table.clone(),
                 op_log: format!("{}.op_log", db.schema),
-                node_name: graph.nodes.columns.name.clone(),
-                node_kind: graph.nodes.columns.kind.clone(),
-                node_created: graph.nodes.columns.created_at.clone(),
-                node_modified: graph.nodes.columns.modified_at.clone(),
-                rev_node_id: graph.revisions.columns.node_id.clone(),
-                rev_content_text: graph.revisions.columns.content_text.clone(),
-                rev_content_key: graph.revisions.columns.content_key.clone(),
-                rev_size: graph.revisions.columns.size_bytes.clone(),
-                rev_mime: graph.revisions.columns.mime_type.clone(),
-                rev_status: graph.revisions.columns.status.clone(),
+                node_name: nodes.columns.name.clone(),
+                node_kind: nodes.columns.kind.clone(),
+                node_created: nodes.columns.created_at.clone(),
+                node_modified: nodes.columns.modified_at.clone(),
+                rev_node_id: revisions.columns.node_id.clone(),
+                rev_content_text: revisions.columns.content_text.clone(),
+                rev_content_key: revisions.columns.content_key.clone(),
+                rev_size: revisions.columns.size_bytes.clone(),
+                rev_mime: revisions.columns.mime_type.clone(),
+                rev_status: revisions.columns.status.clone(),
                 insert_timestamps: false,
             }
         }

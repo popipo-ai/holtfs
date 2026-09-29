@@ -13,8 +13,9 @@ use std::{collections::BTreeMap, fmt::Write as _};
 
 use holtfs_core::{
     ErrorCode, FsError,
-    contract::{ColumnUse, LogicalTable, UseContext, table as contract_table},
-    layout::{ValidatedLayout, quote_pg_ident},
+    capabilities::RevisionChain,
+    contract::{ColumnUse, LogicalTable, UseContext, table_for as contract_table_for},
+    layout::{ValidatedFileGraph, ValidatedLayout, quote_pg_ident},
 };
 
 /// 每张逻辑表的 SQL 渲染面。
@@ -287,7 +288,7 @@ impl PgSqlPlan {
     pub(crate) fn compile(layout: &ValidatedLayout, schema: &str) -> Result<Self, FsError> {
         let mut usage = Usage::default();
         let def = |name: &str| -> Result<&'static LogicalTable, FsError> {
-            contract_table(name).ok_or_else(|| {
+            contract_table_for(name, RevisionChain::Full).ok_or_else(|| {
                 FsError::new(
                     ErrorCode::Internal,
                     format!("contract descriptor is missing logical table {name}"),
@@ -295,7 +296,24 @@ impl PgSqlPlan {
             })
         };
 
-        let nodes = match layout.file_graph() {
+        // current_only 的 SQL 分形在 0022 Phase 3 落地；本阶段不编译该档位的计划。
+        // 到达这里的 layout 已通过边界校验，拒绝不是配置错误而是未实现的能力面。
+        let full_graph = match layout.file_graph() {
+            Some(ValidatedFileGraph::Full(closure)) => Some(closure),
+            Some(ValidatedFileGraph::CurrentOnly(_)) => {
+                return Err(FsError::new(
+                    ErrorCode::Unsupported,
+                    "current_only bound layouts are not compiled by this runtime build",
+                )
+                .with_hint(
+                    "use revision_chain full, or upgrade to a runtime that implements the \
+                     current_only plan split",
+                ));
+            }
+            None => None,
+        };
+
+        let nodes = match full_graph {
             Some(graph) => TableSql::bound(
                 def("nodes")?,
                 graph.nodes(),
@@ -303,7 +321,7 @@ impl PgSqlPlan {
             ),
             None => TableSql::managed(schema, def("nodes")?),
         };
-        let revisions = match layout.file_graph() {
+        let revisions = match full_graph {
             Some(graph) => TableSql::bound(
                 def("revisions")?,
                 graph.revisions(),
@@ -311,7 +329,7 @@ impl PgSqlPlan {
             ),
             None => TableSql::managed(schema, def("revisions")?),
         };
-        let metadata = match layout.file_graph() {
+        let metadata = match full_graph {
             Some(graph) => TableSql::bound(
                 def("revision_metadata")?,
                 graph.revision_metadata(),
@@ -1243,7 +1261,8 @@ mod tests {
                 "upload_requests",
                 "object_leases",
             ] {
-                let table = contract_table(table_name).expect("descriptor table");
+                let table =
+                    contract_table_for(table_name, RevisionChain::Full).expect("descriptor table");
                 for column in table.columns {
                     let rendered = usage
                         .get(&(table_name, column.name))
@@ -1258,7 +1277,8 @@ mod tests {
             }
             // 反向：plan 不得触达 descriptor 之外的列。
             for (table, column) in usage.keys() {
-                let descriptor = contract_table(table).expect("usage 引用了未知表");
+                let descriptor =
+                    contract_table_for(table, RevisionChain::Full).expect("usage 引用了未知表");
                 assert!(
                     descriptor.column(column).is_some(),
                     "plan 触达了 descriptor 之外的列 {table}.{column}"

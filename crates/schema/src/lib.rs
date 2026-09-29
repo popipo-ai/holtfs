@@ -1212,7 +1212,8 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    holtfs_core::contract_table(parsed_table).is_some(),
+                    holtfs_core::contract_table_for(parsed_table, holtfs_core::RevisionChain::Full)
+                        .is_some(),
                     "{dialect:?}: DDL 表 {parsed_table} 不在 descriptor"
                 );
             }

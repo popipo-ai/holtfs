@@ -7,8 +7,9 @@
 use std::{any::Any, time::Duration};
 
 use holtfs_core::{
-    Actor, DbAdapter, DbReadCtx, ErrorCode, FsError, NewRevision, Node, NodeKind, OpCtx, OpKind,
-    RevisionContent, StagedOp, StagedOpRecord, StagedOpResult, UploadRequest, WorkspacePath,
+    Actor, ContentWriteResult, DbAdapter, DbReadCtx, ErrorCode, FsError, NewRevision, Node,
+    NodeKind, OpCtx, OpKind, RevisionContent, StagedOp, StagedOpRecord, StagedOpResult,
+    UploadRequest, WorkspacePath,
 };
 use uuid::Uuid;
 
@@ -193,7 +194,7 @@ pub(crate) async fn apply_write(
     }
     if let Some(node) = resolve_optional(db, workspace_id, path, tx).await? {
         let committed = db
-            .write_revision(
+            .write_content(
                 node.id,
                 revision,
                 limited_internal_ctx(
@@ -204,7 +205,18 @@ pub(crate) async fn apply_write(
                 ),
             )
             .await?;
-        return Ok((node.id, committed.id));
+        // full 档取真实 revision id；current_only 的 Option 化返回在 0022 Phase 3 落地，
+        // 此前 Unversioned 不可达（adapter 不编译 current_only 计划）。
+        let revision_id = match committed {
+            ContentWriteResult::Versioned(committed) => committed.id,
+            ContentWriteResult::Unversioned(_) => {
+                return Err(FsError::new(
+                    ErrorCode::Internal,
+                    "write_content returned an unversioned result on a full revision chain",
+                ));
+            }
+        };
+        return Ok((node.id, revision_id));
     }
 
     if revision.base_revision_id.is_some() {

@@ -44,6 +44,7 @@ pub(crate) async fn provision_db_fixture(db: &dyn DbAdapter) -> Result<DbFixture
         .read_current(file.id, DbReadCtx::autonomous())
         .await
         .context("read first revision")?;
+    let first = expect_versioned_content(first)?;
     Ok(DbFixture {
         workspace,
         docs_id: docs.id,
@@ -258,7 +259,7 @@ pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture
 
     let idempotent_ctx = || op_ctx().with_idempotency_key("contract-write");
     let second = db
-        .write_revision(
+        .write_content(
             fixture.file_id,
             NewRevision::inline_text("second line\nSearch Target", "text/markdown")
                 .with_base_revision(fixture.first_revision_id),
@@ -266,8 +267,9 @@ pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture
         )
         .await
         .context("write second revision")?;
+    let second = expect_versioned_write(second)?;
     let replay = db
-        .write_revision(
+        .write_content(
             fixture.file_id,
             NewRevision::inline_text("second line\nSearch Target", "text/markdown")
                 .with_base_revision(fixture.first_revision_id),
@@ -275,10 +277,11 @@ pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture
         )
         .await
         .context("replay idempotent revision")?;
+    let replay = expect_versioned_write(replay)?;
     ensure!(second.id == replay.id, "idempotent replay changed result");
 
     let Err(conflict) = db
-        .write_revision(
+        .write_content(
             fixture.file_id,
             NewRevision::inline_text("different", "text/markdown")
                 .with_base_revision(fixture.first_revision_id),
@@ -294,7 +297,7 @@ pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture
         conflict.code
     );
     let Err(stale) = db
-        .write_revision(
+        .write_content(
             fixture.file_id,
             NewRevision::inline_text("stale", "text/markdown")
                 .with_base_revision(fixture.first_revision_id),
@@ -336,6 +339,7 @@ pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture
         .read_current(borrowed_node.id, DbReadCtx::autonomous())
         .await
         .context("read borrowed revision provenance")?;
+    let borrowed_read = expect_versioned_content(borrowed_read)?;
     ensure!(
         borrowed_read.integrity_status == IntegrityStatus::Declared
             && borrowed_read.content_ownership == ContentOwnership::Borrowed,

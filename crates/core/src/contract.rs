@@ -11,8 +11,23 @@
 
 use std::fmt;
 
+use crate::capabilities::RevisionChain;
+
 /// layout 契约版本（独立于 `SCHEMA_VERSION`；逻辑字段 additive 变更时升版）。
+///
+/// 这是**默认档位（`full`）的版本**，也是缺省配置解析出的值；它与「支持集合」
+/// 分开表达（D-impl-11）：支持 v2 不改变旧配置的缺省值。
 pub const LAYOUT_CONTRACT_VERSION: u32 = 1;
+
+/// `current_only` 档位必须显式声明的 layout 契约版本（schema/0005 §1）。
+pub const CURRENT_ONLY_LAYOUT_CONTRACT_VERSION: u32 = 2;
+
+/// 受支持的 layout 契约版本集合（与默认值 [`LAYOUT_CONTRACT_VERSION`] 分开表达）。
+/// 合法组合见 schema/0005 §1：`managed/bound + full` 恒 1；`bound + current_only` 恒 2。
+pub const SUPPORTED_LAYOUT_CONTRACT_VERSIONS: [u32; 2] = [
+    LAYOUT_CONTRACT_VERSION,
+    CURRENT_ONLY_LAYOUT_CONTRACT_VERSION,
+];
 
 /// `file_graph` 关系闭包（ADR-0011 §Decision 1）：三表整体 bound 或整体 managed。
 pub const FILE_GRAPH_TABLES: [&str; 3] = ["nodes", "revisions", "revision_metadata"];
@@ -185,6 +200,75 @@ const NODES_COLUMNS: &[LogicalColumn] = &[
         ColumnUse::new(true, false, true)
     ),
 ];
+
+/// `current_only` 档位的 `nodes` 列集（schema/0005 §2）：9 树列 + 8 内容列。
+///
+/// 与 full 的语义差异：
+/// - 内容列**物理上全部 nullable**（条件完整性由按 kind 分支的 CHECK 承载——directory 全 NULL，file
+///   显式非空事实 + text/key XOR；nullable 标注反映物理层，CHECK 期望 由 doctor/fixture 共享
+///   schema/0005 §2 的表述）；
+/// - 内容列参与 SELECT/INSERT/UPDATE（文件创建单次写齐、覆写整体替换——0022 D-impl-3）；
+/// - `current_revision_id` 恒 NULL（CHECK 固定），永不写入：只读。
+// 静态切片无法复用组合（const 不支持切片拼接），9 树列与 NODES_COLUMNS 的逐字段一致
+// 性由本模块一致性测试钉死。
+const NODES_CURRENT_ONLY_COLUMNS: &[LogicalColumn] = &[
+    col!("id", UUID, "TEXT", false, ColumnUse::SELECT_INSERT),
+    col!(
+        "workspace_id",
+        UUID,
+        "TEXT",
+        false,
+        ColumnUse::SELECT_INSERT
+    ),
+    col!("parent_id", UUID, "TEXT", true, ColumnUse::ALL),
+    col!("name", TEXT, "TEXT", false, ColumnUse::ALL),
+    col!("kind", TEXT, "TEXT", false, ColumnUse::SELECT_INSERT),
+    // 恒 NULL 的保留列：不 INSERT、不 UPDATE（schema/0005 §2 的 CHECK 承载该不变量）。
+    col!(
+        "current_revision_id",
+        UUID,
+        "TEXT",
+        true,
+        ColumnUse::SELECT_ONLY
+    ),
+    col!(
+        "deleted_at",
+        TIMESTAMPTZ,
+        "TEXT",
+        true,
+        ColumnUse::new(true, false, true)
+    ),
+    col!(
+        "created_at",
+        TIMESTAMPTZ,
+        "TEXT",
+        false,
+        ColumnUse::SELECT_ONLY
+    ),
+    col!(
+        "modified_at",
+        TIMESTAMPTZ,
+        "TEXT",
+        false,
+        ColumnUse::new(true, false, true)
+    ),
+    // —— 8 内容列：类型族取自 revisions/revision_metadata 对应列，物理全 nullable ——
+    col!("content_text", TEXT, "TEXT", true, ColumnUse::ALL),
+    col!("content_key", TEXT, "TEXT", true, ColumnUse::ALL),
+    col!("content_hash", TEXT, "TEXT", true, ColumnUse::ALL),
+    col!("size_bytes", BIGINT, "INTEGER", true, ColumnUse::ALL),
+    col!("mime_type", TEXT, "TEXT", true, ColumnUse::ALL),
+    col!("actor", TEXT, "TEXT", true, ColumnUse::ALL),
+    col!("integrity_status", TEXT, "TEXT", true, ColumnUse::ALL),
+    col!("content_ownership", TEXT, "TEXT", true, ColumnUse::ALL),
+];
+
+/// `current_only` 档位的 `nodes` 逻辑表（与 full 共用 canonical 名，列集按档分形）。
+static NODES_CURRENT_ONLY_TABLE: LogicalTable = LogicalTable {
+    name: "nodes",
+    bindability: Bindability::FileGraph,
+    columns: NODES_CURRENT_ONLY_COLUMNS,
+};
 
 const REVISIONS_COLUMNS: &[LogicalColumn] = &[
     col!("id", UUID, "TEXT", false, ColumnUse::SELECT_INSERT),
@@ -634,18 +718,68 @@ pub const LOGICAL_FKS: &[LogicalFk] = &[
     },
 ];
 
-/// 按 canonical 表名取逻辑表。
+/// 按 canonical 表名取逻辑表（`full` 档位的定义；即历史上的唯一形态）。
 #[must_use]
 pub fn table(name: &str) -> Option<&'static LogicalTable> {
     LOGICAL_TABLES.iter().find(|t| t.name == name)
 }
 
-/// 单表的 privilege manifest：`(column, privilege)` 对，由 `ColumnUse` 机械聚合。
+/// 按档位取逻辑表（0022 D-impl-3）。
+///
+/// - `full`：即 [`table`] 的全集；
+/// - `current_only`：`nodes` 解析为「9 树列 + 8 内容列」的档位形态（schema/0005 §2），
+///   `revisions`/`revision_metadata` 不属于该档位的 file_graph（返回 `None`）； 恒 managed
+///   的协调表与审计表不随档位分形（原样解析）。
 #[must_use]
-pub fn grant_manifest(table: &LogicalTable) -> Vec<(&'static str, &'static str)> {
+pub fn table_for(name: &str, profile: RevisionChain) -> Option<&'static LogicalTable> {
+    match profile {
+        RevisionChain::Full => table(name),
+        RevisionChain::CurrentOnly => match name {
+            "nodes" => Some(&NODES_CURRENT_ONLY_TABLE),
+            "revisions" | "revision_metadata" => None,
+            _ => table(name),
+        },
+    }
+}
+
+/// 档位下的单元内 FK 登记（0022 D-impl-3 / schema/0005 §2）。
+///
+/// `full` 即 [`LOGICAL_FKS`] 全集；`current_only` 收窄掉所有触及 revision 表的 FK
+///（3 条），`nodes.parent_id` 自引用与协调表 FK 保留。
+#[must_use]
+pub fn logical_fks(profile: RevisionChain) -> Vec<&'static LogicalFk> {
+    const REVISION_TABLES: [&str; 2] = ["revisions", "revision_metadata"];
+    LOGICAL_FKS
+        .iter()
+        .filter(|fk| match profile {
+            RevisionChain::Full => true,
+            RevisionChain::CurrentOnly => {
+                !REVISION_TABLES.contains(&fk.table) && !REVISION_TABLES.contains(&fk.ref_table)
+            }
+        })
+        .collect()
+}
+
+/// 单表的 privilege manifest：`(column, privilege)` 对，由 `ColumnUse` 机械聚合。
+///
+/// `profile` 与 `table` 不一致时以档位的解析结果为准（防御纵深；调用方应传
+/// [`table_for`] 的解析结果）。已知 `file_graph` 表在非匹配档位解析为 `None`
+/// （如 `current_only` 档的 `revisions`）时返回**空 manifest**——档位不匹配的表
+/// 永不产生授权；只有不在 descriptor 注册表内的未知表名才按传入定义聚合。
+/// 恒 managed 的表不随档位分形。
+#[must_use]
+pub fn grant_manifest(
+    table: &LogicalTable,
+    profile: RevisionChain,
+) -> Vec<(&'static str, &'static str)> {
+    let resolved = match table_for(table.name, profile) {
+        Some(resolved) => resolved,
+        None if FILE_GRAPH_TABLES.contains(&table.name) => return Vec::new(),
+        None => table,
+    };
     let mut out = Vec::new();
     for context in [UseContext::Select, UseContext::Insert, UseContext::Update] {
-        for column in table.columns_used(context) {
+        for column in resolved.columns_used(context) {
             out.push((
                 column.name,
                 match context {
@@ -716,13 +850,151 @@ mod tests {
         let nodes = table("nodes");
         assert!(nodes.is_some());
         if let Some(nodes) = nodes {
-            let manifest = grant_manifest(nodes);
+            let manifest = grant_manifest(nodes, RevisionChain::Full);
             assert!(manifest.contains(&("id", "SELECT")));
             assert!(manifest.contains(&("id", "INSERT")));
             assert!(!manifest.contains(&("id", "UPDATE")));
             assert!(manifest.contains(&("parent_id", "UPDATE")));
             assert!(!manifest.contains(&("workspace_id", "UPDATE")));
         }
+    }
+
+    #[test]
+    fn table_for_resolves_profile_specific_shapes() {
+        // full 即历史唯一形态；current_only 的 file_graph 只有 nodes（含内容列）。
+        assert!(table_for("nodes", RevisionChain::Full).is_some());
+        assert!(table_for("revisions", RevisionChain::Full).is_some());
+        assert!(table_for("revision_metadata", RevisionChain::Full).is_some());
+        let current_only_nodes = table_for("nodes", RevisionChain::CurrentOnly);
+        assert!(current_only_nodes.is_some());
+        assert!(table_for("revisions", RevisionChain::CurrentOnly).is_none());
+        assert!(table_for("revision_metadata", RevisionChain::CurrentOnly).is_none());
+        // 恒 managed 的表不随档位分形。
+        assert!(table_for("op_log", RevisionChain::CurrentOnly).is_some());
+        assert!(table_for("staging_sessions", RevisionChain::CurrentOnly).is_some());
+        assert!(table_for("unknown", RevisionChain::CurrentOnly).is_none());
+    }
+
+    #[test]
+    fn current_only_nodes_extend_the_full_tree_columns() {
+        // schema/0005 §2：9 树列与 full 逐字段一致（名/类型族/nullability/usage），
+        // 唯一例外是恒 NULL 的 current_revision_id 收窄为只读；8 内容列物理全 nullable。
+        let full = table_for("nodes", RevisionChain::Full).expect("full nodes");
+        let current_only = table_for("nodes", RevisionChain::CurrentOnly).expect("co nodes");
+        assert_eq!(current_only.columns.len(), 17);
+        let shape = |c: &LogicalColumn| {
+            (
+                c.name,
+                c.pg_types,
+                c.sqlite_type,
+                c.nullable,
+                (c.usage.select, c.usage.insert, c.usage.update),
+            )
+        };
+        for (full_column, current_column) in full.columns.iter().zip(current_only.columns.iter()) {
+            if full_column.name == "current_revision_id" {
+                assert_eq!(shape(current_column).0, "current_revision_id");
+                assert!(current_column.nullable);
+                assert_eq!(shape(current_column).4, (true, false, false));
+                continue;
+            }
+            assert_eq!(shape(full_column), shape(current_column));
+        }
+        let content: &[&str] = &[
+            "content_text",
+            "content_key",
+            "content_hash",
+            "size_bytes",
+            "mime_type",
+            "actor",
+            "integrity_status",
+            "content_ownership",
+        ];
+        for (column, expected) in current_only.columns[9..].iter().zip(content) {
+            assert_eq!(column.name, *expected, "内容列顺序必须遵循 schema/0005 §2");
+            assert!(column.nullable, "内容列物理全 nullable：{}", column.name);
+            assert_eq!(
+                (
+                    column.usage.select,
+                    column.usage.insert,
+                    column.usage.update
+                ),
+                (true, true, true),
+                "内容列参与读/写/覆写：{}",
+                column.name
+            );
+        }
+    }
+
+    #[test]
+    fn logical_fks_narrow_by_profile() {
+        let full = logical_fks(RevisionChain::Full);
+        assert_eq!(full.len(), LOGICAL_FKS.len());
+        let current_only = logical_fks(RevisionChain::CurrentOnly);
+        let retained: Vec<(&str, &str)> = current_only
+            .iter()
+            .map(|fk| (fk.table, fk.column))
+            .collect();
+        // parent 自引用保留；涉 revisions/revision_metadata 的 3 条不登记。
+        assert!(retained.contains(&("nodes", "parent_id")));
+        assert!(retained.contains(&("staged_ops", "session_id")));
+        assert_eq!(current_only.len(), 2);
+        for fk in &current_only {
+            let from =
+                table_for(fk.table, RevisionChain::CurrentOnly).and_then(|t| t.column(fk.column));
+            let to = table_for(fk.ref_table, RevisionChain::CurrentOnly)
+                .and_then(|t| t.column(fk.ref_column));
+            assert!(
+                from.is_some() && to.is_some(),
+                "current_only FK 端点必须可解析"
+            );
+        }
+    }
+
+    #[test]
+    fn grant_manifest_follows_the_profile_shape() {
+        let full_nodes = table_for("nodes", RevisionChain::Full).expect("full nodes");
+        let full = grant_manifest(full_nodes, RevisionChain::Full);
+        assert!(!full.iter().any(|(c, _)| *c == "content_hash"));
+        let current_nodes =
+            table_for("nodes", RevisionChain::CurrentOnly).expect("current_only nodes");
+        let narrowed = grant_manifest(current_nodes, RevisionChain::CurrentOnly);
+        // 内容列可写（单次 INSERT 写齐 + 覆写 UPDATE），恒 NULL 列只读。
+        assert!(narrowed.contains(&("content_hash", "UPDATE")));
+        assert!(narrowed.contains(&("content_text", "INSERT")));
+        assert!(narrowed.contains(&("content_ownership", "SELECT")));
+        assert!(!narrowed.contains(&("current_revision_id", "UPDATE")));
+        assert!(narrowed.contains(&("current_revision_id", "SELECT")));
+    }
+
+    #[test]
+    fn grant_manifest_never_grants_a_table_outside_its_profile() {
+        static CUSTOM: &[LogicalColumn] = &[LogicalColumn {
+            name: "id",
+            pg_types: &["uuid"],
+            sqlite_type: "TEXT",
+            nullable: false,
+            usage: ColumnUse::SELECT_INSERT,
+        }];
+        // 档位不匹配的已知 file_graph 表（current_only 档的 revisions/revision_metadata）
+        // 解析为 None：manifest 必须为空，不得静默回落出 full 全量授权。
+        for name in ["revisions", "revision_metadata"] {
+            let table = table_for(name, RevisionChain::Full).expect("full table");
+            assert!(
+                grant_manifest(table, RevisionChain::CurrentOnly).is_empty(),
+                "{name} 在 current_only 档不得产生任何授权"
+            );
+        }
+        // 未知表名不在 descriptor 注册表内：按传入定义聚合（调用方自定义形状）。
+        let custom = LogicalTable {
+            name: "custom_table",
+            bindability: Bindability::ManagedOnly,
+            columns: CUSTOM,
+        };
+        assert_eq!(
+            grant_manifest(&custom, RevisionChain::CurrentOnly),
+            vec![("id", "SELECT"), ("id", "INSERT")]
+        );
     }
 
     #[test]

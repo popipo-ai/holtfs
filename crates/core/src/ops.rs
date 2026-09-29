@@ -21,8 +21,9 @@ use crate::{
     path::WorkspacePath,
     ports::{ByteStream, DbAdapter, StorageAdapter},
     types::{
-        Actor, ContentDigest, DbReadCtx, GrepHit, NewRevision, Node, NodeEntry, NodeKind,
-        ObjectLease, OpCtx, OpEntry, OpFilter, Revision, RevisionContent, RevisionStatus,
+        Actor, ContentDigest, ContentWriteResult, CurrentContent, DbReadCtx, GrepHit, NewRevision,
+        Node, NodeEntry, NodeKind, ObjectLease, OpCtx, OpEntry, OpFilter, Revision,
+        RevisionContent, RevisionStatus,
     },
 };
 
@@ -223,9 +224,16 @@ pub(crate) async fn apply_write_target(
 ) -> Result<Node, FsError> {
     match target {
         WriteTarget::Existing(mut node) => {
-            let committed = db.write_revision(node.id, revision, ctx).await?;
-            node.current_revision_id = Some(committed.id);
-            Ok(node)
+            let committed = db.write_content(node.id, revision, ctx).await?;
+            // full 档的写入结果是真实 revision（0022 D-impl-5）；`Unversioned` 只在
+            // current_only 档位产生，本编排尚未按档位分流（0022 Phase 4）。
+            match committed {
+                ContentWriteResult::Versioned(committed) => {
+                    node.current_revision_id = Some(committed.id);
+                    Ok(node)
+                }
+                ContentWriteResult::Unversioned(_) => Err(unexpected_unversioned("write_content")),
+            }
         }
         WriteTarget::New { parent, name } => {
             revision.base_revision_id = None;
@@ -235,8 +243,16 @@ pub(crate) async fn apply_write_target(
     }
 }
 
+/// full 编排路径上的防御：两态 port 的 `Unversioned` 分支在档位分流落地前不可达。
+pub(crate) fn unexpected_unversioned(operation: &'static str) -> FsError {
+    FsError::new(
+        ErrorCode::Internal,
+        format!("{operation} returned an unversioned result on a full revision chain"),
+    )
+}
+
 /// Give an L1 file write one identity even when the first call creates a node and a replay sees an
-/// existing node and dispatches to `write_revision`.
+/// existing node and dispatches to `write_content`.
 pub(crate) fn configure_file_write_idempotency(
     ctx: &mut OpCtx<'_>,
     ws: Uuid,
@@ -269,7 +285,10 @@ pub async fn read_content(
             format!("{} is a directory", node.name),
         ));
     }
-    let rev = db.read_current(node.id, read_ctx).await?;
+    let rev = match db.read_current(node.id, read_ctx).await? {
+        CurrentContent::Versioned(rev) => rev,
+        CurrentContent::Unversioned(_) => return Err(unexpected_unversioned("read_current")),
+    };
     match &rev.content {
         RevisionContent::Inline { text } => Ok(FileContent {
             data: Bytes::copy_from_slice(text.as_bytes()),
@@ -313,7 +332,10 @@ pub async fn read_url(
             format!("{} is a directory", node.name),
         ));
     }
-    let rev = db.read_current(node.id, read_ctx).await?;
+    let rev = match db.read_current(node.id, read_ctx).await? {
+        CurrentContent::Versioned(rev) => rev,
+        CurrentContent::Unversioned(_) => return Err(unexpected_unversioned("read_current")),
+    };
     match &rev.content {
         RevisionContent::Inline { .. } => Err(FsError::new(
             ErrorCode::InvalidInput,
@@ -801,7 +823,10 @@ pub async fn stat(
 ) -> Result<NodeStat, FsError> {
     let node = db.resolve_path(ws, path, read_ctx.reborrow()).await?;
     let (size, mime, rev_id, integrity, ownership) = if node.kind == NodeKind::File {
-        let revision = db.read_current(node.id, read_ctx).await?;
+        let revision = match db.read_current(node.id, read_ctx).await? {
+            CurrentContent::Versioned(revision) => revision,
+            CurrentContent::Unversioned(_) => return Err(unexpected_unversioned("read_current")),
+        };
         (
             revision.size_bytes,
             revision.mime_type.clone(),
@@ -863,7 +888,10 @@ pub async fn undo(
                 .with_path(path.as_str()),
         );
     }
-    let cur = db.read_current(node.id, read_ctx_for(&mut ctx)).await?;
+    let cur = match db.read_current(node.id, read_ctx_for(&mut ctx)).await? {
+        CurrentContent::Versioned(current) => current,
+        CurrentContent::Unversioned(_) => return Err(unexpected_unversioned("read_current")),
+    };
     // 读目标历史版本（不论 status）
     let target = db
         .read_revision(to_revision, read_ctx_for(&mut ctx))
@@ -890,7 +918,11 @@ pub async fn undo(
         RevisionStatus::Committed,
     )
     .with_operation(crate::types::OpKind::Undo);
-    db.write_revision(node.id, new_rev, ctx).await
+    // full undo 的公开返回是真实 Revision（0019 §3.2）；Unversioned 分支在本路径不可达。
+    match db.write_content(node.id, new_rev, ctx).await? {
+        ContentWriteResult::Versioned(revision) => Ok(revision),
+        ContentWriteResult::Unversioned(_) => Err(unexpected_unversioned("write_content")),
+    }
 }
 
 /// 猜测 MIME（按扩展名的最小表）。

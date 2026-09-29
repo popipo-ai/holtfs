@@ -4,10 +4,11 @@ use std::{collections::HashSet, str::FromStr as _};
 
 use async_trait::async_trait;
 use holtfs_core::{
-    DbAdapter, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit, NewRevision, NewUpload, Node,
-    NodeEntry, NodeKind, ObjectLease, OpCtx, OpEntry, OpFilter, OpKind, Revision, RevisionContent,
-    StagedCommit, StagedOp, StagedOpRecord, StagingSessionInfo, StagingStatus, UploadCommit,
-    UploadRequest, UploadStatus, WorkspacePath, validate_name_glob,
+    ContentWriteResult, CurrentContent, DbAdapter, DbReadCtx, Dialect, ErrorCode, FsError, GrepHit,
+    NewRevision, NewUpload, Node, NodeEntry, NodeKind, ObjectLease, OpCtx, OpEntry, OpFilter,
+    OpKind, Revision, RevisionChain, RevisionContent, StagedCommit, StagedOp, StagedOpRecord,
+    StagingSessionInfo, StagingStatus, StoredUploadResult, UploadCommit, UploadRequest,
+    UploadStatus, WorkspacePath, validate_name_glob,
 };
 use sqlx::{
     QueryBuilder, Row as _, Sqlite,
@@ -243,7 +244,11 @@ impl DbAdapter for SqliteAdapter {
         Ok(out)
     }
 
-    async fn read_current(&self, node: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
+    async fn read_current(
+        &self,
+        node: Uuid,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<CurrentContent, FsError> {
         let mut conn = SqliteReadConnection::acquire(&self.pool, ctx.tx).await?;
         let row = sqlx::query(
             "SELECT r.*, m.integrity_status, m.content_ownership FROM holtfs_revisions r
@@ -258,7 +263,7 @@ impl DbAdapter for SqliteAdapter {
         let Some(row) = row else {
             return Err(FsError::not_found(format!("current revision of {node}")));
         };
-        row_to_revision(&row)
+        row_to_revision(&row).map(CurrentContent::Versioned)
     }
 
     async fn read_revision(&self, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
@@ -430,12 +435,12 @@ impl DbAdapter for SqliteAdapter {
         Ok(node)
     }
 
-    async fn write_revision(
+    async fn write_content(
         &self,
         node: Uuid,
         rev: NewRevision,
         ctx: OpCtx<'_>,
-    ) -> Result<Revision, FsError> {
+    ) -> Result<ContentWriteResult, FsError> {
         rev.validate_committed()?;
         let node_s = node.to_string();
         let revision_fp = rev.request_fingerprint();
@@ -458,16 +463,16 @@ impl DbAdapter for SqliteAdapter {
         .bind(&node_s)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| map_db_err("write_revision read node", &e))?;
+        .map_err(|e| map_db_err("write_content read node", &e))?;
         let Some(row) = row else {
             return Err(FsError::not_found(format!("node {node_s}")));
         };
         let cur: Option<String> = row
             .try_get("current_revision_id")
-            .map_err(|e| map_db_err("write_revision cur", &e))?;
+            .map_err(|e| map_db_err("write_content cur", &e))?;
         let kind: String = row
             .try_get("kind")
-            .map_err(|e| map_db_err("write_revision kind", &e))?;
+            .map_err(|e| map_db_err("write_content kind", &e))?;
         if kind != NodeKind::File.as_str() {
             return Err(FsError::new(
                 ErrorCode::WrongKind,
@@ -490,10 +495,10 @@ impl DbAdapter for SqliteAdapter {
             .bind(&rid)
             .fetch_one(&mut *tx)
             .await
-            .map_err(|e| map_db_err("write_revision replay readback", &e))?;
+            .map_err(|e| map_db_err("write_content replay readback", &e))?;
             let out = row_to_revision(&row)?;
             tx.commit().await?;
-            return Ok(out);
+            return Ok(ContentWriteResult::Versioned(out));
         }
 
         // CAS 检查：base=None 表示不检查（强制覆盖）；Some(expected) 才比较。
@@ -535,7 +540,7 @@ impl DbAdapter for SqliteAdapter {
         .bind(&now)
         .execute(&mut *tx)
         .await
-        .map_err(|e| map_db_err("write_revision insert", &e))?;
+        .map_err(|e| map_db_err("write_content insert", &e))?;
         sqlx::query(
             "INSERT INTO holtfs_revision_metadata \
              (revision_id,integrity_status,content_ownership,created_at) VALUES (?,?,?,?)",
@@ -546,7 +551,7 @@ impl DbAdapter for SqliteAdapter {
         .bind(&now)
         .execute(&mut *tx)
         .await
-        .map_err(|e| map_db_err("write_revision metadata", &e))?;
+        .map_err(|e| map_db_err("write_content metadata", &e))?;
         let updated = if let Some(expected) = &expected {
             sqlx::query(
                 "UPDATE holtfs_nodes SET current_revision_id=? WHERE id=? AND \
@@ -564,7 +569,7 @@ impl DbAdapter for SqliteAdapter {
                 .execute(&mut *tx)
                 .await
         }
-        .map_err(|e| map_db_err("write_revision set current", &e))?;
+        .map_err(|e| map_db_err("write_content set current", &e))?;
         if updated.rows_affected() != 1 {
             return Err(FsError::conflict(
                 format!("node {node_s}"),
@@ -591,10 +596,10 @@ impl DbAdapter for SqliteAdapter {
         .bind(&rid)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| map_db_err("write_revision readback", &e))?;
+        .map_err(|e| map_db_err("write_content readback", &e))?;
         let out = row_to_revision(&row)?;
         tx.commit().await?;
-        Ok(out)
+        Ok(ContentWriteResult::Versioned(out))
     }
 
     async fn move_node(
@@ -1169,7 +1174,7 @@ impl DbAdapter for SqliteAdapter {
             .await
             .map_err(|error| map_db_err("replay upload request", &error))?
             {
-                let request = row_to_upload_request(&row)?;
+                let request = row_to_upload_request(&row, RevisionChain::Full)?;
                 if request.request_fingerprint != fingerprint {
                     return Err(FsError::idempotency_conflict(key));
                 }
@@ -1183,7 +1188,7 @@ impl DbAdapter for SqliteAdapter {
             .await
             .map_err(|error| map_db_err("replay upload id", &error))?
         {
-            let request = row_to_upload_request(&row)?;
+            let request = row_to_upload_request(&row, RevisionChain::Full)?;
             if request.request_fingerprint != fingerprint {
                 return Err(FsError::idempotency_conflict(upload.id.to_string()));
             }
@@ -1228,7 +1233,7 @@ impl DbAdapter for SqliteAdapter {
             .fetch_one(&mut *tx)
             .await
             .map_err(|error| map_db_err("read new upload request", &error))?;
-        let request = row_to_upload_request(&row)?;
+        let request = row_to_upload_request(&row, RevisionChain::Full)?;
         tx.commit().await?;
         Ok(request)
     }
@@ -1241,7 +1246,7 @@ impl DbAdapter for SqliteAdapter {
             .await
             .map_err(|error| map_db_err("get upload request", &error))?
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
-        row_to_upload_request(&row)
+        row_to_upload_request(&row, RevisionChain::Full)
     }
 
     async fn commit_upload(
@@ -1249,7 +1254,7 @@ impl DbAdapter for SqliteAdapter {
         upload: Uuid,
         revision: NewRevision,
         ctx: OpCtx<'_>,
-    ) -> Result<UploadCommit, FsError> {
+    ) -> Result<StoredUploadResult, FsError> {
         let max_nodes_per_workspace = ctx.max_nodes_per_workspace();
         let actor = ctx.actor;
         let upload_id = upload.to_string();
@@ -1260,7 +1265,7 @@ impl DbAdapter for SqliteAdapter {
             .await
             .map_err(|error| map_db_err("lock upload request for commit", &error))?
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
-        let request = row_to_upload_request(&row)?;
+        let request = row_to_upload_request(&row, RevisionChain::Full)?;
         if request.status == UploadStatus::Committed {
             let result = request.result.ok_or_else(|| {
                 FsError::new(
@@ -1297,7 +1302,14 @@ impl DbAdapter for SqliteAdapter {
         )
         .await?;
         let committed_at = chrono::Utc::now();
-        let result = UploadCommit::new(upload, node_id, revision_id, committed_at);
+        // full 档：真实 revision、无回执；持久 JSON 与既有 UploadCommit 形状逐字节一致
+        //（schema/0005 §3.3）。
+        let result = StoredUploadResult::versioned(UploadCommit::new(
+            upload,
+            node_id,
+            Some(revision_id),
+            committed_at,
+        ))?;
         let result_json = serde_json::to_string(&result).map_err(|error| {
             FsError::new(
                 ErrorCode::Internal,
@@ -1327,7 +1339,7 @@ impl DbAdapter for SqliteAdapter {
             .await
             .map_err(|error| map_db_err("lock upload request for abort", &error))?
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
-        let request = row_to_upload_request(&row)?;
+        let request = row_to_upload_request(&row, RevisionChain::Full)?;
         if upload_abort_action(request.status)? == TerminalAction::Apply {
             sqlx::query(
                 "UPDATE holtfs_upload_requests
@@ -1356,7 +1368,7 @@ impl DbAdapter for SqliteAdapter {
             .await
             .map_err(|error| map_db_err("lock upload request for expiry", &error))?
             .ok_or_else(|| FsError::not_found(format!("upload request {upload}")))?;
-        let request = row_to_upload_request(&row)?;
+        let request = row_to_upload_request(&row, RevisionChain::Full)?;
         if upload_expire_action(request.status, request.expires_at, now)? == TerminalAction::Apply {
             sqlx::query(
                 "UPDATE holtfs_upload_requests

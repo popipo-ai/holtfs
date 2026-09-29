@@ -30,9 +30,10 @@ use crate::{
     error::FsError,
     path::WorkspacePath,
     types::{
-        DbReadCtx, Dialect, GrepHit, NewRevision, NewUpload, Node, NodeEntry, NodeKind, ObjectInfo,
-        ObjectLease, OpEntry, OpFilter, Revision, StagedCommit, StagedOp, StagedOpRecord,
-        StagingSessionInfo, UploadCommit, UploadRequest,
+        ContentWriteResult, CurrentContent, DbReadCtx, Dialect, GrepHit, NewRevision, NewUpload,
+        Node, NodeEntry, NodeKind, ObjectInfo, ObjectLease, OpEntry, OpFilter, Revision,
+        StagedCommit, StagedOp, StagedOpRecord, StagingSessionInfo, StoredUploadResult,
+        UploadRequest,
     },
 };
 
@@ -47,9 +48,12 @@ pub type ObjectInfoStream =
 ///
 /// 实现约束（契约 §5）：
 /// - 假设 schema 契约已满足；**永不执行 DDL**；
-/// - 写方法（`create_node` / `write_revision` / `move_node` / `soft_delete` /
+/// - 写方法（`create_node` / `write_content` / `move_node` / `soft_delete` /
 ///   `restore`）必须在**同一个 DB 事务**内完成：幂等指纹检查（同键同指纹→返回
 ///   首次结果；同键异指纹→`idempotency_conflict`）→ 数据变更 → op log 写入；
+/// - 内容读写按 `revision_chain` 档位两态返回（0019 §3.2 / 0022 D-impl-5）：full 档 返回
+///   `Versioned` 分支的真实 [`Revision`]；`current_only` 档返回 `Unversioned`
+///   分支——任何路径都不得用 nil UUID 合成伪造的 revision 身份；
 /// - `OpCtx.tx` 为 `Some` 时加入宿主事务（downcast 到本方言连接；方言不匹配返回
 ///   `dialect_mismatch`），为 `None` 时走自身连接池的自治事务。
 #[async_trait]
@@ -89,8 +93,10 @@ pub trait DbAdapter: Send + Sync {
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<NodeEntry>, FsError>;
 
-    /// 读节点的当前 committed revision。
-    async fn read_current(&self, node: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError>;
+    /// 读节点的当前内容（两态：full 档为当前 committed revision；`current_only` 档为
+    /// 无版本身份的内容快照——0019 §3.2）。
+    async fn read_current(&self, node: Uuid, ctx: DbReadCtx<'_>)
+    -> Result<CurrentContent, FsError>;
 
     /// 按 id 读任意 revision（undo 用；不论 status）。
     async fn read_revision(&self, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError>;
@@ -107,14 +113,15 @@ pub trait DbAdapter: Send + Sync {
         ctx: crate::types::OpCtx<'_>,
     ) -> Result<Node, FsError>;
 
-    /// 为既有节点写新 revision（CAS：`base` 与当前版本不一致返回 `conflict`）。
-    /// 单事务内完成幂等检查 + 写入 + op log。
-    async fn write_revision(
+    /// 为既有节点写新内容（full 档的 CAS：`base` 与当前版本不一致返回 `conflict`）。
+    /// 单事务内完成幂等检查 + 写入 + op log。两态返回（0022 D-impl-5）：full 档是
+    /// 新 committed revision；`current_only` 档是首次写入完成后的节点快照。
+    async fn write_content(
         &self,
         node: Uuid,
         rev: NewRevision,
         ctx: crate::types::OpCtx<'_>,
-    ) -> Result<Revision, FsError>;
+    ) -> Result<ContentWriteResult, FsError>;
 
     /// 移动/重命名节点（单行 UPDATE，子树跟随）。单事务内完成幂等检查 + 更新 + op log。
     async fn move_node(
@@ -195,12 +202,15 @@ pub trait DbAdapter: Send + Sync {
     async fn get_upload(&self, upload: Uuid, ctx: DbReadCtx<'_>) -> Result<UploadRequest, FsError>;
 
     /// Commit a verified upload revision and the request result in one transaction.
+    ///
+    /// 返回完整 envelope（schema/0005 §3.3）：full 档 `commit.revision_id` 为真实
+    /// UUID 且无附加回执；`current_only` 档为 `None` 且携带首次 Node 快照回执。
     async fn commit_upload(
         &self,
         upload: Uuid,
         revision: NewRevision,
         ctx: crate::types::OpCtx<'_>,
-    ) -> Result<UploadCommit, FsError>;
+    ) -> Result<StoredUploadResult, FsError>;
 
     /// Abort a pending upload request. Replaying an abort is a no-op.
     async fn abort_upload(&self, upload: Uuid, ctx: crate::types::OpCtx<'_>)

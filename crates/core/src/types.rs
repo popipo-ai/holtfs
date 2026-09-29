@@ -11,9 +11,9 @@ use std::{any::Any, fmt, num::NonZeroU64};
 
 use chrono::{DateTime, Utc};
 pub use objects::{
-    AdoptMode, ContentDigest, ContentOwnership, GcFailure, GcOptions, GcReport, IntegrityStatus,
-    MAX_REFERENCE_KEY_BATCH, NewUpload, ObjectInfo, ObjectLease, UploadCommit, UploadRequest,
-    UploadStatus, UploadTicket,
+    AdoptMode, ContentDigest, ContentOwnership, CurrentOnlyWriteReceipt, GcFailure, GcOptions,
+    GcReport, IntegrityStatus, MAX_REFERENCE_KEY_BATCH, NewUpload, ObjectInfo, ObjectLease,
+    StoredUploadResult, UploadCommit, UploadRequest, UploadStatus, UploadTicket,
 };
 use serde::{Deserialize, Serialize};
 pub use staging::{
@@ -317,7 +317,86 @@ impl Revision {
     }
 }
 
-/// 新建 revision 的输入（`create_node` / `write_revision` 的内容部分）。
+// ---------- 两态内容模型（0019 §3.2 / 0022 D-impl-5；current_only 无版本身份） ----------
+
+/// `current_only` 档位的当前内容快照：读取时的实际内容与 provenance。
+///
+/// 不携带任何 revision 身份（无 `id`/`base`/`status`），也不是可回读的历史版本；
+/// 节点的时间戳不伪装成内容版本时间（0022 §2）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ContentSnapshot {
+    /// 所属节点。
+    pub node_id: Uuid,
+    /// 当前内容引用（inline 文本或 external key）。
+    pub content: RevisionContent,
+    /// 内容 sha256（hex）。
+    pub content_hash: String,
+    /// 内容字节数。
+    pub size_bytes: i64,
+    /// MIME 类型。
+    pub mime_type: String,
+    /// 内容完整性证明级别。
+    pub integrity_status: IntegrityStatus,
+    /// 对象所有权；borrowed 内容永不由 HoltFS GC 删除。
+    pub content_ownership: ContentOwnership,
+    /// 写入者标识。
+    pub actor: Option<String>,
+}
+
+impl ContentSnapshot {
+    /// 全字段构造。
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        node_id: Uuid,
+        content: RevisionContent,
+        content_hash: String,
+        size_bytes: i64,
+        mime_type: String,
+        integrity_status: IntegrityStatus,
+        content_ownership: ContentOwnership,
+        actor: Option<String>,
+    ) -> Self {
+        Self {
+            node_id,
+            content,
+            content_hash,
+            size_bytes,
+            mime_type,
+            integrity_status,
+            content_ownership,
+            actor,
+        }
+    }
+}
+
+/// `read_current` 的两态返回（port 签名的一部分；`Arc<dyn DbAdapter>` 不变量要求
+/// 具体类型、无泛型）。
+///
+/// serde 形状（`versioning` 标签）是运行时表示，不写入任何持久载荷。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "versioning", rename_all = "snake_case")]
+pub enum CurrentContent {
+    /// `full` 档：当前 committed revision。
+    Versioned(Revision),
+    /// `current_only` 档：当前内容快照（无版本身份）。
+    Unversioned(ContentSnapshot),
+}
+
+/// `write_content` 的两态返回（`write_revision` 的更名后继）。
+///
+/// serde 形状同 [`CurrentContent`]，是运行时表示而非持久载荷。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "versioning", rename_all = "snake_case")]
+pub enum ContentWriteResult {
+    /// `full` 档：新写入的 committed revision。
+    Versioned(Revision),
+    /// `current_only` 档：首次写入完成后的节点快照（不含正文）。
+    Unversioned(Node),
+}
+
+/// 新建 revision 的输入（`create_node` / `write_content` 的内容部分）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct NewRevision {
@@ -394,7 +473,7 @@ impl NewRevision {
         self
     }
 
-    /// 设置审计操作种类。`write_revision` 仅接受 `write` 或 `undo`。
+    /// 设置审计操作种类。`write_content` 仅接受 `write` 或 `undo`。
     #[must_use]
     pub fn with_operation(mut self, operation: OpKind) -> Self {
         self.operation = operation;
@@ -423,7 +502,7 @@ impl NewRevision {
         if self.status != RevisionStatus::Committed {
             return Err(FsError::new(
                 ErrorCode::InvalidInput,
-                "create_node/write_revision only accept committed revisions; use the staging API \
+                "create_node/write_content only accept committed revisions; use the staging API \
                  for other states",
             ));
         }

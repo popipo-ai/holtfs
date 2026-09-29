@@ -2,8 +2,9 @@
 
 use holtfs_core::{
     Actor, ContentOwnership, ErrorCode, FsError, IntegrityStatus, Node, NodeKind, OpEntry, OpKind,
-    Revision, RevisionContent, RevisionStatus, StagedCommit, StagedOpRecord, StagingSessionInfo,
-    StagingStatus, Storage, UploadCommit, UploadRequest, UploadStatus, WorkspacePath,
+    Revision, RevisionChain, RevisionContent, RevisionStatus, StagedCommit, StagedOpRecord,
+    StagingSessionInfo, StagingStatus, Storage, StoredUploadResult, UploadRequest, UploadStatus,
+    WorkspacePath,
 };
 use sqlx::{Row as _, postgres::PgRow};
 
@@ -223,11 +224,14 @@ pub(crate) fn row_to_staged_op(row: &PgRow) -> Result<StagedOpRecord, FsError> {
     Ok(record)
 }
 
-pub(crate) fn row_to_upload_request(row: &PgRow) -> Result<UploadRequest, FsError> {
+pub(crate) fn row_to_upload_request(
+    row: &PgRow,
+    revision_chain: RevisionChain,
+) -> Result<UploadRequest, FsError> {
     let result = row
         .try_get::<Option<serde_json::Value>, _>("result")
         .map_err(|error| map_db_err("read upload result", &error))?
-        .map(|value| decode_postgres_json::<UploadCommit>(value, "upload result"))
+        .map(|value| StoredUploadResult::decode_json(value, revision_chain))
         .transpose()?;
     let expected_size = row
         .try_get::<i64, _>("expected_size")

@@ -1826,7 +1826,10 @@ mod tests {
         let fs_config = config.to_fs_config().map_err(|e| format!("{e:?}"))?;
         assert_eq!(fs_config.db.layout.mode, holtfs::LayoutMode::Bound);
         let graph = fs_config.db.layout.file_graph.as_ref().expect("file_graph");
-        assert_eq!(graph.nodes.columns.name, "basename");
+        let holtfs::FileGraphBinding::Full { nodes, .. } = graph else {
+            panic!("bound_layout_json is the full closure");
+        };
+        assert_eq!(nodes.columns.name, "basename");
         Ok(())
     }
 

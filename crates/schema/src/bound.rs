@@ -11,6 +11,7 @@
 
 use holtfs_core::{
     ErrorCode, FsError,
+    capabilities::RevisionChain,
     contract::{self, LogicalTable, UseContext},
     layout::{ValidatedLayout, ValidatedTable},
     validate_schema_name,
@@ -22,10 +23,24 @@ use crate::backend_err;
 /// `holtfs.control` 中 layout fingerprint 的键（schema/0004 §3）。
 pub const LAYOUT_FINGERPRINT_KEY: &str = "layout_fingerprint";
 
+/// 0022 Phase 1 的边界：catalog/权限门禁的 current_only 收窄在 Phase 5 落地。
+/// 门禁语义 fail-closed——本构建对 current_only 一律拒绝，不存在「跳过即放行」。
+fn current_only_gates_unimplemented() -> FsError {
+    FsError::new(
+        ErrorCode::Unsupported,
+        "current_only bound gates are not implemented by this runtime build",
+    )
+    .with_hint(
+        "use revision_chain full, or upgrade to a runtime that implements the current_only \
+         catalog and privilege gates (specs/schema/0005)",
+    )
+}
+
 /// bound open 的三门硬校验。`managed_schema` 为 HoltFS managed 命名空间（control 表所在）。
 ///
 /// # Errors
 /// `layout_contract_violation`：任一门禁不过，message 精确到 table/column/privilege。
+/// `unsupported`：current_only 档位（门禁收窄在 0022 Phase 5 落地；fail-closed）。
 pub async fn check_bound_open_gates(
     conn: &mut AnyConnection,
     layout: &ValidatedLayout,
@@ -35,9 +50,12 @@ pub async fn check_bound_open_gates(
         return Ok(());
     };
     check_fingerprint(conn, managed_schema, layout.fingerprint()).await?;
-    let nodes = BoundTable::try_new("nodes", file_graph.nodes())?;
-    let revisions = BoundTable::try_new("revisions", file_graph.revisions())?;
-    let metadata = BoundTable::try_new("revision_metadata", file_graph.revision_metadata())?;
+    let Some(full) = file_graph.as_full() else {
+        return Err(current_only_gates_unimplemented());
+    };
+    let nodes = BoundTable::try_new("nodes", full.nodes())?;
+    let revisions = BoundTable::try_new("revisions", full.revisions())?;
+    let metadata = BoundTable::try_new("revision_metadata", full.revision_metadata())?;
     check_one_table(conn, &nodes).await?;
     check_one_table(conn, &revisions).await?;
     check_one_table(conn, &metadata).await
@@ -56,7 +74,7 @@ impl<'a, C> BoundTable<'a, C> {
         C: BoundEntries,
     {
         // descriptor 静态常量必含该表（一致性测试钉死）；缺失即编译期违约，报 internal 而非 panic。
-        let logical = contract::table(logical_name).ok_or_else(|| {
+        let logical = contract::table_for(logical_name, RevisionChain::Full).ok_or_else(|| {
             FsError::new(
                 ErrorCode::Internal,
                 format!("contract descriptor is missing logical table {logical_name}"),
@@ -178,6 +196,7 @@ struct TableFacts {
 ///
 /// # Errors
 /// `layout_contract_violation`：relkind/RLS/trigger/rule/约束/列形状任一不符。
+/// `unsupported`：current_only 档位（门禁收窄在 0022 Phase 5 落地；fail-closed）。
 pub async fn bound_catalog_status(
     conn: &mut AnyConnection,
     layout: &ValidatedLayout,
@@ -185,9 +204,12 @@ pub async fn bound_catalog_status(
     let Some(file_graph) = layout.file_graph() else {
         return Ok(());
     };
-    let nodes = BoundTable::try_new("nodes", file_graph.nodes())?;
-    let revisions = BoundTable::try_new("revisions", file_graph.revisions())?;
-    let metadata = BoundTable::try_new("revision_metadata", file_graph.revision_metadata())?;
+    let Some(full) = file_graph.as_full() else {
+        return Err(current_only_gates_unimplemented());
+    };
+    let nodes = BoundTable::try_new("nodes", full.nodes())?;
+    let revisions = BoundTable::try_new("revisions", full.revisions())?;
+    let metadata = BoundTable::try_new("revision_metadata", full.revision_metadata())?;
     check_table_catalog(conn, &nodes).await?;
     check_table_catalog(conn, &revisions).await?;
     check_table_catalog(conn, &metadata).await
@@ -197,6 +219,7 @@ pub async fn bound_catalog_status(
 ///
 /// # Errors
 /// `layout_contract_violation`：superuser/owner/表级授权/未映射列权限/manifest 缺口。
+/// `unsupported`：current_only 档位（门禁收窄在 0022 Phase 5 落地；fail-closed）。
 pub async fn bound_privileges_status(
     conn: &mut AnyConnection,
     layout: &ValidatedLayout,
@@ -204,9 +227,12 @@ pub async fn bound_privileges_status(
     let Some(file_graph) = layout.file_graph() else {
         return Ok(());
     };
-    let nodes = BoundTable::try_new("nodes", file_graph.nodes())?;
-    let revisions = BoundTable::try_new("revisions", file_graph.revisions())?;
-    let metadata = BoundTable::try_new("revision_metadata", file_graph.revision_metadata())?;
+    let Some(full) = file_graph.as_full() else {
+        return Err(current_only_gates_unimplemented());
+    };
+    let nodes = BoundTable::try_new("nodes", full.nodes())?;
+    let revisions = BoundTable::try_new("revisions", full.revisions())?;
+    let metadata = BoundTable::try_new("revision_metadata", full.revision_metadata())?;
     let columns = probe_bound_columns(conn, &nodes).await?;
     check_privileges(conn, &nodes, &columns).await?;
     let columns = probe_bound_columns(conn, &revisions).await?;
@@ -490,7 +516,7 @@ async fn check_privileges<C>(
 
     // 映射列：必须恰好满足 manifest（descriptor 生成）。
     for (logical, physical_name) in &bound.mapped {
-        for (_, privilege) in contract::grant_manifest(bound.logical)
+        for (_, privilege) in contract::grant_manifest(bound.logical, RevisionChain::Full)
             .into_iter()
             .filter(|(c, _)| *c == *logical)
         {
@@ -633,7 +659,12 @@ mod tests {
 
     fn bound_nodes() -> BoundTable<'static, NodeColumns> {
         let layout = Box::leak(Box::new(validated()));
-        let nodes = layout.file_graph().expect("bound graph").nodes();
+        let nodes = layout
+            .file_graph()
+            .expect("bound graph")
+            .as_full()
+            .expect("full closure")
+            .nodes();
         BoundTable::try_new("nodes", nodes).expect("nodes bound table")
     }
 

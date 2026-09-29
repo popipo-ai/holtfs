@@ -236,7 +236,8 @@ pub(crate) async fn db_v2_staging_rollback_contract(db: &dyn DbAdapter) -> Resul
         .read_current(atomic_file.id, DbReadCtx::autonomous())
         .await
         .context("read atomic rollback base")?;
-    db.write_revision(
+    let original_revision = expect_versioned_content(original_revision)?;
+    db.write_content(
         atomic_file.id,
         NewRevision::inline_text("v2", "text/plain").with_base_revision(original_revision.id),
         op_ctx(),

@@ -19,8 +19,9 @@ use crate::{
     error::{ErrorCode, FsError},
     ports::DbAdapter,
     types::{
-        Actor, ConflictPolicy, DbReadCtx, NewRevision, OpCtx, OpEntry, OpFilter, OpKind,
-        RevertedOp, RevisionStatus, Savepoint, UndoConflict, UndoOpts, UndoReport,
+        Actor, ConflictPolicy, ContentWriteResult, DbReadCtx, NewRevision, OpCtx, OpEntry,
+        OpFilter, OpKind, RevertedOp, RevisionStatus, Savepoint, UndoConflict, UndoOpts,
+        UndoReport,
     },
 };
 
@@ -397,7 +398,7 @@ async fn apply_one(
         }
         Plan::WriteBack { node, target } => {
             // 内容寻址：追加指向旧内容的新 revision；base = 原 write 的 to_revision，
-            // write_revision 内部的 CAS（WHERE current_revision_id=$3）原子兜底并发。
+            // write_content 内部的 CAS（WHERE current_revision_id=$3）原子兜底并发。
             let target_rev = db.read_revision(*target, DbReadCtx::autonomous()).await?;
             if target_rev.node_id != *node || target_rev.status != RevisionStatus::Committed {
                 return Err(FsError::new(
@@ -420,13 +421,21 @@ async fn apply_one(
                 RevisionStatus::Committed,
             )
             .with_operation(OpKind::Undo);
-            db.write_revision(
-                *node,
-                compensation,
-                make_op_ctx(actor, batch, comp_key.as_deref()),
-            )
-            .await?;
-            Ok(())
+            // full 档的撤销写回是真实 revision；Unversioned 分支在 current_only 分流
+            // 落地前不可达（0022 Phase 4）。
+            match db
+                .write_content(
+                    *node,
+                    compensation,
+                    make_op_ctx(actor, batch, comp_key.as_deref()),
+                )
+                .await?
+            {
+                ContentWriteResult::Versioned(_) => Ok(()),
+                ContentWriteResult::Unversioned(_) => {
+                    Err(crate::ops::unexpected_unversioned("write_content"))
+                }
+            }
         }
     }
 }

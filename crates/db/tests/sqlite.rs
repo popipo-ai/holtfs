@@ -6,11 +6,26 @@
 use std::{num::NonZeroU64, str::FromStr as _};
 
 use holtfs_core::{
-    Actor, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, IntegrityStatus, NewRevision,
-    NodeKind, OpCtx, OpFilter, OpKind, WorkspacePath,
+    Actor, ContentOwnership, ContentWriteResult, CurrentContent, DbAdapter, DbReadCtx, ErrorCode,
+    IntegrityStatus, NewRevision, NodeKind, OpCtx, OpFilter, OpKind, Revision, WorkspacePath,
 };
 use holtfs_db::SqliteAdapter;
 use sqlx::ConnectOptions as _;
+
+/// full 档位的两态解包（SQLite 恒 managed/full）：Unversioned 分支在本套件不可达。
+fn versioned_content(content: CurrentContent) -> Revision {
+    match content {
+        CurrentContent::Versioned(revision) => revision,
+        CurrentContent::Unversioned(_) => panic!("SQLite contract fixtures are always full"),
+    }
+}
+
+fn versioned_write(result: ContentWriteResult) -> Revision {
+    match result {
+        ContentWriteResult::Versioned(revision) => revision,
+        ContentWriteResult::Unversioned(_) => panic!("SQLite contract fixtures are always full"),
+    }
+}
 
 async fn fresh() -> SqliteAdapter {
     fresh_with_url().await.1
@@ -156,7 +171,7 @@ async fn path_resolution_and_uniqueness_contract() {
 }
 
 #[tokio::test]
-async fn write_revision_cas_and_oplog() {
+async fn write_content_cas_and_oplog() {
     let a = fresh().await;
     let ws = uuid::Uuid::new_v4();
     let f = a
@@ -170,25 +185,27 @@ async fn write_revision_cas_and_oplog() {
         )
         .await
         .expect("create");
-    let cur = a
-        .read_current(f.id, DbReadCtx::autonomous())
-        .await
-        .expect("read_current");
+    let cur = versioned_content(
+        a.read_current(f.id, DbReadCtx::autonomous())
+            .await
+            .expect("read_current"),
+    );
 
     // CAS 正确 base：写 v2
-    let r2 = a
-        .write_revision(
+    let r2 = versioned_write(
+        a.write_content(
             f.id,
             NewRevision::inline_text("v2", "text/markdown").with_base_revision(cur.id),
             ctx(),
         )
         .await
-        .expect("write v2");
+        .expect("write v2"),
+    );
     assert_eq!(r2.base_revision_id, Some(cur.id));
 
     // CAS 错误 base（仍用 r1）：冲突
     let err = a
-        .write_revision(
+        .write_content(
             f.id,
             NewRevision::inline_text("v3", "text/markdown").with_base_revision(cur.id),
             ctx(),
@@ -222,10 +239,12 @@ async fn revision_metadata_missing_row_uses_v1_compatibility_defaults() {
         )
         .await
         .expect("create revision with metadata");
-    let revision = adapter
-        .read_current(file.id, DbReadCtx::autonomous())
-        .await
-        .expect("read current revision");
+    let revision = versioned_content(
+        adapter
+            .read_current(file.id, DbReadCtx::autonomous())
+            .await
+            .expect("read current revision"),
+    );
 
     let mut connection = sqlx::any::AnyConnectOptions::from_str(&url)
         .expect("parse shared URL")
@@ -238,10 +257,12 @@ async fn revision_metadata_missing_row_uses_v1_compatibility_defaults() {
         .await
         .expect("remove metadata to simulate a v1 compatibility row");
 
-    let compatible = adapter
-        .read_current(file.id, DbReadCtx::autonomous())
-        .await
-        .expect("missing metadata must use compatibility defaults");
+    let compatible = versioned_content(
+        adapter
+            .read_current(file.id, DbReadCtx::autonomous())
+            .await
+            .expect("missing metadata must use compatibility defaults"),
+    );
     assert_eq!(compatible.integrity_status, IntegrityStatus::Verified);
     assert_eq!(compatible.content_ownership, ContentOwnership::Managed);
 }
@@ -261,35 +282,38 @@ async fn idempotency_replay_and_conflict() {
         )
         .await
         .expect("create");
-    let cur = a
-        .read_current(f.id, DbReadCtx::autonomous())
-        .await
-        .expect("read_current");
+    let cur = versioned_content(
+        a.read_current(f.id, DbReadCtx::autonomous())
+            .await
+            .expect("read_current"),
+    );
 
     // 同键同指纹重放：返回首次 revision，不产生新 revision
     let idem_ctx = || ctx().with_idempotency_key("req-123");
-    let w1 = a
-        .write_revision(
+    let w1 = versioned_write(
+        a.write_content(
             f.id,
             NewRevision::inline_text("v2", "text/markdown").with_base_revision(cur.id),
             idem_ctx(),
         )
         .await
-        .expect("write with idem key");
+        .expect("write with idem key"),
+    );
     // 重放（同键、同 base、同 hash → 同指纹）
-    let w2 = a
-        .write_revision(
+    let w2 = versioned_write(
+        a.write_content(
             f.id,
             NewRevision::inline_text("v2", "text/markdown").with_base_revision(cur.id),
             idem_ctx(),
         )
         .await
-        .expect("replay same key same fingerprint");
+        .expect("replay same key same fingerprint"),
+    );
     assert_eq!(w1.id, w2.id, "replay must return first revision");
 
     // 同键异指纹：conflict
     let err = a
-        .write_revision(
+        .write_content(
             f.id,
             NewRevision::inline_text("DIFFERENT content", "text/markdown")
                 .with_base_revision(cur.id),
