@@ -4,11 +4,12 @@ use std::{collections::HashSet, fmt::Write as _};
 
 use async_trait::async_trait;
 use holtfs_core::{
-    ContentWriteResult, CurrentContent, DbAdapter, DbLayout, DbReadCtx, Dialect, ErrorCode,
-    FsError, GrepHit, NewRevision, NewUpload, Node, NodeEntry, NodeKind, ObjectLease, OpCtx,
-    OpEntry, OpFilter, OpKind, Revision, RevisionChain, RevisionContent, StagedCommit, StagedOp,
-    StagedOpRecord, StagingSessionInfo, StagingStatus, StoredUploadResult, UploadCommit,
-    UploadRequest, UploadStatus, WorkspacePath, validate_name_glob, validate_schema_name,
+    ContentWriteResult, CurrentContent, CurrentOnlyWriteReceipt, DbAdapter, DbLayout, DbReadCtx,
+    Dialect, ErrorCode, FsError, GrepHit, NewRevision, NewUpload, Node, NodeEntry, NodeKind,
+    ObjectLease, OpCtx, OpEntry, OpFilter, OpKind, Revision, RevisionChain, RevisionContent,
+    StagedCommit, StagedOp, StagedOpRecord, StagingSessionInfo, StagingStatus, StoredUploadResult,
+    UploadCommit, UploadRequest, UploadStatus, WorkspacePath, validate_name_glob,
+    validate_schema_name,
 };
 use sqlx::{
     Postgres, QueryBuilder, Row as _,
@@ -22,18 +23,18 @@ use super::{
         enforce_postgres_node_limit, lock_postgres_idempotency, lock_postgres_workspace_tree,
         pg_ws_of, validate_postgres_move_target, validate_postgres_parent,
     },
-    plan::PgSqlPlan,
+    plan::{ContentPlan, PgSqlPlan},
     row::{
-        row_to_node, row_to_opentry, row_to_revision, row_to_staged_op, row_to_staging_session,
-        row_to_upload_request,
+        row_to_content_snapshot, row_to_node, row_to_opentry, row_to_revision, row_to_staged_op,
+        row_to_staging_session, row_to_upload_request,
     },
 };
 use crate::{
     error::map_db_err,
     shared::{
-        TerminalAction, ensure_upload_expiry_in_future, fingerprint, glob_to_like,
-        replay_node_snapshot, staging_abort_action, staging_expire_action, upload_abort_action,
-        upload_expire_action, validate_create_node,
+        TerminalAction, current_only_unsupported, ensure_upload_expiry_in_future, fingerprint,
+        glob_to_like, replay_current_only_receipt, replay_node_snapshot, staging_abort_action,
+        staging_expire_action, upload_abort_action, upload_expire_action, validate_create_node,
     },
 };
 
@@ -202,6 +203,54 @@ impl DbAdapter for PostgresAdapter {
         Dialect::Postgres
     }
 
+    fn revision_chain(&self) -> RevisionChain {
+        self.revision_chain
+    }
+
+    async fn lookup_write_result(
+        &self,
+        ws: Uuid,
+        key: &str,
+        fingerprint: &str,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<Option<Node>, FsError> {
+        // profile 专用方法（0022 Phase 3 / D-impl-10）：full 档位直接拒绝。
+        if self.revision_chain != RevisionChain::CurrentOnly {
+            return Err(FsError::new(
+                ErrorCode::Unsupported,
+                "lookup_write_result is only available on current_only layouts",
+            )
+            .with_hint("this method serves the current_only idempotent replay pre-check"));
+        }
+        let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
+        let row = sqlx::query(&self.sql.idem_check)
+            .bind(ws)
+            .bind(key)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| map_db_err("lookup_write_result", &e))?;
+        let Some(row) = row else { return Ok(None) };
+        let detail: serde_json::Value = row
+            .try_get("detail")
+            .map_err(|e| map_db_err("lookup_write_result detail", &e))?;
+        let stored_fp = detail
+            .get("request_fingerprint")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if stored_fp != fingerprint {
+            return Err(FsError::idempotency_conflict(key));
+        }
+        // 同键同指纹：回执缺失/损坏是 internal（不降级为重新执行）。
+        replay_current_only_receipt(&detail)?
+            .ok_or_else(|| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    "committed current_only write is missing its result receipt",
+                )
+            })
+            .map(Some)
+    }
+
     async fn resolve_path(
         &self,
         ws: Uuid,
@@ -270,20 +319,39 @@ impl DbAdapter for PostgresAdapter {
         ctx: DbReadCtx<'_>,
     ) -> Result<CurrentContent, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let row = sqlx::query(&self.sql.rev_read_current)
-            .bind(node)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| map_db_err("read_current", &e))?;
-        let Some(row) = row else {
-            return Err(FsError::not_found(format!("current revision of {node}")));
-        };
-        row_to_revision(&row).map(CurrentContent::Versioned)
+        match self.sql.content() {
+            ContentPlan::Full(full) => {
+                let row = sqlx::query(&full.rev_read_current)
+                    .bind(node)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(|e| map_db_err("read_current", &e))?;
+                let Some(row) = row else {
+                    return Err(FsError::not_found(format!("current revision of {node}")));
+                };
+                row_to_revision(&row).map(CurrentContent::Versioned)
+            }
+            ContentPlan::CurrentOnly(current) => {
+                let row = sqlx::query(&current.nodes_read_current)
+                    .bind(node)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(|e| map_db_err("read_current", &e))?;
+                let Some(row) = row else {
+                    return Err(FsError::not_found(format!("current content of {node}")));
+                };
+                row_to_content_snapshot(&row).map(CurrentContent::Unversioned)
+            }
+        }
     }
 
     async fn read_revision(&self, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
+        // D-impl-1 兜底：current_only 无 revision 表，直接调用也返回 unsupported。
+        let ContentPlan::Full(full) = self.sql.content() else {
+            return Err(current_only_unsupported("read_revision"));
+        };
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let row = sqlx::query(&self.sql.rev_read)
+        let row = sqlx::query(&full.rev_read)
             .bind(id)
             .fetch_optional(&mut *conn)
             .await
@@ -335,6 +403,26 @@ impl DbAdapter for PostgresAdapter {
         )
         .await?
         {
+            // current_only 文件 create 的重放读首次回执快照（不读当前行、不重写）；
+            // 回执缺失/损坏即 internal（schema/0005 §3.2）。目录与 full 维持
+            // result_node 快照/读回路径。
+            if self.revision_chain == RevisionChain::CurrentOnly {
+                if let Some(node) = replay_current_only_receipt(&replay.detail)? {
+                    tx.commit().await?;
+                    return Ok(node);
+                }
+                let is_file = replay
+                    .detail
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(NodeKind::File.as_str());
+                if is_file {
+                    return Err(FsError::new(
+                        ErrorCode::Internal,
+                        "current_only file create replay is missing its result receipt",
+                    ));
+                }
+            }
             if let Some(node) = replay_node_snapshot(&replay.detail)? {
                 tx.commit().await?;
                 return Ok(node);
@@ -355,55 +443,97 @@ impl DbAdapter for PostgresAdapter {
         enforce_postgres_node_limit(&mut tx, &self.sql, ws, max_nodes_per_workspace).await?;
 
         let node_id = Uuid::new_v4();
-        let res = sqlx::query(&self.sql.nodes_insert)
-            .bind(node_id)
-            .bind(ws)
-            .bind(parent)
-            .bind(name)
-            .bind(kind.as_str())
-            .execute(&mut *tx)
-            .await;
-        if let Err(e) = res {
-            return Err(map_db_err("create_node insert", &e));
-        }
         let mut to_rev: Option<Uuid> = None;
-        if let Some(r) = &rev {
-            let rid = Uuid::new_v4();
-            let (storage_s, ctext, ckey) = match &r.content {
-                RevisionContent::Inline { text } => ("inline", Some(text.clone()), None),
-                RevisionContent::External { content_key } => {
-                    ("external", None, Some(content_key.clone()))
+        match self.sql.content() {
+            ContentPlan::Full(full) => {
+                let res = sqlx::query(&full.nodes_insert)
+                    .bind(node_id)
+                    .bind(ws)
+                    .bind(parent)
+                    .bind(name)
+                    .bind(kind.as_str())
+                    .execute(&mut *tx)
+                    .await;
+                if let Err(e) = res {
+                    return Err(map_db_err("create_node insert", &e));
                 }
-            };
-            sqlx::query(&self.sql.rev_insert)
-                .bind(rid)
-                .bind(node_id)
-                .bind(r.base_revision_id)
-                .bind(storage_s)
-                .bind(ctext)
-                .bind(ckey)
-                .bind(&r.content_hash)
-                .bind(r.size_bytes)
-                .bind(&r.mime_type)
-                .bind(r.status.as_str())
-                .bind(ctx.actor.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| map_db_err("create_node revision", &e))?;
-            sqlx::query(&self.sql.meta_insert)
-                .bind(rid)
-                .bind(r.integrity_status.as_str())
-                .bind(r.content_ownership.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| map_db_err("create_node revision metadata", &e))?;
-            sqlx::query(&self.sql.nodes_set_current)
-                .bind(rid)
-                .bind(node_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| map_db_err("create_node set current", &e))?;
-            to_rev = Some(rid);
+                if let Some(r) = &rev {
+                    let rid = Uuid::new_v4();
+                    let (storage_s, ctext, ckey) = match &r.content {
+                        RevisionContent::Inline { text } => ("inline", Some(text.clone()), None),
+                        RevisionContent::External { content_key } => {
+                            ("external", None, Some(content_key.clone()))
+                        }
+                    };
+                    sqlx::query(&full.rev_insert)
+                        .bind(rid)
+                        .bind(node_id)
+                        .bind(r.base_revision_id)
+                        .bind(storage_s)
+                        .bind(ctext)
+                        .bind(ckey)
+                        .bind(&r.content_hash)
+                        .bind(r.size_bytes)
+                        .bind(&r.mime_type)
+                        .bind(r.status.as_str())
+                        .bind(ctx.actor.as_str())
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| map_db_err("create_node revision", &e))?;
+                    sqlx::query(&full.meta_insert)
+                        .bind(rid)
+                        .bind(r.integrity_status.as_str())
+                        .bind(r.content_ownership.as_str())
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| map_db_err("create_node revision metadata", &e))?;
+                    sqlx::query(&full.nodes_set_current)
+                        .bind(rid)
+                        .bind(node_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| map_db_err("create_node set current", &e))?;
+                    to_rev = Some(rid);
+                }
+            }
+            ContentPlan::CurrentOnly(current) => {
+                // D-impl-1 兜底：current_only 的写无 CAS base、无 undo（L1 门禁之外的防御）。
+                if let Some(r) = &rev {
+                    if r.base_revision_id.is_some() {
+                        return Err(current_only_unsupported("create with base_revision_id"));
+                    }
+                    if r.operation != OpKind::Write {
+                        return Err(current_only_unsupported("undo writes"));
+                    }
+                }
+                let (ctext, ckey) = match rev.as_ref().map(|r| &r.content) {
+                    Some(RevisionContent::Inline { text }) => (Some(text.clone()), None),
+                    Some(RevisionContent::External { content_key }) => {
+                        (None, Some(content_key.clone()))
+                    }
+                    None => (None, None),
+                };
+                // 单条 INSERT 写齐树字段与全部内容事实（schema/0005 §2）。
+                let res = sqlx::query(&current.nodes_insert)
+                    .bind(node_id)
+                    .bind(ws)
+                    .bind(parent)
+                    .bind(name)
+                    .bind(kind.as_str())
+                    .bind(ctext)
+                    .bind(ckey)
+                    .bind(rev.as_ref().map(|r| r.content_hash.clone()))
+                    .bind(rev.as_ref().map(|r| r.size_bytes))
+                    .bind(rev.as_ref().map(|r| r.mime_type.clone()))
+                    .bind(rev.as_ref().map(|_| ctx.actor.as_str()))
+                    .bind(rev.as_ref().map(|r| r.integrity_status.as_str()))
+                    .bind(rev.as_ref().map(|r| r.content_ownership.as_str()))
+                    .execute(&mut *tx)
+                    .await;
+                if let Err(e) = res {
+                    return Err(map_db_err("create_node insert", &e));
+                }
+            }
         }
         let row = sqlx::query(&self.sql.nodes_readback)
             .bind(node_id)
@@ -411,6 +541,27 @@ impl DbAdapter for PostgresAdapter {
             .await
             .map_err(|e| map_db_err("create_node readback", &e))?;
         let node = row_to_node(&row)?;
+        // current_only 文件创建：同事务写入首次回执（current_only_result，快照不含
+        // 正文与对象 key）；from/to_revision_id 恒 NULL。目录与 full 维持 result_node。
+        let detail = if self.revision_chain == RevisionChain::CurrentOnly && kind == NodeKind::File
+        {
+            serde_json::json!({
+                "name": name,
+                "kind": kind.as_str(),
+                "request_fingerprint": fp,
+                "current_only_result": {
+                    "version": CurrentOnlyWriteReceipt::VERSION,
+                    "node": &node,
+                },
+            })
+        } else {
+            serde_json::json!({
+                "name": name,
+                "kind": kind.as_str(),
+                "request_fingerprint": fp,
+                "result_node": &node,
+            })
+        };
         log_op(
             &mut tx,
             ws,
@@ -424,12 +575,7 @@ impl DbAdapter for PostgresAdapter {
             ctx.idempotency_key.as_deref(),
             None,
             to_rev,
-            serde_json::json!({
-                "name": name,
-                "kind": kind.as_str(),
-                "request_fingerprint": fp,
-                "result_node": &node,
-            }),
+            detail,
             self.sql.op_insert.as_str(),
         )
         .await?;
@@ -481,111 +627,193 @@ impl DbAdapter for PostgresAdapter {
             ));
         }
 
-        // 幂等重放先于 CAS
-        lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
-        if let Some(replay) = idem_check(
-            &mut tx,
-            ws,
-            ctx.idempotency_key.as_deref(),
-            &fp,
-            self.sql.idem_check.as_str(),
-        )
-        .await?
-        {
-            let rid = replay.revision_id.ok_or_else(|| {
-                FsError::new(ErrorCode::Internal, "write replay is missing revision_id")
-            })?;
-            let row = sqlx::query(&self.sql.rev_read)
-                .bind(rid)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| map_db_err("write_content replay readback", &e))?;
-            let out = row_to_revision(&row)?;
-            tx.commit().await?;
-            return Ok(ContentWriteResult::Versioned(out));
-        }
+        match self.sql.content() {
+            ContentPlan::Full(full) => {
+                // 幂等重放先于 CAS
+                lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
+                if let Some(replay) = idem_check(
+                    &mut tx,
+                    ws,
+                    ctx.idempotency_key.as_deref(),
+                    &fp,
+                    self.sql.idem_check.as_str(),
+                )
+                .await?
+                {
+                    let rid = replay.revision_id.ok_or_else(|| {
+                        FsError::new(ErrorCode::Internal, "write replay is missing revision_id")
+                    })?;
+                    let row = sqlx::query(&full.rev_read)
+                        .bind(rid)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(|e| map_db_err("write_content replay readback", &e))?;
+                    let out = row_to_revision(&row)?;
+                    tx.commit().await?;
+                    return Ok(ContentWriteResult::Versioned(out));
+                }
 
-        // CAS 检查：base=None 表示不检查（强制覆盖）；Some(expected) 才比较。
-        if let Some(expected) = rev.base_revision_id {
-            if cur != Some(expected) {
-                return Err(FsError::conflict(
-                    format!("node {node}"),
-                    format!("current={cur:?} != base=Some({expected})"),
-                ));
+                // CAS 检查：base=None 表示不检查（强制覆盖）；Some(expected) 才比较。
+                if let Some(expected) = rev.base_revision_id {
+                    if cur != Some(expected) {
+                        return Err(FsError::conflict(
+                            format!("node {node}"),
+                            format!("current={cur:?} != base=Some({expected})"),
+                        ));
+                    }
+                }
+
+                let rid = Uuid::new_v4();
+                let (storage_s, ctext, ckey) = match &rev.content {
+                    RevisionContent::Inline { text } => ("inline", Some(text.clone()), None),
+                    RevisionContent::External { content_key } => {
+                        ("external", None, Some(content_key.clone()))
+                    }
+                };
+                sqlx::query(&full.rev_insert)
+                    .bind(rid)
+                    .bind(node)
+                    .bind(rev.base_revision_id)
+                    .bind(storage_s)
+                    .bind(ctext)
+                    .bind(ckey)
+                    .bind(&rev.content_hash)
+                    .bind(rev.size_bytes)
+                    .bind(&rev.mime_type)
+                    .bind(rev.status.as_str())
+                    .bind(ctx.actor.as_str())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err("write_content insert", &e))?;
+                sqlx::query(&full.meta_insert)
+                    .bind(rid)
+                    .bind(rev.integrity_status.as_str())
+                    .bind(rev.content_ownership.as_str())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err("write_content metadata", &e))?;
+                let updated = if let Some(expected) = rev.base_revision_id {
+                    sqlx::query(&full.nodes_set_current_cas)
+                        .bind(rid)
+                        .bind(node)
+                        .bind(expected)
+                        .execute(&mut *tx)
+                        .await
+                } else {
+                    sqlx::query(&full.nodes_set_current)
+                        .bind(rid)
+                        .bind(node)
+                        .execute(&mut *tx)
+                        .await
+                }
+                .map_err(|e| map_db_err("write_content set current", &e))?;
+                if updated.rows_affected() != 1 {
+                    return Err(FsError::conflict(
+                        format!("node {node}"),
+                        "current revision changed during CAS write",
+                    ));
+                }
+                log_op(
+                    &mut tx,
+                    ws,
+                    Some(node),
+                    rev.operation.as_str(),
+                    ctx.actor.as_str(),
+                    ctx.idempotency_key.as_deref(),
+                    cur,
+                    Some(rid),
+                    serde_json::json!({ "request_fingerprint": fp }),
+                    self.sql.op_insert.as_str(),
+                )
+                .await?;
+                let row = sqlx::query(&full.rev_read)
+                    .bind(rid)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err("write_content readback", &e))?;
+                let out = row_to_revision(&row)?;
+                tx.commit().await?;
+                Ok(ContentWriteResult::Versioned(out))
+            }
+            ContentPlan::CurrentOnly(current) => {
+                // D-impl-1 兜底：current_only 无 CAS base、无 undo 写。
+                if rev.base_revision_id.is_some() {
+                    return Err(current_only_unsupported("write with base_revision_id"));
+                }
+                if rev.operation != OpKind::Write {
+                    return Err(current_only_unsupported("undo writes"));
+                }
+                lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
+                if let Some(replay) = idem_check(
+                    &mut tx,
+                    ws,
+                    ctx.idempotency_key.as_deref(),
+                    &fp,
+                    self.sql.idem_check.as_str(),
+                )
+                .await?
+                {
+                    // 同键同指纹：返回首次回执快照，不读当前行、不重写、不多记 op_log。
+                    let node = replay_current_only_receipt(&replay.detail)?.ok_or_else(|| {
+                        FsError::new(
+                            ErrorCode::Internal,
+                            "current_only write replay is missing its result receipt",
+                        )
+                    })?;
+                    tx.commit().await?;
+                    return Ok(ContentWriteResult::Unversioned(node));
+                }
+
+                let (ctext, ckey) = match &rev.content {
+                    RevisionContent::Inline { text } => (Some(text.clone()), None),
+                    RevisionContent::External { content_key } => (None, Some(content_key.clone())),
+                };
+                // 单条 UPDATE 替换完整内容事实并清除互斥列（schema/0005 §2）。
+                let updated = sqlx::query(&current.nodes_overwrite)
+                    .bind(ctext)
+                    .bind(ckey)
+                    .bind(&rev.content_hash)
+                    .bind(rev.size_bytes)
+                    .bind(&rev.mime_type)
+                    .bind(ctx.actor.as_str())
+                    .bind(rev.integrity_status.as_str())
+                    .bind(rev.content_ownership.as_str())
+                    .bind(node)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err("write_content overwrite", &e))?;
+                if updated.rows_affected() != 1 {
+                    return Err(FsError::not_found(format!("node {node}")));
+                }
+                let row = sqlx::query(&self.sql.nodes_readback)
+                    .bind(node)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err("write_content readback", &e))?;
+                let out = row_to_node(&row)?;
+                log_op(
+                    &mut tx,
+                    ws,
+                    Some(node),
+                    rev.operation.as_str(),
+                    ctx.actor.as_str(),
+                    ctx.idempotency_key.as_deref(),
+                    None,
+                    None,
+                    serde_json::json!({
+                        "request_fingerprint": fp,
+                        "current_only_result": {
+                            "version": CurrentOnlyWriteReceipt::VERSION,
+                            "node": &out,
+                        },
+                    }),
+                    self.sql.op_insert.as_str(),
+                )
+                .await?;
+                tx.commit().await?;
+                Ok(ContentWriteResult::Unversioned(out))
             }
         }
-
-        let rid = Uuid::new_v4();
-        let (storage_s, ctext, ckey) = match &rev.content {
-            RevisionContent::Inline { text } => ("inline", Some(text.clone()), None),
-            RevisionContent::External { content_key } => {
-                ("external", None, Some(content_key.clone()))
-            }
-        };
-        sqlx::query(&self.sql.rev_insert)
-            .bind(rid)
-            .bind(node)
-            .bind(rev.base_revision_id)
-            .bind(storage_s)
-            .bind(ctext)
-            .bind(ckey)
-            .bind(&rev.content_hash)
-            .bind(rev.size_bytes)
-            .bind(&rev.mime_type)
-            .bind(rev.status.as_str())
-            .bind(ctx.actor.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("write_content insert", &e))?;
-        sqlx::query(&self.sql.meta_insert)
-            .bind(rid)
-            .bind(rev.integrity_status.as_str())
-            .bind(rev.content_ownership.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("write_content metadata", &e))?;
-        let updated = if let Some(expected) = rev.base_revision_id {
-            sqlx::query(&self.sql.nodes_set_current_cas)
-                .bind(rid)
-                .bind(node)
-                .bind(expected)
-                .execute(&mut *tx)
-                .await
-        } else {
-            sqlx::query(&self.sql.nodes_set_current)
-                .bind(rid)
-                .bind(node)
-                .execute(&mut *tx)
-                .await
-        }
-        .map_err(|e| map_db_err("write_content set current", &e))?;
-        if updated.rows_affected() != 1 {
-            return Err(FsError::conflict(
-                format!("node {node}"),
-                "current revision changed during CAS write",
-            ));
-        }
-        log_op(
-            &mut tx,
-            ws,
-            Some(node),
-            rev.operation.as_str(),
-            ctx.actor.as_str(),
-            ctx.idempotency_key.as_deref(),
-            cur,
-            Some(rid),
-            serde_json::json!({ "request_fingerprint": fp }),
-            self.sql.op_insert.as_str(),
-        )
-        .await?;
-        let row = sqlx::query(&self.sql.rev_read)
-            .bind(rid)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_db_err("write_content readback", &e))?;
-        let out = row_to_revision(&row)?;
-        tx.commit().await?;
-        Ok(ContentWriteResult::Versioned(out))
     }
 
     async fn move_node(
@@ -908,6 +1136,16 @@ impl DbAdapter for PostgresAdapter {
         ctx: OpCtx<'_>,
     ) -> Result<StagedOpRecord, FsError> {
         operation.validate()?;
+        // 双层校验的 adapter 层（schema/0005 §3.3）：current_only 的 staged write
+        // 不携带显式 base。
+        if self.revision_chain == RevisionChain::CurrentOnly
+            && let StagedOp::Write { revision, .. } = &operation
+            && revision.base_revision_id.is_some()
+        {
+            return Err(current_only_unsupported(
+                "staged write with base_revision_id",
+            ));
+        }
         let fingerprint = operation.request_fingerprint();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
         let session_row = sqlx::query(&self.sql.staging_get_for_update)
@@ -1115,6 +1353,10 @@ impl DbAdapter for PostgresAdapter {
         ctx: OpCtx<'_>,
     ) -> Result<UploadRequest, FsError> {
         upload.validate()?;
+        // 双层校验的 adapter 层（schema/0005 §3.3）：current_only 不接受显式 base。
+        if self.revision_chain == RevisionChain::CurrentOnly && upload.base_revision_id.is_some() {
+            return Err(current_only_unsupported("upload with base_revision_id"));
+        }
         ensure_upload_expiry_in_future(upload.expires_at)?;
         let fingerprint = upload.request_fingerprint();
         let mut tx = PostgresWriteConnection::begin(&self.pool, ctx.tx).await?;
@@ -1226,10 +1468,19 @@ impl DbAdapter for PostgresAdapter {
             ));
         }
         crate::staging::validate_upload_revision(&request, &revision)?;
+        // 双层校验的 adapter 层（schema/0005 §3.3）：current_only 的持久 payload
+        // 不得携带显式 base（申请入口与 commit/finalize 两处都查）。
+        if self.revision_chain == RevisionChain::CurrentOnly
+            && (request.base_revision_id.is_some() || revision.base_revision_id.is_some())
+        {
+            return Err(current_only_unsupported(
+                "upload finalize with base_revision_id",
+            ));
+        }
         lock_postgres_workspace_tree(&mut tx, request.workspace_id).await?;
         let connection: &mut sqlx::postgres::PgConnection = &mut tx;
         let policy = crate::staging::ApplyPolicy::new(&actor, max_nodes_per_workspace);
-        let (node_id, revision_id) = crate::staging::apply_write(
+        let applied = crate::staging::apply_write(
             self,
             request.workspace_id,
             &policy,
@@ -1240,14 +1491,30 @@ impl DbAdapter for PostgresAdapter {
         )
         .await?;
         let committed_at = chrono::Utc::now();
-        // full 档：真实 revision、无回执；持久 JSON 与既有 UploadCommit 形状逐字节一致
-        //（schema/0005 §3.3「full 编码不新增嵌套 commit 层」）。
-        let result = StoredUploadResult::versioned(UploadCommit::new(
-            upload,
-            node_id,
-            Some(revision_id),
-            committed_at,
-        ))?;
+        let result = match self.sql.content() {
+            // full 档：真实 revision、无回执；持久 JSON 与既有 UploadCommit 形状逐字节
+            // 一致（schema/0005 §3.3「full 编码不新增嵌套 commit 层」）。
+            ContentPlan::Full(_) => {
+                let revision_id = applied.revision_id.ok_or_else(|| {
+                    FsError::new(
+                        ErrorCode::Internal,
+                        "committed upload on a full revision chain is missing its revision id",
+                    )
+                })?;
+                StoredUploadResult::versioned(UploadCommit::new(
+                    upload,
+                    applied.node.id,
+                    Some(revision_id),
+                    committed_at,
+                ))?
+            }
+            // current_only 档：revision 为 None，持久 envelope 同事务携带首次 Node
+            // 快照回执（schema/0005 §3.3）；重放/竞争恢复不得回读当前行。
+            ContentPlan::CurrentOnly(_) => StoredUploadResult::unversioned(
+                UploadCommit::new(upload, applied.node.id, None, committed_at),
+                CurrentOnlyWriteReceipt::new(applied.node),
+            )?,
+        };
         sqlx::query(&self.sql.upload_mark_committed)
             .bind(serde_json::to_value(&result).map_err(|error| {
                 FsError::new(
@@ -1399,7 +1666,12 @@ impl DbAdapter for PostgresAdapter {
         query.push_values(keys, |mut row, key| {
             row.push_bind(key);
         });
-        query.push(&self.sql.referenced_seg1);
+        // seg1 按档位：full 查 committed revisions；current_only 查全部持久 file 节点
+        //（含 tombstone，schema/0005 §4）。
+        match self.sql.content() {
+            ContentPlan::Full(full) => query.push(&full.referenced_seg1),
+            ContentPlan::CurrentOnly(current) => query.push(&current.referenced_seg1),
+        };
         query.push_bind(now);
         query.push(&self.sql.referenced_seg2);
         query.push_bind(now);
@@ -1474,11 +1746,17 @@ impl DbAdapter for PostgresAdapter {
         ctx: DbReadCtx<'_>,
     ) -> Result<Vec<GrepHit>, FsError> {
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
-        let sql = match (under, ignore_case) {
-            (None, false) => &self.sql.grep_root_literal,
-            (None, true) => &self.sql.grep_root_lower,
-            (Some(_), false) => &self.sql.grep_under_literal,
-            (Some(_), true) => &self.sql.grep_under_lower,
+        // grep 语句按档位选择：full 走 revisions JOIN；current_only 直读 nodes 内容列
+        //（schema/0005 §2）。两侧行解码共享 canonical label（content_text + 树列）。
+        let sql = match (self.sql.content(), under, ignore_case) {
+            (ContentPlan::Full(full), None, false) => &full.grep_root_literal,
+            (ContentPlan::Full(full), None, true) => &full.grep_root_lower,
+            (ContentPlan::Full(full), Some(_), false) => &full.grep_under_literal,
+            (ContentPlan::Full(full), Some(_), true) => &full.grep_under_lower,
+            (ContentPlan::CurrentOnly(current), None, false) => &current.grep_root_literal,
+            (ContentPlan::CurrentOnly(current), None, true) => &current.grep_root_lower,
+            (ContentPlan::CurrentOnly(current), Some(_), false) => &current.grep_under_literal,
+            (ContentPlan::CurrentOnly(current), Some(_), true) => &current.grep_under_lower,
         };
         let bind_under: Option<Uuid> = under;
         let sql_limit = i64::try_from(limit.get()).map_err(|_| {

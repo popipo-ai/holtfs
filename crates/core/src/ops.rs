@@ -225,14 +225,14 @@ pub(crate) async fn apply_write_target(
     match target {
         WriteTarget::Existing(mut node) => {
             let committed = db.write_content(node.id, revision, ctx).await?;
-            // full 档的写入结果是真实 revision（0022 D-impl-5）；`Unversioned` 只在
-            // current_only 档位产生，本编排尚未按档位分流（0022 Phase 4）。
+            // 两态解包（0022 D-impl-5）：full 档携带真实 revision；current_only 档是
+            // 首次覆写完成后的节点快照（current_revision_id 恒 None）。
             match committed {
                 ContentWriteResult::Versioned(committed) => {
                     node.current_revision_id = Some(committed.id);
                     Ok(node)
                 }
-                ContentWriteResult::Unversioned(_) => Err(unexpected_unversioned("write_content")),
+                ContentWriteResult::Unversioned(snapshot) => Ok(snapshot),
             }
         }
         WriteTarget::New { parent, name } => {
@@ -285,21 +285,25 @@ pub async fn read_content(
             format!("{} is a directory", node.name),
         ));
     }
-    let rev = match db.read_current(node.id, read_ctx).await? {
-        CurrentContent::Versioned(rev) => rev,
-        CurrentContent::Unversioned(_) => return Err(unexpected_unversioned("read_current")),
+    let current = db.read_current(node.id, read_ctx).await?;
+    // 两态（0019 §3.2）：full 档是真实 revision；current_only 档是当前内容快照。
+    let (content, size_bytes, mime_type) = match &current {
+        CurrentContent::Versioned(rev) => (&rev.content, rev.size_bytes, &rev.mime_type),
+        CurrentContent::Unversioned(snapshot) => {
+            (&snapshot.content, snapshot.size_bytes, &snapshot.mime_type)
+        }
     };
-    match &rev.content {
+    match content {
         RevisionContent::Inline { text } => Ok(FileContent {
             data: Bytes::copy_from_slice(text.as_bytes()),
-            mime_type: rev.mime_type.clone(),
+            mime_type: mime_type.clone(),
             inline: true,
         }),
         RevisionContent::External { content_key } => {
-            let revision_size = u64::try_from(rev.size_bytes).map_err(|_| {
+            let revision_size = u64::try_from(size_bytes).map_err(|_| {
                 FsError::new(
                     ErrorCode::Internal,
-                    format!("revision {} has a negative size", rev.id),
+                    format!("content of {} has a negative size", node.id),
                 )
             })?;
             let max_bytes = NonZeroU64::new(revision_size.max(1)).ok_or_else(|| {
@@ -311,7 +315,7 @@ pub async fn read_content(
             let data = storage.get(content_key, None, max_bytes).await?;
             Ok(FileContent {
                 data,
-                mime_type: rev.mime_type.clone(),
+                mime_type: mime_type.clone(),
                 inline: false,
             })
         }
@@ -332,11 +336,13 @@ pub async fn read_url(
             format!("{} is a directory", node.name),
         ));
     }
-    let rev = match db.read_current(node.id, read_ctx).await? {
-        CurrentContent::Versioned(rev) => rev,
-        CurrentContent::Unversioned(_) => return Err(unexpected_unversioned("read_current")),
+    // 两态（0019 §3.2）：external 内容引用取当前态（revision 或内容快照）。
+    let current = db.read_current(node.id, read_ctx).await?;
+    let content = match &current {
+        CurrentContent::Versioned(rev) => &rev.content,
+        CurrentContent::Unversioned(snapshot) => &snapshot.content,
     };
-    match &rev.content {
+    match content {
         RevisionContent::Inline { .. } => Err(FsError::new(
             ErrorCode::InvalidInput,
             format!("{} is inline; use `read` instead of `read_url`", node.name),
@@ -823,17 +829,24 @@ pub async fn stat(
 ) -> Result<NodeStat, FsError> {
     let node = db.resolve_path(ws, path, read_ctx.reborrow()).await?;
     let (size, mime, rev_id, integrity, ownership) = if node.kind == NodeKind::File {
-        let revision = match db.read_current(node.id, read_ctx).await? {
-            CurrentContent::Versioned(revision) => revision,
-            CurrentContent::Unversioned(_) => return Err(unexpected_unversioned("read_current")),
-        };
-        (
-            revision.size_bytes,
-            revision.mime_type.clone(),
-            Some(revision.id),
-            Some(revision.integrity_status),
-            Some(revision.content_ownership),
-        )
+        // 两态（0019 §3.2）：current_only 档的 stat 不携带 revision 身份
+        //（current_revision_id 为 None，schema/0005 §3.1）。
+        match db.read_current(node.id, read_ctx).await? {
+            CurrentContent::Versioned(revision) => (
+                revision.size_bytes,
+                revision.mime_type.clone(),
+                Some(revision.id),
+                Some(revision.integrity_status),
+                Some(revision.content_ownership),
+            ),
+            CurrentContent::Unversioned(snapshot) => (
+                snapshot.size_bytes,
+                snapshot.mime_type.clone(),
+                None,
+                Some(snapshot.integrity_status),
+                Some(snapshot.content_ownership),
+            ),
+        }
     } else {
         (0, String::new(), None, None, None)
     };
@@ -890,7 +903,17 @@ pub async fn undo(
     }
     let cur = match db.read_current(node.id, read_ctx_for(&mut ctx)).await? {
         CurrentContent::Versioned(current) => current,
-        CurrentContent::Unversioned(_) => return Err(unexpected_unversioned("read_current")),
+        // 0019 §4：undo 需要 revision 链；current_only 档位无历史可回。
+        CurrentContent::Unversioned(_) => {
+            return Err(FsError::new(
+                ErrorCode::Unsupported,
+                "undo is not available: this workspace's layout has no revision chain",
+            )
+            .with_hint(
+                "the layout's revision_chain is current_only; check capabilities() before calling \
+                 history operations",
+            ));
+        }
     };
     // 读目标历史版本（不论 status）
     let target = db

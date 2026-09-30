@@ -1,10 +1,10 @@
 //! PostgreSQL row decoders.
 
 use holtfs_core::{
-    Actor, ContentOwnership, ErrorCode, FsError, IntegrityStatus, Node, NodeKind, OpEntry, OpKind,
-    Revision, RevisionChain, RevisionContent, RevisionStatus, StagedCommit, StagedOpRecord,
-    StagingSessionInfo, StagingStatus, Storage, StoredUploadResult, UploadRequest, UploadStatus,
-    WorkspacePath,
+    Actor, ContentOwnership, ContentSnapshot, ErrorCode, FsError, IntegrityStatus, Node, NodeKind,
+    OpEntry, OpKind, Revision, RevisionChain, RevisionContent, RevisionStatus, StagedCommit,
+    StagedOpRecord, StagingSessionInfo, StagingStatus, Storage, StoredUploadResult, UploadRequest,
+    UploadStatus, WorkspacePath,
 };
 use sqlx::{Row as _, postgres::PgRow};
 
@@ -96,6 +96,68 @@ pub(crate) fn row_to_revision(r: &PgRow) -> Result<Revision, FsError> {
 pub(crate) fn optional_postgres_text(row: &PgRow, column: &str) -> Result<Option<String>, FsError> {
     row.try_get(column)
         .map_err(|error| map_db_err("read revision metadata", &error))
+}
+
+/// current_only 档位的当前内容行解码（nodes 内容列；schema/0005 §2）。
+///
+/// 文件行的 `content_text`/`content_key` 严格二选一；其余内容事实列按 CHECK 非空。
+/// 违反即 `internal`（宿主食表坏了契约，降级为猜测比报错更糟）。
+pub(crate) fn row_to_content_snapshot(r: &PgRow) -> Result<ContentSnapshot, FsError> {
+    let content_text: Option<String> = r
+        .try_get("content_text")
+        .map_err(|e| map_db_err("read content_text", &e))?;
+    let content_key: Option<String> = r
+        .try_get("content_key")
+        .map_err(|e| map_db_err("read content_key", &e))?;
+    let content = match (content_text, content_key) {
+        (Some(text), None) => RevisionContent::Inline { text },
+        (None, Some(content_key)) => RevisionContent::External { content_key },
+        (None, None) => {
+            return Err(FsError::new(
+                ErrorCode::Internal,
+                "current_only file row carries neither content_text nor content_key",
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(FsError::new(
+                ErrorCode::Internal,
+                "current_only file row violates the content_text/content_key XOR",
+            ));
+        }
+    };
+    let required = |column: &str| -> Result<String, FsError> {
+        r.try_get::<Option<String>, _>(column)
+            .map_err(|e| map_db_err("read content fact", &e))?
+            .ok_or_else(|| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    format!("current_only file row is missing content fact {column}"),
+                )
+            })
+    };
+    let required_i64 = |column: &str| -> Result<i64, FsError> {
+        r.try_get::<Option<i64>, _>(column)
+            .map_err(|e| map_db_err("read content fact", &e))?
+            .ok_or_else(|| {
+                FsError::new(
+                    ErrorCode::Internal,
+                    format!("current_only file row is missing content fact {column}"),
+                )
+            })
+    };
+    let integrity_status = IntegrityStatus::try_from(required("integrity_status")?.as_str())?;
+    let content_ownership = ContentOwnership::try_from(required("content_ownership")?.as_str())?;
+    Ok(ContentSnapshot::new(
+        r.try_get("id").map_err(|e| map_db_err("read id", &e))?,
+        content,
+        required("content_hash")?,
+        required_i64("size_bytes")?,
+        required("mime_type")?,
+        integrity_status,
+        content_ownership,
+        r.try_get("actor")
+            .map_err(|e| map_db_err("read actor", &e))?,
+    ))
 }
 
 pub(crate) fn row_to_opentry(r: &PgRow) -> Result<OpEntry, FsError> {

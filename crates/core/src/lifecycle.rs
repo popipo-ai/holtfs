@@ -566,9 +566,19 @@ impl WorkspaceFs {
                 "upload committed but staging object cleanup failed; GC will converge it"
             );
         }
-        self.db
-            .get_node(self.ws, committed.commit.node_id, DbReadCtx::autonomous())
-            .await
+        // schema/0005 §3.3：current_only 返回 envelope 中的首次 Node 快照；
+        // full 按既有路径回读当前节点。
+        match committed.current_only_result {
+            Some(receipt) => {
+                receipt.validate()?;
+                Ok(receipt.node)
+            }
+            None => {
+                self.db
+                    .get_node(self.ws, committed.commit.node_id, DbReadCtx::autonomous())
+                    .await
+            }
+        }
     }
 
     /// Register a caller-owned external object without copying it.
@@ -768,6 +778,12 @@ impl WorkspaceFs {
                 "committed upload request has no persisted result",
             )
         })?;
+        // schema/0005 §3.3：current_only 的回放/竞争恢复返回 envelope 中的首次
+        // Node 快照，不回读当前行；快照缺失/版本未知是 internal。
+        if let Some(receipt) = &result.current_only_result {
+            receipt.validate()?;
+            return Ok(receipt.node.clone());
+        }
         self.db
             .get_node(self.ws, result.commit.node_id, DbReadCtx::autonomous())
             .await

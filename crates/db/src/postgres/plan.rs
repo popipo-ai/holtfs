@@ -13,7 +13,6 @@ use std::{collections::BTreeMap, fmt::Write as _};
 
 use holtfs_core::{
     ErrorCode, FsError,
-    capabilities::RevisionChain,
     contract::{ColumnUse, LogicalTable, UseContext, table_for as contract_table_for},
     layout::{ValidatedFileGraph, ValidatedLayout, quote_pg_ident},
 };
@@ -236,6 +235,58 @@ impl ColumnNames for LogicalTable {
     }
 }
 
+/// 内容读写的档位分形语句集（0022 Phase 3 / D-impl-3）。
+///
+/// full：revision 链形态（三表闭包：rev_insert + meta_insert + set_current 三连、
+/// revisions JOIN 的读与 grep、revisions 引用扫描）。current_only：nodes 单表承载
+/// 内容列——文件创建是树+内容完整单条 INSERT，覆写是单条 UPDATE（替换完整内容事实
+/// 并清除互斥列），读与 grep 直读 nodes 内容列，引用扫描覆盖全部持久 file 节点
+/// （含 tombstone）。`nodes_set_current` 等 revision 指针语句在 current_only 不编译。
+#[derive(Clone, Debug)]
+pub(crate) enum ContentPlan {
+    /// `full` 档（revision 链）。
+    Full(FullContentPlan),
+    /// `current_only` 档（nodes 单表内容列；schema/0005 §2）。
+    CurrentOnly(CurrentOnlyContentPlan),
+}
+
+/// `full` 档的内容语句集（revision 链）。
+#[derive(Clone, Debug)]
+pub(crate) struct FullContentPlan {
+    pub nodes_insert: String,
+    pub nodes_set_current: String,
+    pub nodes_set_current_cas: String,
+    pub rev_read_current: String,
+    pub rev_read: String,
+    pub rev_insert: String,
+    pub meta_insert: String,
+    pub grep_root_literal: String,
+    pub grep_root_lower: String,
+    pub grep_under_literal: String,
+    pub grep_under_lower: String,
+    pub referenced_seg1: String,
+}
+
+/// `current_only` 档的内容语句集（nodes 单表；schema/0005 §2/§4）。
+#[derive(Clone, Debug)]
+pub(crate) struct CurrentOnlyContentPlan {
+    /// 文件/目录创建：树字段 + 全部内容列的单条 INSERT（目录内容列绑 NULL；
+    /// 禁止先插空文件行再 UPDATE，schema/0005 §2）。
+    pub nodes_insert: String,
+    /// 覆写：单条 UPDATE 替换完整内容事实 + `modified_at`，互斥列随赋值清空
+    ///（inline/external、managed/borrowed 切换不留上一状态残留）。
+    pub nodes_overwrite: String,
+    /// 当前内容读：nodes 内容列投影（不再 JOIN revisions）。
+    pub nodes_read_current: String,
+    pub grep_root_literal: String,
+    pub grep_root_lower: String,
+    pub grep_under_literal: String,
+    pub grep_under_lower: String,
+    /// GC 引用扫描：全部持久 file 节点的 `content_key`（含 tombstone，不加
+    /// live 过滤器；schema/0005 §4）。
+    pub referenced_seg1: String,
+}
+
 /// open 期编译完成的全部 SQL 文本。
 #[derive(Clone, Debug)]
 pub(crate) struct PgSqlPlan {
@@ -243,15 +294,14 @@ pub(crate) struct PgSqlPlan {
     /// `column_usage` 与 descriptor 机械核对，P4 的 open 权限门禁将消费它。
     #[allow(dead_code)]
     usage: Usage,
-    // ---- nodes（file_graph，可 bound） ----
+    /// 内容读写语句集（按 `revision_chain` 档位分形）。
+    content: ContentPlan,
+    // ---- nodes 树语句（两档共享；投影列集随 descriptor 形态渲染） ----
     pub nodes_get: String,
     pub nodes_get_any: String,
     pub nodes_list_root: String,
     pub nodes_list_parent: String,
     pub nodes_readback: String,
-    pub nodes_insert: String,
-    pub nodes_set_current: String,
-    pub nodes_set_current_cas: String,
     pub nodes_cas_read: String,
     pub nodes_move: String,
     pub nodes_kind_ws: String,
@@ -270,15 +320,6 @@ pub(crate) struct PgSqlPlan {
     pub nodes_move_cycle_exists: String,
     pub nodes_soft_delete_recursive: String,
     pub nodes_restore_subtree: String,
-    // ---- revisions + revision_metadata（file_graph，可 bound） ----
-    pub rev_read_current: String,
-    pub rev_read: String,
-    pub rev_insert: String,
-    pub meta_insert: String,
-    pub grep_root_literal: String,
-    pub grep_root_lower: String,
-    pub grep_under_literal: String,
-    pub grep_under_lower: String,
     // ---- op_log（managed） ----
     pub idem_check: String,
     pub op_insert: String,
@@ -307,10 +348,16 @@ pub(crate) struct PgSqlPlan {
     pub lease_get: String,
     pub lease_insert: String,
     pub lease_delete: String,
-    // ---- referenced_object_keys 三段（穿插 bind） ----
-    pub referenced_seg1: String,
+    // ---- referenced_object_keys 的 managed 段（seg1 按档位分形，见 ContentPlan） ----
     pub referenced_seg2: String,
     pub referenced_seg3: String,
+}
+
+impl PgSqlPlan {
+    /// 内容读写语句集（按档位）。
+    pub(crate) fn content(&self) -> &ContentPlan {
+        &self.content
+    }
 }
 
 impl PgSqlPlan {
@@ -324,8 +371,9 @@ impl PgSqlPlan {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn compile(layout: &ValidatedLayout, schema: &str) -> Result<Self, FsError> {
         let mut usage = Usage::default();
+        let profile = layout.revision_chain();
         let def = |name: &str| -> Result<&'static LogicalTable, FsError> {
-            contract_table_for(name, RevisionChain::Full).ok_or_else(|| {
+            contract_table_for(name, profile).ok_or_else(|| {
                 FsError::new(
                     ErrorCode::Internal,
                     format!("contract descriptor is missing logical table {name}"),
@@ -333,46 +381,39 @@ impl PgSqlPlan {
             })
         };
 
-        // current_only 的 SQL 分形在 0022 Phase 3 落地；本阶段不编译该档位的计划。
-        // 到达这里的 layout 已通过边界校验，拒绝不是配置错误而是未实现的能力面。
-        let full_graph = match layout.file_graph() {
-            Some(ValidatedFileGraph::Full(closure)) => Some(closure),
-            Some(ValidatedFileGraph::CurrentOnly(_)) => {
-                return Err(FsError::new(
-                    ErrorCode::Unsupported,
-                    "current_only bound layouts are not compiled by this runtime build",
-                )
-                .with_hint(
-                    "use revision_chain full, or upgrade to a runtime that implements the \
-                     current_only plan split",
-                ));
-            }
-            None => None,
-        };
-
-        let nodes = match full_graph {
-            Some(graph) => TableSql::bound(
+        let nodes = match layout.file_graph() {
+            Some(ValidatedFileGraph::Full(closure)) => TableSql::bound(
                 def("nodes")?,
-                graph.nodes(),
-                graph.nodes().columns().entries().to_vec(),
+                closure.nodes(),
+                closure.nodes().columns().entries().to_vec(),
+            ),
+            Some(ValidatedFileGraph::CurrentOnly(closure)) => TableSql::bound(
+                def("nodes")?,
+                closure.nodes(),
+                closure.nodes().columns().entries().to_vec(),
             ),
             None => TableSql::managed(schema, def("nodes")?),
         };
-        let revisions = match full_graph {
-            Some(graph) => TableSql::bound(
-                def("revisions")?,
-                graph.revisions(),
-                graph.revisions().columns().entries().to_vec(),
-            ),
-            None => TableSql::managed(schema, def("revisions")?),
-        };
-        let metadata = match full_graph {
-            Some(graph) => TableSql::bound(
-                def("revision_metadata")?,
-                graph.revision_metadata(),
-                graph.revision_metadata().columns().entries().to_vec(),
-            ),
-            None => TableSql::managed(schema, def("revision_metadata")?),
+        // revisions/revision_metadata 只参与 full 档（current_only 不编译其语句，
+        // 其 descriptor 在该档解析为 None——0022 D-impl-3）。
+        let revision_tables = match layout.file_graph() {
+            Some(ValidatedFileGraph::Full(closure)) => Some((
+                TableSql::bound(
+                    def("revisions")?,
+                    closure.revisions(),
+                    closure.revisions().columns().entries().to_vec(),
+                ),
+                TableSql::bound(
+                    def("revision_metadata")?,
+                    closure.revision_metadata(),
+                    closure.revision_metadata().columns().entries().to_vec(),
+                ),
+            )),
+            Some(ValidatedFileGraph::CurrentOnly(_)) => None,
+            None => Some((
+                TableSql::managed(schema, def("revisions")?),
+                TableSql::managed(schema, def("revision_metadata")?),
+            )),
         };
         let op_log = TableSql::managed(schema, def("op_log")?);
         let sessions = TableSql::managed(schema, def("staging_sessions")?);
@@ -384,7 +425,7 @@ impl PgSqlPlan {
         let node_sql = &nodes;
         let nodes_from = node_sql.from();
         let nodes_proj = node_sql.projection(acc, None)?;
-        let (id, ws, parent, name, _kind, cur_rev, deleted, created, modified) = cols9(node_sql)?;
+        let (id, ws, parent, name, kind, cur_rev, deleted, created, modified) = cols9(node_sql)?;
         let _ = created;
 
         // ---- nodes ----
@@ -419,15 +460,6 @@ impl PgSqlPlan {
         )?;
         let nodes_readback = format!("SELECT {nodes_proj} FROM {nodes_from} WHERE {id}=$1");
         node_sql.record(acc, UseContext::Select, &["id"])?;
-        let nodes_insert_cols =
-            node_sql.insert_columns(acc, &["id", "workspace_id", "parent_id", "name", "kind"])?;
-        let nodes_insert =
-            format!("INSERT INTO {nodes_from} ({nodes_insert_cols}) VALUES ($1,$2,$3,$4,$5)");
-        let nodes_set_current = format!("UPDATE {nodes_from} SET {cur_rev}=$1 WHERE {id}=$2");
-        node_sql.record(acc, UseContext::Update, &["current_revision_id"])?;
-        node_sql.record(acc, UseContext::Select, &["id"])?;
-        let nodes_set_current_cas =
-            format!("UPDATE {nodes_from} SET {cur_rev}=$1 WHERE {id}=$2 AND {cur_rev}=$3");
         let nodes_move = format!(
             "UPDATE {nodes_from} SET {parent}=$1, {name}=$2, {modified}=now() WHERE {id}=$3 AND \
              {deleted} IS NULL"
@@ -560,97 +592,276 @@ impl PgSqlPlan {
                WHERE {id} IN (SELECT {id} FROM sub)"
         );
 
-        // ---- revisions + metadata ----
-        let rev_sql = &revisions;
-        let meta_sql = &metadata;
-        let rev_from = rev_sql.from();
-        let meta_from = meta_sql.from();
-        let rproj = rev_sql.projection(acc, Some("r"))?;
-        let mproj = meta_sql.partial_projection(
-            acc,
-            Some("m"),
-            &["integrity_status", "content_ownership"],
-        )?;
-        // JOIN 条件使用 m.revision_id——SELECT 权限必须覆盖（PG 对 JOIN 列同样要求）。
-        meta_sql.record(acc, UseContext::Select, &["revision_id"])?;
-        let (rid, rnode, rbase, rstorage, rct, rck, rhash, rsize, rmime, rstatus, ractor, rcreated) =
-            cols12(rev_sql)?;
-        let mrid = meta_sql.col("revision_id")?;
-        let rev_read_current = format!(
-            "SELECT {rproj}, {mproj} FROM {rev_from} r
+        // ---- 内容读写语句集：按 revision_chain 档位分形（0022 Phase 3 / D-impl-3） ----
+        let content = if let Some((revisions, metadata)) = revision_tables {
+            // ---- full 档：revision 链（三表闭包） ----
+            let nodes_insert_cols = node_sql
+                .insert_columns(acc, &["id", "workspace_id", "parent_id", "name", "kind"])?;
+            let nodes_insert =
+                format!("INSERT INTO {nodes_from} ({nodes_insert_cols}) VALUES ($1,$2,$3,$4,$5)");
+            let nodes_set_current = format!("UPDATE {nodes_from} SET {cur_rev}=$1 WHERE {id}=$2");
+            node_sql.record(acc, UseContext::Update, &["current_revision_id"])?;
+            node_sql.record(acc, UseContext::Select, &["id"])?;
+            let nodes_set_current_cas =
+                format!("UPDATE {nodes_from} SET {cur_rev}=$1 WHERE {id}=$2 AND {cur_rev}=$3");
+
+            let rev_sql = &revisions;
+            let meta_sql = &metadata;
+            let rev_from = rev_sql.from();
+            let meta_from = meta_sql.from();
+            let rproj = rev_sql.projection(acc, Some("r"))?;
+            let mproj = meta_sql.partial_projection(
+                acc,
+                Some("m"),
+                &["integrity_status", "content_ownership"],
+            )?;
+            // JOIN 条件使用 m.revision_id——SELECT 权限必须覆盖（PG 对 JOIN 列同样要求）。
+            meta_sql.record(acc, UseContext::Select, &["revision_id"])?;
+            let (
+                rid,
+                rnode,
+                rbase,
+                rstorage,
+                rct,
+                rck,
+                rhash,
+                rsize,
+                rmime,
+                rstatus,
+                ractor,
+                rcreated,
+            ) = cols12(rev_sql)?;
+            let mrid = meta_sql.col("revision_id")?;
+            let rev_read_current = format!(
+                "SELECT {rproj}, {mproj} FROM {rev_from} r
              JOIN {nodes_from} n ON n.{cur_rev} = r.{rid}
              LEFT JOIN {meta_from} m ON m.{mrid} = r.{rid}
              WHERE n.{id}=$1 AND r.{rnode}=n.{id} AND n.{deleted} IS NULL AND \
-             r.{rstatus}='committed'"
-        );
-        rev_sql.record(acc, UseContext::Select, &["id", "node_id", "status"])?;
-        let rev_read = format!(
-            "SELECT {rproj}, {mproj} FROM {rev_from} r
+                 r.{rstatus}='committed'"
+            );
+            rev_sql.record(acc, UseContext::Select, &["id", "node_id", "status"])?;
+            let rev_read = format!(
+                "SELECT {rproj}, {mproj} FROM {rev_from} r
              LEFT JOIN {meta_from} m ON m.{mrid} = r.{rid} WHERE r.{rid}=$1"
-        );
-        let rev_insert_cols = rev_sql.insert_columns(
-            acc,
-            &[
-                "id",
-                "node_id",
-                "base_revision_id",
-                "storage",
-                "content_text",
-                "content_key",
-                "content_hash",
-                "size_bytes",
-                "mime_type",
-                "status",
-                "actor",
-            ],
-        )?;
-        let rev_insert = format!(
-            "INSERT INTO {rev_from} ({rev_insert_cols}) VALUES \
-             ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
-        );
-        let meta_insert_cols = meta_sql.insert_columns(
-            acc,
-            &["revision_id", "integrity_status", "content_ownership"],
-        )?;
-        let meta_insert = format!("INSERT INTO {meta_from} ({meta_insert_cols}) VALUES ($1,$2,$3)");
-        let grep_content_text = rev_sql.col("content_text")?;
-        let grep_nodes_proj = node_sql.projection(acc, Some("n"))?;
-        let grep_select = format!("r.{grep_content_text} AS content_text, {grep_nodes_proj}");
-        rev_sql.record(acc, UseContext::Select, &["content_text"])?;
-        let grep_from = format!(
-            "{rev_from} r
+            );
+            let rev_insert_cols = rev_sql.insert_columns(
+                acc,
+                &[
+                    "id",
+                    "node_id",
+                    "base_revision_id",
+                    "storage",
+                    "content_text",
+                    "content_key",
+                    "content_hash",
+                    "size_bytes",
+                    "mime_type",
+                    "status",
+                    "actor",
+                ],
+            )?;
+            let rev_insert = format!(
+                "INSERT INTO {rev_from} ({rev_insert_cols}) VALUES \
+                 ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
+            );
+            let meta_insert_cols = meta_sql.insert_columns(
+                acc,
+                &["revision_id", "integrity_status", "content_ownership"],
+            )?;
+            let meta_insert =
+                format!("INSERT INTO {meta_from} ({meta_insert_cols}) VALUES ($1,$2,$3)");
+            let grep_content_text = rev_sql.col("content_text")?;
+            let grep_nodes_proj = node_sql.projection(acc, Some("n"))?;
+            let grep_select = format!("r.{grep_content_text} AS content_text, {grep_nodes_proj}");
+            rev_sql.record(acc, UseContext::Select, &["content_text"])?;
+            let grep_from = format!(
+                "{rev_from} r
              JOIN {nodes_from} n ON n.{cur_rev} = r.{rid}"
-        );
-        let grep_where_common = format!(
-            "n.{ws}=$1 AND n.{deleted} IS NULL AND r.{rstatus}='committed'
+            );
+            let grep_where_common = format!(
+                "n.{ws}=$1 AND n.{deleted} IS NULL AND r.{rstatus}='committed'
                AND r.{rstorage}='inline' AND r.{rct} IS NOT NULL"
-        );
-        let grep_ct = rev_sql.pcol("r", "content_text")?;
-        let grep_root_literal = format!(
-            "SELECT {grep_select} FROM {grep_from}
+            );
+            let grep_ct = rev_sql.pcol("r", "content_text")?;
+            let grep_root_literal = format!(
+                "SELECT {grep_select} FROM {grep_from}
              WHERE {grep_where_common} AND position($2 in {grep_ct}) > 0 ORDER BY n.{id} LIMIT $3"
-        );
-        let grep_root_lower = format!(
-            "SELECT {grep_select} FROM {grep_from}
+            );
+            let grep_root_lower = format!(
+                "SELECT {grep_select} FROM {grep_from}
              WHERE {grep_where_common} AND position(LOWER($2) in LOWER({grep_ct})) > 0 ORDER BY \
-             n.{id} LIMIT $3"
-        );
-        let grep_under_cte = format!(
-            " AND n.{id} IN (WITH RECURSIVE sub AS (SELECT {id} FROM {nodes_from} WHERE {id}=$3 \
-             UNION ALL SELECT n.{id} FROM {nodes_from} n JOIN sub s ON n.{parent}=s.{id}) SELECT \
-             {id} FROM sub)"
-        );
-        let grep_under_literal = format!(
-            "SELECT {grep_select} FROM {grep_from}
+                 n.{id} LIMIT $3"
+            );
+            let grep_under_cte = format!(
+                " AND n.{id} IN (WITH RECURSIVE sub AS (SELECT {id} FROM {nodes_from} WHERE \
+                 {id}=$3 UNION ALL SELECT n.{id} FROM {nodes_from} n JOIN sub s ON \
+                 n.{parent}=s.{id}) SELECT {id} FROM sub)"
+            );
+            let grep_under_literal = format!(
+                "SELECT {grep_select} FROM {grep_from}
              WHERE {grep_where_common} AND position($2 in {grep_ct}) > 0{grep_under_cte} ORDER BY \
-             n.{id} LIMIT $4"
-        );
-        let grep_under_lower = format!(
-            "SELECT {grep_select} FROM {grep_from}
+                 n.{id} LIMIT $4"
+            );
+            let grep_under_lower = format!(
+                "SELECT {grep_select} FROM {grep_from}
              WHERE {grep_where_common} AND position(LOWER($2) in LOWER({grep_ct})) > \
-             0{grep_under_cte} ORDER BY n.{id} LIMIT $4"
-        );
-        let _ = (rbase, rck, rhash, rsize, rmime, ractor, rcreated);
+                 0{grep_under_cte} ORDER BY n.{id} LIMIT $4"
+            );
+            let _ = (rbase, rck, rhash, rsize, rmime, ractor, rcreated);
+            // GC 引用扫描 seg1（full）：committed revisions 的 content_key。
+            let rev_status_col = rev_sql.col("status")?;
+            let rev_content_key_col = rev_sql.col("content_key")?;
+            let referenced_seg1 = format!(
+                ") SELECT DISTINCT key FROM candidates c WHERE
+             EXISTS (SELECT 1 FROM {rev_from} r
+                     WHERE r.{rev_status_col}='committed' AND r.{rev_content_key_col}=c.key)
+             OR EXISTS (SELECT 1 FROM {} o
+                        JOIN {} s ON s.id=o.session_id
+                        WHERE s.status='open' AND s.expires_at > ",
+                staged_ops.from(),
+                sessions.from()
+            );
+            rev_sql.record(acc, UseContext::Select, &["status", "content_key"])?;
+            staged_ops.record(acc, UseContext::Select, &["session_id", "content_key"])?;
+            sessions.record(acc, UseContext::Select, &["id", "status", "expires_at"])?;
+            ContentPlan::Full(FullContentPlan {
+                nodes_insert,
+                nodes_set_current,
+                nodes_set_current_cas,
+                rev_read_current,
+                rev_read,
+                rev_insert,
+                meta_insert,
+                grep_root_literal,
+                grep_root_lower,
+                grep_under_literal,
+                grep_under_lower,
+                referenced_seg1,
+            })
+        } else {
+            // ---- current_only 档：nodes 单表承载内容（schema/0005 §2） ----
+            let ctext = node_sql.col("content_text")?;
+            let ckey = node_sql.col("content_key")?;
+            // 文件创建：树字段 + 全部内容事实的同一条 INSERT（禁止先插空文件行再
+            // UPDATE，schema/0005 §2）；目录复用同一语句、内容列绑 NULL。
+            let nodes_insert_cols = node_sql.insert_columns(
+                acc,
+                &[
+                    "id",
+                    "workspace_id",
+                    "parent_id",
+                    "name",
+                    "kind",
+                    "content_text",
+                    "content_key",
+                    "content_hash",
+                    "size_bytes",
+                    "mime_type",
+                    "actor",
+                    "integrity_status",
+                    "content_ownership",
+                ],
+            )?;
+            let nodes_insert = format!(
+                "INSERT INTO {nodes_from} ({nodes_insert_cols}) VALUES \
+                 ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)"
+            );
+            // 覆写：单条 UPDATE 同时替换完整内容事实与 modified_at；互斥列恒同写
+            //（非目标列绑 NULL），inline/external、managed/borrowed 切换不留残留。
+            let nodes_overwrite = format!(
+                "UPDATE {nodes_from} SET {ctext}=$1, {ckey}=$2, {}=$3, {}=$4, {}=$5, {}=$6, \
+                 {}=$7, {}=$8, {modified}=now() WHERE {id}=$9 AND {deleted} IS NULL",
+                node_sql.col("content_hash")?,
+                node_sql.col("size_bytes")?,
+                node_sql.col("mime_type")?,
+                node_sql.col("actor")?,
+                node_sql.col("integrity_status")?,
+                node_sql.col("content_ownership")?,
+            );
+            node_sql.record(
+                acc,
+                UseContext::Update,
+                &[
+                    "content_text",
+                    "content_key",
+                    "content_hash",
+                    "size_bytes",
+                    "mime_type",
+                    "actor",
+                    "integrity_status",
+                    "content_ownership",
+                    "modified_at",
+                ],
+            )?;
+            node_sql.record(acc, UseContext::Select, &["id", "deleted_at"])?;
+            // 当前内容读：nodes 内容列投影，不再 JOIN revisions；目录无内容
+            //（kind 过滤使其读不到，与 full 的「无 committed revision」同语义）。
+            let nodes_read_current = format!(
+                "SELECT {nodes_proj} FROM {nodes_from} WHERE {id}=$1 AND {deleted} IS NULL AND \
+                 {kind}='file'"
+            );
+            node_sql.record(acc, UseContext::Select, &["id", "deleted_at", "kind"])?;
+            // grep：直读 nodes 内容列（inline 即 content_text 非空）。
+            let grep_nodes_proj = node_sql.projection(acc, Some("n"))?;
+            let grep_select = format!("n.{ctext} AS content_text, {grep_nodes_proj}");
+            node_sql.record(acc, UseContext::Select, &["content_text"])?;
+            let grep_where_common = format!(
+                "n.{ws}=$1 AND n.{deleted} IS NULL AND n.{kind}='file'
+               AND n.{ctext} IS NOT NULL"
+            );
+            let grep_ct = node_sql.pcol("n", "content_text")?;
+            let grep_from = format!("{nodes_from} n");
+            let grep_root_literal = format!(
+                "SELECT {grep_select} FROM {grep_from}
+             WHERE {grep_where_common} AND position($2 in {grep_ct}) > 0 ORDER BY n.{id} LIMIT $3"
+            );
+            let grep_root_lower = format!(
+                "SELECT {grep_select} FROM {grep_from}
+             WHERE {grep_where_common} AND position(LOWER($2) in LOWER({grep_ct})) > 0 ORDER BY \
+                 n.{id} LIMIT $3"
+            );
+            let grep_under_cte = format!(
+                " AND n.{id} IN (WITH RECURSIVE sub AS (SELECT {id} FROM {nodes_from} WHERE \
+                 {id}=$3 UNION ALL SELECT n.{id} FROM {nodes_from} n JOIN sub s ON \
+                 n.{parent}=s.{id}) SELECT {id} FROM sub)"
+            );
+            let grep_under_literal = format!(
+                "SELECT {grep_select} FROM {grep_from}
+             WHERE {grep_where_common} AND position($2 in {grep_ct}) > 0{grep_under_cte} ORDER BY \
+                 n.{id} LIMIT $4"
+            );
+            let grep_under_lower = format!(
+                "SELECT {grep_select} FROM {grep_from}
+             WHERE {grep_where_common} AND position(LOWER($2) in LOWER({grep_ct})) > \
+                 0{grep_under_cte} ORDER BY n.{id} LIMIT $4"
+            );
+            // GC 引用扫描 seg1（current_only）：全部持久 file 节点的 content_key
+            //（含 deleted_at 非空的 tombstone——不复用 list 的 live 过滤器，
+            // schema/0005 §4；borrowed 对象本就不在 GC 候选前缀内）。
+            let referenced_seg1 = format!(
+                ") SELECT DISTINCT key FROM candidates c WHERE
+             EXISTS (SELECT 1 FROM {nodes_from} n
+                     WHERE n.{ckey}=c.key)
+             OR EXISTS (SELECT 1 FROM {} o
+                        JOIN {} s ON s.id=o.session_id
+                        WHERE s.status='open' AND s.expires_at > ",
+                staged_ops.from(),
+                sessions.from()
+            );
+            node_sql.record(acc, UseContext::Select, &["content_key"])?;
+            staged_ops.record(acc, UseContext::Select, &["session_id", "content_key"])?;
+            sessions.record(acc, UseContext::Select, &["id", "status", "expires_at"])?;
+            ContentPlan::CurrentOnly(CurrentOnlyContentPlan {
+                nodes_insert,
+                nodes_overwrite,
+                nodes_read_current,
+                grep_root_literal,
+                grep_root_lower,
+                grep_under_literal,
+                grep_under_lower,
+                referenced_seg1,
+            })
+        };
 
         // ---- op_log（managed） ----
         let oplog_sql = &op_log;
@@ -876,22 +1087,8 @@ impl PgSqlPlan {
         lease_sql.record(acc, UseContext::Select, &["id"])?;
 
         // ---- referenced_object_keys 三段 ----
-        let rev_status_col = rev_sql.col("status")?;
-        let rev_content_key_col = rev_sql.col("content_key")?;
-        let referenced_seg1 = format!(
-            ") SELECT DISTINCT key FROM candidates c WHERE
-             EXISTS (SELECT 1 FROM {} r
-                     WHERE r.{rev_status_col}='committed' AND r.{rev_content_key_col}=c.key)
-             OR EXISTS (SELECT 1 FROM {} o
-                        JOIN {} s ON s.id=o.session_id
-                        WHERE s.status='open' AND s.expires_at > ",
-            rev_from,
-            staged_ops.from(),
-            sessions.from()
-        );
-        rev_sql.record(acc, UseContext::Select, &["status", "content_key"])?;
-        staged_ops.record(acc, UseContext::Select, &["session_id", "content_key"])?;
-        sessions.record(acc, UseContext::Select, &["id", "status", "expires_at"])?;
+        // seg1 按档位分形（见上方 ContentPlan 构造）：full 查 committed revisions；
+        // current_only 查全部持久 file 节点（含 tombstone）。seg2/seg3 恒 managed。
         let referenced_seg2 = format!(
             " AND o.content_key=c.key)
              OR EXISTS (SELECT 1 FROM {} u
@@ -913,14 +1110,12 @@ impl PgSqlPlan {
 
         Ok(Self {
             usage,
+            content,
             nodes_get,
             nodes_get_any,
             nodes_list_root,
             nodes_list_parent,
             nodes_readback,
-            nodes_insert,
-            nodes_set_current,
-            nodes_set_current_cas,
             nodes_cas_read,
             nodes_move,
             nodes_kind_ws,
@@ -939,14 +1134,6 @@ impl PgSqlPlan {
             nodes_move_cycle_exists,
             nodes_soft_delete_recursive,
             nodes_restore_subtree,
-            rev_read_current,
-            rev_read,
-            rev_insert,
-            meta_insert,
-            grep_root_literal,
-            grep_root_lower,
-            grep_under_literal,
-            grep_under_lower,
             idem_check,
             op_insert,
             ops_query_prefix,
@@ -971,7 +1158,6 @@ impl PgSqlPlan {
             lease_get,
             lease_insert,
             lease_delete,
-            referenced_seg1,
             referenced_seg2,
             referenced_seg3,
         })
@@ -1053,7 +1239,7 @@ fn cols12(
 
 #[cfg(test)]
 mod tests {
-    use holtfs_core::layout::DbLayout;
+    use holtfs_core::{capabilities::RevisionChain, layout::DbLayout};
 
     use super::*;
 
@@ -1107,15 +1293,49 @@ mod tests {
         PgSqlPlan::compile(&layout, "holtfs").expect("bound plan compiles")
     }
 
+    /// current_only 档位的 bound 计划（renamed 单表 + 内容列 + 显式 v2）。
+    fn current_only_plan() -> PgSqlPlan {
+        let json = r#"{
+          "mode": "bound",
+          "contract_version": 2,
+          "revision_chain": "current_only",
+          "file_graph": {
+            "nodes": {
+              "table": "legacy.files",
+              "columns": {
+                "id": "id", "workspace_id": "workspace_id",
+                "parent_id": "parent_file_id", "name": "basename",
+                "kind": "node_kind", "current_revision_id": "current_version_id",
+                "deleted_at": "deleted_at", "created_at": "created_at",
+                "modified_at": "updated_at",
+                "content_text": "content", "content_key": "object_key",
+                "content_hash": "content_hash", "size_bytes": "size",
+                "mime_type": "mime", "actor": "actor",
+                "integrity_status": "integrity_status",
+                "content_ownership": "content_ownership"
+              }
+            }
+          }
+        }"#;
+        let layout: DbLayout = serde_json::from_str(json).expect("current_only json");
+        let layout = layout
+            .validate(holtfs_core::Dialect::Postgres)
+            .expect("current_only layout validates");
+        PgSqlPlan::compile(&layout, "holtfs").expect("current_only plan compiles")
+    }
+
     fn all_sql(plan: &PgSqlPlan) -> Vec<&str> {
+        let ContentPlan::Full(content) = plan.content() else {
+            panic!("managed/bound full plans carry the full content plan");
+        };
         [
             &plan.nodes_get,
             &plan.nodes_list_root,
             &plan.nodes_list_parent,
             &plan.nodes_readback,
-            &plan.nodes_insert,
-            &plan.nodes_set_current,
-            &plan.nodes_set_current_cas,
+            &content.nodes_insert,
+            &content.nodes_set_current,
+            &content.nodes_set_current_cas,
             &plan.nodes_move,
             &plan.nodes_cas_read,
             &plan.nodes_kind_ws,
@@ -1134,14 +1354,14 @@ mod tests {
             &plan.nodes_move_cycle_exists,
             &plan.nodes_soft_delete_recursive,
             &plan.nodes_restore_subtree,
-            &plan.rev_read_current,
-            &plan.rev_read,
-            &plan.rev_insert,
-            &plan.meta_insert,
-            &plan.grep_root_literal,
-            &plan.grep_root_lower,
-            &plan.grep_under_literal,
-            &plan.grep_under_lower,
+            &content.rev_read_current,
+            &content.rev_read,
+            &content.rev_insert,
+            &content.meta_insert,
+            &content.grep_root_literal,
+            &content.grep_root_lower,
+            &content.grep_under_literal,
+            &content.grep_under_lower,
             &plan.idem_check,
             &plan.op_insert,
             &plan.ops_query_prefix,
@@ -1166,7 +1386,7 @@ mod tests {
             &plan.lease_get,
             &plan.lease_insert,
             &plan.lease_delete,
-            &plan.referenced_seg1,
+            &content.referenced_seg1,
             &plan.referenced_seg2,
             &plan.referenced_seg3,
         ]
@@ -1338,6 +1558,9 @@ mod tests {
     #[test]
     fn golden_managed_sql_matches_reviewed_literals() {
         let plan = managed_plan();
+        let ContentPlan::Full(content) = plan.content() else {
+            panic!("managed plan carries the full content plan");
+        };
         let cases: &[(&str, &str)] = &[
             (
                 plan.nodes_get.as_str(),
@@ -1346,7 +1569,7 @@ mod tests {
                  deleted_at IS NULL",
             ),
             (
-                plan.nodes_insert.as_str(),
+                content.nodes_insert.as_str(),
                 "INSERT INTO holtfs.nodes (id,workspace_id,parent_id,name,kind) VALUES \
                  ($1,$2,$3,$4,$5)",
             ),
@@ -1356,20 +1579,20 @@ mod tests {
                  deleted_at IS NULL",
             ),
             (
-                plan.rev_read.as_str(),
+                content.rev_read.as_str(),
                 "SELECT r.id, r.node_id, r.base_revision_id, r.storage, r.content_text, \
                  r.content_key, r.content_hash, r.size_bytes, r.mime_type, r.status, r.actor, \
                  r.created_at, m.integrity_status, m.content_ownership FROM holtfs.revisions r
              LEFT JOIN holtfs.revision_metadata m ON m.revision_id = r.id WHERE r.id=$1",
             ),
             (
-                plan.rev_insert.as_str(),
+                content.rev_insert.as_str(),
                 "INSERT INTO holtfs.revisions \
                  (id,node_id,base_revision_id,storage,content_text,content_key,content_hash,\
                  size_bytes,mime_type,status,actor) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
             ),
             (
-                plan.meta_insert.as_str(),
+                content.meta_insert.as_str(),
                 "INSERT INTO holtfs.revision_metadata \
                  (revision_id,integrity_status,content_ownership) VALUES ($1,$2,$3)",
             ),
@@ -1416,35 +1639,129 @@ mod tests {
     #[test]
     fn bound_rendering_quotes_and_aliases() {
         let plan = bound_plan();
+        let ContentPlan::Full(content) = plan.content() else {
+            panic!("bound plan carries the full content plan");
+        };
         assert!(
             plan.nodes_get
                 .contains("FROM \"public\".\"workspace_files\"")
         );
         assert!(plan.nodes_get.contains("\"basename\" AS name"));
-        assert!(plan.nodes_insert.contains("\"parent_file_id\""));
+        assert!(content.nodes_insert.contains("\"parent_file_id\""));
         assert!(
-            plan.rev_read_current
+            content
+                .rev_read_current
                 .contains("n.\"current_revision_id\" = r.\"id\"")
         );
-        assert!(plan.rev_read_current.contains("r.\"file_id\""));
+        assert!(content.rev_read_current.contains("r.\"file_id\""));
         assert!(
-            plan.meta_insert
+            content
+                .meta_insert
                 .contains("\"public\".\"workspace_revision_provenance\"")
         );
         // managed 部分在 bound 模式下仍是 canonical
         assert!(plan.op_insert.contains("holtfs.op_log"));
         assert!(
-            plan.referenced_seg1
+            content
+                .referenced_seg1
                 .contains("r.\"commit_status\"='committed'")
         );
-        assert!(plan.referenced_seg1.contains("r.\"object_key\"=c.key"));
+        assert!(content.referenced_seg1.contains("r.\"object_key\"=c.key"));
+    }
+
+    // ---- 0022 Phase 3：current_only 档位语句集 ----
+
+    #[test]
+    fn current_only_plan_statement_shapes() {
+        let plan = current_only_plan();
+        let ContentPlan::CurrentOnly(content) = plan.content() else {
+            panic!("current_only plan carries the current_only content plan");
+        };
+        // 文件创建：树字段 + 全部内容事实的单条完整 INSERT（schema/0005 §2；
+        // 目录复用同一语句、内容列绑 NULL）。
+        assert_eq!(
+            content.nodes_insert,
+            "INSERT INTO \"legacy\".\"files\" \
+             (\"id\",\"workspace_id\",\"parent_file_id\",\"basename\",\"node_kind\",\"content\",\"\
+             object_key\",\"content_hash\",\"size\",\"mime\",\"actor\",\"integrity_status\",\"\
+             content_ownership\") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)"
+        );
+        // 覆写：单条 UPDATE 替换完整内容事实 + modified_at；互斥列（content/object_key）
+        // 与 provenance 恒同写，切换不留残留。
+        assert_eq!(
+            content.nodes_overwrite,
+            "UPDATE \"legacy\".\"files\" SET \"content\"=$1, \"object_key\"=$2, \
+             \"content_hash\"=$3, \"size\"=$4, \"mime\"=$5, \"actor\"=$6, \
+             \"integrity_status\"=$7, \"content_ownership\"=$8, \"updated_at\"=now() WHERE \
+             \"id\"=$9 AND \"deleted_at\" IS NULL"
+        );
+        // 当前内容读：nodes 内容投影，不 JOIN revisions；仅 file。
+        assert!(
+            content
+                .nodes_read_current
+                .contains("FROM \"legacy\".\"files\"")
+        );
+        assert!(content.nodes_read_current.contains("\"node_kind\"='file'"));
+        assert!(!content.nodes_read_current.contains("revisions"));
+        // grep 直读 nodes 内容列。
+        assert!(
+            content
+                .grep_root_literal
+                .contains("n.\"content\" IS NOT NULL")
+        );
+        assert!(
+            content
+                .grep_root_literal
+                .contains("position($2 in n.\"content\")")
+        );
+        assert!(!content.grep_root_literal.contains("revisions"));
+        // GC 引用扫描：全部持久 file 节点的 content_key，不带 live 过滤（tombstone 引用
+        // 仍受保护，schema/0005 §4）。
+        assert!(
+            content
+                .referenced_seg1
+                .contains("FROM \"legacy\".\"files\" n")
+        );
+        assert!(content.referenced_seg1.contains("n.\"object_key\"=c.key"));
+        let seg1_nodes_clause = content
+            .referenced_seg1
+            .split("OR EXISTS")
+            .next()
+            .expect("nodes clause");
+        assert!(
+            !seg1_nodes_clause.contains("deleted_at"),
+            "tombstone 扫描不得带 live 过滤: {seg1_nodes_clause}"
+        );
+        // rev 三连在 current_only 不编译（类型层不可表示）。
+        let all = format!(
+            "{}{}{}{}{}{}",
+            content.nodes_insert,
+            content.nodes_overwrite,
+            content.nodes_read_current,
+            content.grep_root_literal,
+            content.grep_under_literal,
+            content.referenced_seg1,
+        );
+        for absent in [
+            "workspace_revisions",
+            "revision_provenance",
+            "current_version_id=$",
+        ] {
+            assert!(!all.contains(absent), "current_only 语句不得引用 {absent}");
+        }
     }
 
     #[test]
     fn statement_usage_matches_descriptor_manifest() {
         // F5：compiled plan 的语句触达必须与 descriptor 的 ColumnUse 逐表逐列一致——
         // 新增语句触达新列时本测试先红，经评审扩充 descriptor（即扩 manifest）。
-        for plan in [managed_plan(), bound_plan()] {
+        // D-006/D-impl-9（0022 Phase 3）：两态核对——current_only 计划覆盖内容
+        // INSERT/UPDATE、回执读写（op_log detail）、tombstone 引用扫描的列权限。
+        for (plan, profile) in [
+            (managed_plan(), RevisionChain::Full),
+            (bound_plan(), RevisionChain::Full),
+            (current_only_plan(), RevisionChain::CurrentOnly),
+        ] {
             let usage: std::collections::BTreeMap<(&str, &str), ColumnUse> =
                 plan.column_usage().iter().collect();
             for table_name in [
@@ -1457,8 +1774,19 @@ mod tests {
                 "upload_requests",
                 "object_leases",
             ] {
-                let table =
-                    contract_table_for(table_name, RevisionChain::Full).expect("descriptor table");
+                // 不属于当前档位的 file_graph 表（current_only 的 revisions 系）必须
+                // 零触达。
+                let Some(table) = contract_table_for(table_name, profile) else {
+                    let touched: Vec<_> = usage
+                        .keys()
+                        .filter(|(table, _)| *table == table_name)
+                        .collect();
+                    assert!(
+                        touched.is_empty(),
+                        "{profile:?} 计划触达了档位外的表 {table_name}: {touched:?}"
+                    );
+                    continue;
+                };
                 for column in table.columns {
                     let rendered = usage
                         .get(&(table_name, column.name))
@@ -1466,18 +1794,18 @@ mod tests {
                         .unwrap_or(ColumnUse::new(false, false, false));
                     assert_eq!(
                         rendered, column.usage,
-                        "{table_name}.{} usage 不一致（plan={rendered:?} descriptor={:?}）",
+                        "{profile:?} {table_name}.{} usage 不一致（plan={rendered:?} \
+                         descriptor={:?}）",
                         column.name, column.usage
                     );
                 }
             }
             // 反向：plan 不得触达 descriptor 之外的列。
             for (table, column) in usage.keys() {
-                let descriptor =
-                    contract_table_for(table, RevisionChain::Full).expect("usage 引用了未知表");
+                let descriptor = contract_table_for(table, profile).expect("usage 引用了未知表");
                 assert!(
                     descriptor.column(column).is_some(),
-                    "plan 触达了 descriptor 之外的列 {table}.{column}"
+                    "{profile:?} plan 触达了 descriptor 之外的列 {table}.{column}"
                 );
             }
         }

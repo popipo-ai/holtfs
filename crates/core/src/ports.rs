@@ -27,6 +27,7 @@ use futures::{Stream, StreamExt as _};
 use uuid::Uuid;
 
 use crate::{
+    capabilities::RevisionChain,
     error::FsError,
     path::WorkspacePath,
     types::{
@@ -60,6 +61,26 @@ pub type ObjectInfoStream =
 pub trait DbAdapter: Send + Sync {
     /// 本实现的方言。
     fn dialect(&self) -> Dialect;
+
+    /// 本适配器绑定的 revision 链档位（0019 §2）。SQLite 恒 `Full`（0014 D2）。
+    fn revision_chain(&self) -> RevisionChain;
+
+    /// 路径无关的写入回执预查（0022 Phase 3 / D-impl-10；**仅 current_only 档位**）。
+    ///
+    /// 同 workspace 内按幂等键 + 语义指纹查已提交的首次写入回执：
+    /// 键不存在 → `Ok(None)`（调用方继续正常写入）；同键异指纹 →
+    /// `idempotency_conflict`；回执缺失/损坏/版本未知 → `internal`（不得降级为
+    /// 重新执行）。full 档位的适配器直接拒绝（profile 专用方法）。
+    ///
+    /// 语义边界：这是给 L1 的**预查**——实际写事务内仍做原子幂等检查，预查不是
+    /// 并发仲裁。
+    async fn lookup_write_result(
+        &self,
+        ws: Uuid,
+        key: &str,
+        fingerprint: &str,
+        ctx: DbReadCtx<'_>,
+    ) -> Result<Option<Node>, FsError>;
 
     /// 按 workspace 绝对路径解析到节点。找不到返回 `not_found`。
     async fn resolve_path(

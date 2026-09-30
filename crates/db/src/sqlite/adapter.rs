@@ -173,6 +173,26 @@ impl DbAdapter for SqliteAdapter {
         Dialect::Sqlite
     }
 
+    /// SQLite 恒 managed/full（0014 D2）。
+    fn revision_chain(&self) -> RevisionChain {
+        RevisionChain::Full
+    }
+
+    async fn lookup_write_result(
+        &self,
+        _ws: Uuid,
+        _key: &str,
+        _fingerprint: &str,
+        _ctx: DbReadCtx<'_>,
+    ) -> Result<Option<Node>, FsError> {
+        // profile 专用方法（0022 Phase 3 / D-impl-10）：SQLite 恒 full，直接拒绝。
+        Err(FsError::new(
+            ErrorCode::Unsupported,
+            "lookup_write_result is only available on current_only layouts",
+        )
+        .with_hint("this method serves the current_only idempotent replay pre-check"))
+    }
+
     async fn resolve_path(
         &self,
         ws: Uuid,
@@ -1291,7 +1311,7 @@ impl DbAdapter for SqliteAdapter {
         crate::staging::validate_upload_revision(&request, &revision)?;
         let connection: &mut SqliteConnection = &mut tx;
         let policy = crate::staging::ApplyPolicy::new(&actor, max_nodes_per_workspace);
-        let (node_id, revision_id) = crate::staging::apply_write(
+        let applied = crate::staging::apply_write(
             self,
             request.workspace_id,
             &policy,
@@ -1302,12 +1322,12 @@ impl DbAdapter for SqliteAdapter {
         )
         .await?;
         let committed_at = chrono::Utc::now();
-        // full 档：真实 revision、无回执；持久 JSON 与既有 UploadCommit 形状逐字节一致
-        //（schema/0005 §3.3）。
+        // SQLite 恒 full（0014 D2）：真实 revision、无回执；持久 JSON 形状与既有
+        // UploadCommit 逐字节一致（schema/0005 §3.3）。
         let result = StoredUploadResult::versioned(UploadCommit::new(
             upload,
-            node_id,
-            Some(revision_id),
+            applied.node.id,
+            applied.revision_id,
             committed_at,
         ))?;
         let result_json = serde_json::to_string(&result).map_err(|error| {

@@ -710,3 +710,20 @@ async fn node_idempotency_replays_the_original_snapshot() {
         .expect("replay original create result");
     assert_eq!(replay, original, "replay must preserve the first snapshot");
 }
+
+#[tokio::test]
+async fn lookup_write_result_is_full_profile_only() {
+    // SQLite 恒 managed/full（0014 D2）：profile 专用的回执预查直接拒绝（0022 Phase 3）。
+    let adapter = fresh().await;
+    let error = adapter
+        .lookup_write_result(
+            uuid::Uuid::new_v4(),
+            "some-key",
+            "fingerprint",
+            DbReadCtx::autonomous(),
+        )
+        .await
+        .expect_err("full adapter must reject the current_only pre-check port");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert_eq!(adapter.revision_chain(), holtfs_core::RevisionChain::Full);
+}

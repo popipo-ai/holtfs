@@ -8,8 +8,8 @@ use std::{any::Any, time::Duration};
 
 use holtfs_core::{
     Actor, ContentWriteResult, DbAdapter, DbReadCtx, ErrorCode, FsError, NewRevision, Node,
-    NodeKind, OpCtx, OpKind, RevisionContent, StagedOp, StagedOpRecord, StagedOpResult,
-    UploadRequest, WorkspacePath,
+    NodeKind, OpCtx, OpKind, RevisionChain, RevisionContent, StagedOp, StagedOpRecord,
+    StagedOpResult, UploadRequest, WorkspacePath,
 };
 use uuid::Uuid;
 
@@ -176,6 +176,17 @@ async fn resolve_parent(
     Ok(Some(parent))
 }
 
+/// 一次 staged/upload 写入的应用结果（0022 Phase 3 / D-impl-5）。
+///
+/// `revision_id` 在 full 档是真实 revision；current_only 档为 `None`（无 revision
+/// 身份，schema/0005 §3.3）。`node` 是写入完成后的节点快照：current_only 的回执
+/// 必须来自它（禁止从当前行重新组装）。
+#[derive(Clone, Debug)]
+pub(crate) struct AppliedWrite {
+    pub(crate) node: Node,
+    pub(crate) revision_id: Option<Uuid>,
+}
+
 pub(crate) async fn apply_write(
     db: &dyn DbAdapter,
     workspace_id: Uuid,
@@ -184,7 +195,7 @@ pub(crate) async fn apply_write(
     revision: NewRevision,
     internal_key: String,
     tx: &mut (dyn Any + Send),
-) -> Result<(Uuid, Uuid), FsError> {
+) -> Result<AppliedWrite, FsError> {
     revision.validate_committed()?;
     if revision.operation != OpKind::Write {
         return Err(FsError::new(
@@ -205,18 +216,23 @@ pub(crate) async fn apply_write(
                 ),
             )
             .await?;
-        // full 档取真实 revision id；current_only 的 Option 化返回在 0022 Phase 3 落地，
-        // 此前 Unversioned 不可达（adapter 不编译 current_only 计划）。
-        let revision_id = match committed {
-            ContentWriteResult::Versioned(committed) => committed.id,
-            ContentWriteResult::Unversioned(_) => {
-                return Err(FsError::new(
-                    ErrorCode::Internal,
-                    "write_content returned an unversioned result on a full revision chain",
-                ));
+        // 两态解包（0022 D-impl-5）：full 档携带真实 revision；current_only 档是
+        // 首次写入完成后的节点快照。
+        return match committed {
+            ContentWriteResult::Versioned(committed) => {
+                let revision_id = committed.id;
+                let mut node = node;
+                node.current_revision_id = Some(revision_id);
+                Ok(AppliedWrite {
+                    node,
+                    revision_id: Some(revision_id),
+                })
             }
+            ContentWriteResult::Unversioned(node) => Ok(AppliedWrite {
+                node,
+                revision_id: None,
+            }),
         };
-        return Ok((node.id, revision_id));
     }
 
     if revision.base_revision_id.is_some() {
@@ -247,13 +263,15 @@ pub(crate) async fn apply_write(
             ),
         )
         .await?;
-    let revision_id = node.current_revision_id.ok_or_else(|| {
-        FsError::new(
+    let revision_id = node.current_revision_id;
+    // full 档不变量：新建文件必有当前 revision（current_only 恒 None）。
+    if db.revision_chain() == RevisionChain::Full && revision_id.is_none() {
+        return Err(FsError::new(
             ErrorCode::Internal,
             "new staged file is missing its current revision",
-        )
-    })?;
-    Ok((node.id, revision_id))
+        ));
+    }
+    Ok(AppliedWrite { node, revision_id })
 }
 
 async fn apply_mkdir(
@@ -457,7 +475,7 @@ pub(crate) async fn apply_staged_operation(
     let policy = ApplyPolicy::new(actor, max_nodes_per_workspace);
     match &record.operation {
         StagedOp::Write { path, revision } => {
-            let (node_id, revision_id) = apply_write(
+            let applied = apply_write(
                 db,
                 workspace_id,
                 &policy,
@@ -467,11 +485,12 @@ pub(crate) async fn apply_staged_operation(
                 tx,
             )
             .await?;
+            // current_only 档的 write 项 revision 为 None（schema/0005 §3.3）。
             Ok(StagedOpResult::new(
                 record.op_id,
                 record.ordinal,
-                Some(node_id),
-                Some(revision_id),
+                Some(applied.node.id),
+                applied.revision_id,
                 1,
             ))
         }
