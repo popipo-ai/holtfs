@@ -4,8 +4,9 @@ use std::{num::NonZeroU64, str::FromStr as _};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holtfs_core::{
-    ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, IntegrityStatus, NewRevision, NodeKind,
-    OpFilter, RevisionContent, RevisionStatus,
+    ContentOwnership, ContentWriteResult, CurrentContent, DbAdapter, DbReadCtx, ErrorCode,
+    IntegrityStatus, NewRevision, NodeKind, OpFilter, RevisionChain, RevisionContent,
+    RevisionStatus,
 };
 use sqlx::ConnectOptions as _;
 use uuid::Uuid;
@@ -17,7 +18,8 @@ pub(crate) struct DbFixture {
     pub(crate) workspace: Uuid,
     pub(crate) docs_id: Uuid,
     pub(crate) file_id: Uuid,
-    pub(crate) first_revision_id: Uuid,
+    /// full 档的首次 revision id；current_only 档恒为 `None`（无 revision 身份）。
+    pub(crate) first_revision_id: Option<Uuid>,
 }
 
 pub(crate) async fn provision_db_fixture(db: &dyn DbAdapter) -> Result<DbFixture> {
@@ -44,12 +46,22 @@ pub(crate) async fn provision_db_fixture(db: &dyn DbAdapter) -> Result<DbFixture
         .read_current(file.id, DbReadCtx::autonomous())
         .await
         .context("read first revision")?;
-    let first = expect_versioned_content(first)?;
+    let first_revision_id = match first {
+        CurrentContent::Versioned(revision) => Some(revision.id),
+        // current_only：目录/文件创建成功、读当前内容返回无版本快照（R2/R3 前置证据）。
+        CurrentContent::Unversioned(snapshot) => {
+            ensure!(
+                snapshot.content_hash == migration_checksum("first line\nSearch Target"),
+                "current_only snapshot lost the first write's content hash"
+            );
+            None
+        }
+    };
     Ok(DbFixture {
         workspace,
         docs_id: docs.id,
         file_id: file.id,
-        first_revision_id: first.id,
+        first_revision_id,
     })
 }
 
@@ -246,9 +258,14 @@ pub(crate) async fn db_namespace_contract(db: &dyn DbAdapter, fixture: &DbFixtur
     Ok(())
 }
 
+// 单函数保持「revision 链契约」作为同一后端无关叙事（CAS/幂等/provenance 同处可视）。
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture) -> Result<()> {
+    let first_revision_id = fixture
+        .first_revision_id
+        .context("full profile fixture carries a revision id")?;
     let first = db
-        .read_revision(fixture.first_revision_id, DbReadCtx::autonomous())
+        .read_revision(first_revision_id, DbReadCtx::autonomous())
         .await
         .context("read initial revision provenance")?;
     ensure!(
@@ -262,7 +279,7 @@ pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture
         .write_content(
             fixture.file_id,
             NewRevision::inline_text("second line\nSearch Target", "text/markdown")
-                .with_base_revision(fixture.first_revision_id),
+                .with_base_revision(first_revision_id),
             idempotent_ctx(),
         )
         .await
@@ -272,7 +289,7 @@ pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture
         .write_content(
             fixture.file_id,
             NewRevision::inline_text("second line\nSearch Target", "text/markdown")
-                .with_base_revision(fixture.first_revision_id),
+                .with_base_revision(first_revision_id),
             idempotent_ctx(),
         )
         .await
@@ -284,7 +301,7 @@ pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture
         .write_content(
             fixture.file_id,
             NewRevision::inline_text("different", "text/markdown")
-                .with_base_revision(fixture.first_revision_id),
+                .with_base_revision(first_revision_id),
             idempotent_ctx(),
         )
         .await
@@ -300,7 +317,7 @@ pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture
         .write_content(
             fixture.file_id,
             NewRevision::inline_text("stale", "text/markdown")
-                .with_base_revision(fixture.first_revision_id),
+                .with_base_revision(first_revision_id),
             op_ctx(),
         )
         .await
@@ -344,6 +361,104 @@ pub(crate) async fn db_revision_contract(db: &dyn DbAdapter, fixture: &DbFixture
         borrowed_read.integrity_status == IntegrityStatus::Declared
             && borrowed_read.content_ownership == ContentOwnership::Borrowed,
         "borrowed revision provenance was not persisted"
+    );
+    Ok(())
+}
+
+/// current_only 档位的 adapter 级写入契约（0022 Phase 5 / schema/0005 §3.2）：
+/// 无 base 覆写成功并返回无版本 Node；同键同指纹重放返回首次回执且不多记 op_log；
+/// 同键异指纹冲突；显式 base 与 read_revision 为结构化 `unsupported`（D-impl-1 兜底）。
+pub(crate) async fn db_current_only_write_contract(
+    db: &dyn DbAdapter,
+    fixture: &DbFixture,
+) -> Result<()> {
+    let idempotent_ctx = || op_ctx().with_idempotency_key("contract-write");
+    let second = db
+        .write_content(
+            fixture.file_id,
+            NewRevision::inline_text("second line\nSearch Target", "text/markdown"),
+            idempotent_ctx(),
+        )
+        .await
+        .context("write current_only overwrite")?;
+    let second = match second {
+        ContentWriteResult::Unversioned(node) => node,
+        ContentWriteResult::Versioned(_) => bail!("current_only write returned a revision"),
+    };
+    ensure!(
+        second.current_revision_id.is_none(),
+        "current_only node must not carry a revision id"
+    );
+    let replay = db
+        .write_content(
+            fixture.file_id,
+            NewRevision::inline_text("second line\nSearch Target", "text/markdown"),
+            idempotent_ctx(),
+        )
+        .await
+        .context("replay current_only overwrite")?;
+    let replay = match replay {
+        ContentWriteResult::Unversioned(node) => node,
+        ContentWriteResult::Versioned(_) => bail!("current_only replay returned a revision"),
+    };
+    ensure!(
+        replay == second,
+        "current_only replay did not return the first write receipt"
+    );
+
+    let Err(conflict) = db
+        .write_content(
+            fixture.file_id,
+            NewRevision::inline_text("different", "text/markdown"),
+            idempotent_ctx(),
+        )
+        .await
+    else {
+        bail!("current_only idempotency conflict unexpectedly succeeded");
+    };
+    ensure!(
+        conflict.code == ErrorCode::IdempotencyConflict,
+        "changed current_only request returned {}",
+        conflict.code
+    );
+
+    let Err(base) = db
+        .write_content(
+            fixture.file_id,
+            NewRevision::inline_text("stale", "text/markdown").with_base_revision(Uuid::new_v4()),
+            op_ctx(),
+        )
+        .await
+    else {
+        bail!("current_only write with a CAS base unexpectedly succeeded");
+    };
+    ensure!(
+        base.code == ErrorCode::Unsupported,
+        "current_only CAS write returned {}",
+        base.code
+    );
+    let Err(read_revision) = db
+        .read_revision(Uuid::new_v4(), DbReadCtx::autonomous())
+        .await
+    else {
+        bail!("current_only read_revision unexpectedly succeeded");
+    };
+    ensure!(
+        read_revision.code == ErrorCode::Unsupported,
+        "current_only read_revision returned {}",
+        read_revision.code
+    );
+
+    let current = db
+        .read_current(fixture.file_id, DbReadCtx::autonomous())
+        .await
+        .context("read current_only current content")?;
+    let CurrentContent::Unversioned(snapshot) = current else {
+        bail!("current_only read_current returned a versioned revision");
+    };
+    ensure!(
+        snapshot.content_hash == migration_checksum("second line\nSearch Target"),
+        "current_only current content lost the overwrite"
     );
     Ok(())
 }
@@ -740,6 +855,9 @@ pub(crate) async fn db_check_constraints_contract(kind: DbKind, db: &DbHandle) -
     const OK_HASH: &str = "c49fea7425fa7f8699897a97c159c6690267d9003bb78c53cd781c530af100e1";
     // SQLite 的时间列是无默认值 TEXT NOT NULL；PG 侧字符串字面量可隐式转为 TIMESTAMPTZ。
     const TS: &str = "'2026-01-01T00:00:00Z'";
+    if kind == DbKind::PostgresBoundCurrentOnly {
+        return db_check_constraints_current_only(db).await;
+    }
     sqlx::any::install_default_drivers();
     let mut connection = sqlx::any::AnyConnectOptions::from_str(&db.url)
         .context("parse contract database URL")?
@@ -751,6 +869,9 @@ pub(crate) async fn db_check_constraints_contract(kind: DbKind, db: &DbHandle) -
     let render_id = |id: Uuid| match kind {
         DbKind::Sqlite => format!("'{id}'"),
         DbKind::Postgres | DbKind::PostgresBound => format!("'{id}'::uuid"),
+        DbKind::PostgresBoundCurrentOnly => {
+            unreachable!("current_only is handled by db_check_constraints_current_only")
+        }
     };
     // bound 的最小授权角色不含时间列 INSERT 权限（manifest 语义）——语句省略
     // created_at/updated_at，由 fixture DDL 的 DEFAULT now() 填充。
@@ -939,6 +1060,9 @@ pub(crate) async fn db_check_constraints_contract(kind: DbKind, db: &DbHandle) -
             "INSERT INTO {nodes} (id,workspace_id,{},{}{}) VALUES ($1::uuid,$2::uuid,$3,'file'{})",
             names.node_name, names.node_kind, ts_columns, ts_values,
         ),
+        DbKind::PostgresBoundCurrentOnly => {
+            unreachable!("current_only is handled by db_check_constraints_current_only")
+        }
     };
     let result = sqlx::query(&nul_statement)
         .bind(Uuid::new_v4().to_string())
@@ -953,10 +1077,246 @@ pub(crate) async fn db_check_constraints_contract(kind: DbKind, db: &DbHandle) -
     Ok(())
 }
 
+/// current_only 臂的 CHECK 行为契约（0022 Phase 5 / R2）：schema/0005 §2 的条件约束
+/// 复刻在真实 PG 上逐条生效——目录携内容、文件双空/双内容、缺必填事实、负 size、
+/// 非法枚举、非空 current 指针均拒绝；合法 inline/external/目录行作为正对照被接受。
+///
+/// 连接用管理角色（`admin_url`）：这里断言的是 CHECK 本身的强制力；列级最小授权
+/// 由 open 门禁与「恰为 manifest 的角色跑全套件」另外证明。
+// 每个 CHECK 用例显式展示完整 SQL，便于对照 schema/0005 §2 逐条审计。
+#[allow(clippy::too_many_lines)]
+async fn db_check_constraints_current_only(db: &DbHandle) -> Result<()> {
+    const OK_HASH: &str = "c49fea7425fa7f8699897a97c159c6690267d9003bb78c53cd781c530af100e1";
+    sqlx::any::install_default_drivers();
+    let mut connection = sqlx::any::AnyConnectOptions::from_str(&db.admin_url)
+        .context("parse contract admin URL")?
+        .connect()
+        .await
+        .context("connect for current_only CHECK assertions")?;
+    let names = current_only_constraint_names(db);
+    let nodes = names.nodes;
+    let ws = Uuid::new_v4();
+    let ws_id = names.workspace_id;
+    let (name, kind, current) = (names.node_name, names.node_kind, names.current_revision_id);
+    let (ct, ck, hash, size, mime, integrity, ownership) = (
+        names.content_text,
+        names.content_key,
+        names.content_hash,
+        names.size,
+        names.mime,
+        names.integrity,
+        names.ownership,
+    );
+    // 文件行的完整内容列清单（目录行整段省略，内容列落 NULL 默认值）。
+    let file = |basename: &str,
+                ct_val: &str,
+                ck_val: &str,
+                hash_val: &str,
+                size_val: &str,
+                mime_val: &str,
+                integrity_val: &str,
+                ownership_val: &str| {
+        format!(
+            "INSERT INTO {nodes} \
+             ({ws_id},{name},{kind},{ct},{ck},{hash},{size},{mime},{integrity},{ownership}) \
+             VALUES ('{ws}'::uuid,'{basename}','file',{ct_val},{ck_val},{hash_val},{size_val},\
+             {mime_val},{integrity_val},{ownership_val})"
+        )
+    };
+    let directory = |basename: &str| {
+        format!(
+            "INSERT INTO {nodes} ({ws_id},{name},{kind}) VALUES \
+             ('{ws}'::uuid,'{basename}','directory')"
+        )
+    };
+
+    // ---- 正对照：合法 inline / external(borrowed) / 目录行必须被接受（R2） ----
+    for (label, statement) in [
+        (
+            "valid inline file",
+            file(
+                "ok-inline.txt",
+                "'ok'",
+                "NULL",
+                &format!("'{OK_HASH}'"),
+                "2",
+                "'text/plain'",
+                "'verified'",
+                "'managed'",
+            ),
+        ),
+        (
+            "valid external borrowed file",
+            file(
+                "ok-external.bin",
+                "NULL",
+                "'imports/existing.bin'",
+                &format!("'{OK_HASH}'"),
+                "11",
+                "'application/octet-stream'",
+                "'declared'",
+                "'borrowed'",
+            ),
+        ),
+        ("valid directory", directory("ok-dir")),
+    ] {
+        sqlx::query(&statement)
+            .execute(&mut connection)
+            .await
+            .with_context(|| format!("current_only fixture rejected a valid row: {label}"))?;
+    }
+
+    // ---- 负例：每行都必须被 CHECK 拒绝 ----
+    let cases: Vec<(String, String)> = vec![
+        (
+            "directory carrying content".to_string(),
+            format!(
+                "INSERT INTO {nodes} \
+                 ({ws_id},{name},{kind},{hash},{size},{mime},{integrity},{ownership}) VALUES \
+                 ('{ws}'::uuid,'dir-with-content','directory','{OK_HASH}',2,'text/plain','\
+                 verified','managed')"
+            ),
+        ),
+        (
+            "file with both inline and external content".to_string(),
+            file(
+                "double-content.txt",
+                "'x'",
+                "'imports/x'",
+                &format!("'{OK_HASH}'"),
+                "1",
+                "'text/plain'",
+                "'verified'",
+                "'managed'",
+            ),
+        ),
+        (
+            "file with neither content fact".to_string(),
+            file(
+                "double-empty.txt",
+                "NULL",
+                "NULL",
+                &format!("'{OK_HASH}'"),
+                "1",
+                "'text/plain'",
+                "'verified'",
+                "'managed'",
+            ),
+        ),
+        (
+            "file missing content_hash".to_string(),
+            file(
+                "missing-hash.txt",
+                "'x'",
+                "NULL",
+                "NULL",
+                "1",
+                "'text/plain'",
+                "'verified'",
+                "'managed'",
+            ),
+        ),
+        (
+            "file missing mime_type".to_string(),
+            file(
+                "missing-mime.txt",
+                "'x'",
+                "NULL",
+                &format!("'{OK_HASH}'"),
+                "1",
+                "NULL",
+                "'verified'",
+                "'managed'",
+            ),
+        ),
+        (
+            "file with negative size".to_string(),
+            file(
+                "negative-size.txt",
+                "'x'",
+                "NULL",
+                &format!("'{OK_HASH}'"),
+                "-1",
+                "'text/plain'",
+                "'verified'",
+                "'managed'",
+            ),
+        ),
+        (
+            "file with unknown integrity status".to_string(),
+            file(
+                "bad-integrity.txt",
+                "'x'",
+                "NULL",
+                &format!("'{OK_HASH}'"),
+                "1",
+                "'text/plain'",
+                "'bogus'",
+                "'managed'",
+            ),
+        ),
+        (
+            "file with unknown ownership".to_string(),
+            file(
+                "bad-ownership.txt",
+                "'x'",
+                "NULL",
+                &format!("'{OK_HASH}'"),
+                "1",
+                "'text/plain'",
+                "'verified'",
+                "'bogus'",
+            ),
+        ),
+        (
+            "non-null current pointer".to_string(),
+            format!(
+                "INSERT INTO {nodes} ({ws_id},{name},{kind},{current}) VALUES \
+                 ('{ws}'::uuid,'pointed','directory',gen_random_uuid())"
+            ),
+        ),
+        ("invalid kind".to_string(), {
+            format!(
+                "INSERT INTO {nodes} ({ws_id},{name},{kind}) VALUES \
+                 ('{ws}'::uuid,'kind.txt','blob')"
+            )
+        }),
+        ("name containing slash".to_string(), {
+            format!(
+                "INSERT INTO {nodes} ({ws_id},{name},{kind}) VALUES \
+                 ('{ws}'::uuid,'a/b','directory')"
+            )
+        }),
+        ("invalid op_log op".to_string(), {
+            format!(
+                "INSERT INTO {} (log_id,workspace_id,op,created_at) VALUES \
+                 (gen_random_uuid(),'{ws}'::uuid,'frobnicate',now())",
+                names.op_log
+            )
+        }),
+    ];
+    for (label, statement) in cases {
+        let result = sqlx::query(&statement).execute(&mut connection).await;
+        let Err(error) = result else {
+            bail!("current_only fixture accepted a row violating CHECK: {label}");
+        };
+        ensure!(
+            error.to_string().to_lowercase().contains("check"),
+            "current_only rejected {label} for an unexpected reason: {error}"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn db_contract(db: &dyn DbAdapter) -> Result<()> {
     let fixture = provision_db_fixture(db).await?;
     db_namespace_contract(db, &fixture).await?;
-    db_revision_contract(db, &fixture).await?;
+    // 0022 Phase 5：按档位分流（0019 §7）——CAS/revision 系断言只在 full 执行；
+    // current_only 执行等长的覆写/回执/降级断言，不整链跳过。
+    match db.revision_chain() {
+        RevisionChain::Full => db_revision_contract(db, &fixture).await?,
+        RevisionChain::CurrentOnly => db_current_only_write_contract(db, &fixture).await?,
+    }
     db_search_and_log_contract(db, &fixture).await?;
     db_move_and_delete_contract(db, &fixture).await?;
     db_name_reuse_contract(db, &fixture).await?;

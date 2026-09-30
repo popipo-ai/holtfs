@@ -32,14 +32,23 @@ pub(crate) async fn shell_read_contract(
     shell: &Shell,
     fs: &WorkspaceFs,
     label: &str,
-) -> Result<Uuid> {
+) -> Result<Option<Uuid>> {
     shell_success(shell, "mkdir -p -- /shell/sub", label).await?;
     shell_success(shell, "echo alpha > /shell/a.txt", label).await?;
-    let initial_revision = fs
-        .stat(&path("/shell/a.txt")?)
-        .await?
-        .current_revision_id
-        .context("shell initial revision")?;
+    let stat = fs.stat(&path("/shell/a.txt")?).await?;
+    let initial_revision = match fs.capabilities().revision_chain {
+        holtfs_core::RevisionChain::Full => {
+            Some(stat.current_revision_id.context("shell initial revision")?)
+        }
+        // current_only：stat 不携带 revision 身份（schema/0005 §3.1）。
+        holtfs_core::RevisionChain::CurrentOnly => {
+            ensure!(
+                stat.current_revision_id.is_none(),
+                "{label}: current_only shell stat carried a revision id"
+            );
+            None
+        }
+    };
     shell_success(shell, "echo beta >> /shell/a.txt", label).await?;
     ensure!(
         shell_success(shell, "cat -- /shell/a.txt", label).await? == "alpha\nbeta\n",
@@ -85,7 +94,7 @@ pub(crate) async fn shell_read_contract(
 
 pub(crate) async fn shell_write_history_contract(
     shell: &Shell,
-    initial_revision: Uuid,
+    initial_revision: Option<Uuid>,
     label: &str,
 ) -> Result<()> {
     shell_success(shell, "cp -- /shell/a.txt /shell/copy.txt", label).await?;
@@ -96,6 +105,19 @@ pub(crate) async fn shell_write_history_contract(
         shell_success(shell, "cat -- /shell/moved.txt", label).await? == "alpha\nbeta\n",
         "{label}: shell copy/move/restore mismatch"
     );
+    let Some(initial_revision) = initial_revision else {
+        // current_only：undo 返回结构化 unsupported（L1 能力门禁直通 shell）；
+        // log 正常（审计面不降级，0019 §4）。
+        let undo = shell
+            .exec(&format!("undo -- /shell/a.txt {}", Uuid::new_v4()))
+            .await;
+        ensure!(
+            shell_error(&undo, label)?.code == ErrorCode::Unsupported,
+            "{label}: shell undo did not return unsupported on current_only"
+        );
+        shell_success(shell, "log --last 20 -- /shell/a.txt", label).await?;
+        return Ok(());
+    };
     shell_success(
         shell,
         &format!("undo -- /shell/a.txt {initial_revision}"),

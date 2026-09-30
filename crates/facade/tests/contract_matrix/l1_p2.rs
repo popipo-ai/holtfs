@@ -171,10 +171,22 @@ pub(crate) async fn l1_adopt_replay_and_cas_contract(
             WriteOpts::new().with_base_revision(Uuid::new_v4()),
         )
         .await;
-    ensure!(
-        stale_cas.is_err_and(|error| error.code == ErrorCode::Conflict),
-        "{label}: L1 adopt ignored a stale CAS base"
-    );
+    // 0019 §4：显式 base 在 full 是 CAS 冲突，在 current_only 是门禁拒绝——
+    // 两档都不得发生副作用。
+    match fs.capabilities().revision_chain {
+        holtfs_core::RevisionChain::Full => {
+            ensure!(
+                stale_cas.is_err_and(|error| error.code == ErrorCode::Conflict),
+                "{label}: L1 adopt ignored a stale CAS base"
+            );
+        }
+        holtfs_core::RevisionChain::CurrentOnly => {
+            ensure!(
+                stale_cas.is_err_and(|error| error.code == ErrorCode::Unsupported),
+                "{label}: L1 adopt accepted an explicit CAS base on current_only"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -716,6 +728,125 @@ pub(crate) async fn l1_gc_contract(
     Ok(())
 }
 
+/// R1（0019 §5 / schema/0005 §4）：软删除 tombstone 的内容对象必须活过真实 GC——
+/// remove → 超 grace 的真实 GC → restore 后字节与 hash 不变，含递归删除/恢复。
+/// 全部四臂执行（full 由 revision 行引用承载同一不变量；current_only 由 tombstone
+/// 节点行承载）——0022 Phase 3 的 seg1 重写以本套件为真实后端回归锚。
+// 单次 + 递归两个变体线性编排（同套件既有 too_many_lines 论证）。
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn l1_tombstone_gc_restore_contract(
+    fs: &WorkspaceFs,
+    storage: &dyn StorageAdapter,
+    label: &str,
+) -> Result<()> {
+    // 128B > 矩阵 inline 阈值（32）——两档都落 external 对象。
+    let body = Bytes::from(vec![0x5Au8; 128]);
+    let expected_hash = migration_checksum(&"Z".repeat(128));
+    let key = format!("content/{expected_hash}");
+    fs.write(
+        &path("/notes/gc-keep.bin")?,
+        body.clone(),
+        WriteOpts::new().with_mime_type("application/octet-stream"),
+    )
+    .await
+    .context("write tombstone GC fixture")?;
+    storage
+        .head(&key)
+        .await
+        .context("external fixture object missing after write")?;
+    // 时钟粒度防御（同 l1_cleanup_failure_gc_contract）：1ns grace 要求对象
+    // last_modified 严格早于 GC 采样时刻。
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    fs.remove(&path("/notes/gc-keep.bin")?, false)
+        .await
+        .context("remove tombstone GC fixture")?;
+    let report = fs
+        .gc_orphans(GcOptions::new(
+            Duration::from_nanos(1),
+            item_limit(2),
+            false,
+        )?)
+        .await
+        .context("GC with a tombstone reference")?;
+    ensure!(
+        !report.deleted_keys.contains(&key),
+        "{label}: GC deleted content still referenced by a restorable tombstone"
+    );
+    storage
+        .head(&key)
+        .await
+        .context("tombstone content was collected")?;
+    fs.restore(&path("/notes/gc-keep.bin")?)
+        .await
+        .context("restore after GC")?;
+    let restored = fs
+        .read(&path("/notes/gc-keep.bin")?)
+        .await
+        .context("read restored content after GC")?;
+    ensure!(
+        restored.data == body,
+        "{label}: restored bytes diverged from the first write"
+    );
+    let restored_stat = fs
+        .stat(&path("/notes/gc-keep.bin")?)
+        .await
+        .context("stat restored content after GC")?;
+    ensure!(
+        restored_stat.size_bytes == 128,
+        "{label}: restored size diverged"
+    );
+
+    // 递归变体：目录 + external 子节点整批删除，同一断言。
+    fs.mkdir(&path("/gc-tree")?, false)
+        .await
+        .context("mkdir recursive GC fixture")?;
+    let child_body = Bytes::from(vec![0x5Bu8; 128]);
+    let child_key = format!("content/{}", migration_checksum(&"[".repeat(128)));
+    fs.write(
+        &path("/gc-tree/child.bin")?,
+        child_body.clone(),
+        WriteOpts::new().with_mime_type("application/octet-stream"),
+    )
+    .await
+    .context("write recursive tombstone fixture")?;
+    storage
+        .head(&child_key)
+        .await
+        .context("recursive fixture object missing after write")?;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    fs.remove(&path("/gc-tree")?, true)
+        .await
+        .context("recursively remove the GC fixture tree")?;
+    let report = fs
+        .gc_orphans(GcOptions::new(
+            Duration::from_nanos(1),
+            item_limit(2),
+            false,
+        )?)
+        .await
+        .context("GC with a recursive tombstone reference")?;
+    ensure!(
+        !report.deleted_keys.contains(&child_key),
+        "{label}: GC deleted content referenced by a recursively restorable tombstone"
+    );
+    storage
+        .head(&child_key)
+        .await
+        .context("recursively tombstoned content was collected")?;
+    fs.restore(&path("/gc-tree")?)
+        .await
+        .context("restore the recursive fixture tree")?;
+    let restored_child = fs
+        .read(&path("/gc-tree/child.bin")?)
+        .await
+        .context("read recursively restored content")?;
+    ensure!(
+        restored_child.data == child_body,
+        "{label}: recursively restored bytes diverged"
+    );
+    Ok(())
+}
+
 pub(crate) async fn l1_p2_contract(
     fs: &WorkspaceFs,
     db: Arc<dyn DbAdapter>,
@@ -727,6 +858,7 @@ pub(crate) async fn l1_p2_contract(
     l1_expired_upload_gc_contract(fs, &*db, &*storage, label).await?;
     let pending_staging_key = l1_upload_contract(fs, db.clone(), storage.clone(), label).await?;
     l1_cleanup_failure_gc_contract(db, storage.clone(), label).await?;
+    l1_tombstone_gc_restore_contract(fs, &*storage, label).await?;
     l1_gc_contract(
         fs,
         &*storage,

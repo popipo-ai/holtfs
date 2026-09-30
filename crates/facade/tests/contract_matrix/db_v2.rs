@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use holtfs_core::{
     DbAdapter, DbReadCtx, ErrorCode, NewRevision, NewUpload, NodeKind, ObjectLease, OpFilter,
-    OpKind, RevisionContent, RevisionStatus, StagedOp, StagingStatus, UploadStatus,
+    OpKind, RevisionChain, RevisionContent, RevisionStatus, StagedOp, StagingStatus, UploadStatus,
 };
 use uuid::Uuid;
 
@@ -794,9 +794,69 @@ pub(crate) async fn db_v2_reference_batch_contract(db: &dyn DbAdapter) -> Result
     Ok(())
 }
 
+/// current_only：staged write 的显式 base 在 append 时即结构化拒绝（schema/0005 §3.3
+/// 的双层校验之 adapter 层）；拒绝不污染会话——其余 op 照常原子提交。
+pub(crate) async fn db_v2_staging_explicit_base_rejected_contract(
+    db: &dyn DbAdapter,
+) -> Result<()> {
+    let workspace = Uuid::new_v4();
+    let session = db
+        .begin_staging(workspace, Duration::from_mins(5), op_ctx())
+        .await
+        .context("begin current_only staging session")?;
+    let Err(explicit_base) = db
+        .append_staged(
+            session.id,
+            Uuid::new_v4(),
+            StagedOp::Write {
+                path: path("/staged-with-base.txt")?,
+                revision: NewRevision::inline_text("pinned", "text/plain")
+                    .with_base_revision(Uuid::new_v4()),
+            },
+            op_ctx(),
+        )
+        .await
+    else {
+        bail!("current_only staged write with an explicit base unexpectedly succeeded");
+    };
+    ensure!(
+        explicit_base.code == ErrorCode::Unsupported,
+        "current_only staged write with base returned {}",
+        explicit_base.code
+    );
+    db.append_staged(
+        session.id,
+        Uuid::new_v4(),
+        StagedOp::Mkdir {
+            path: path("/staged-ok")?,
+            parents: false,
+        },
+        op_ctx(),
+    )
+    .await
+    .context("append after a rejected staged write")?;
+    let committed = db
+        .commit_staged(session.id, op_ctx())
+        .await
+        .context("commit after a rejected staged write")?;
+    ensure!(
+        committed.operations.len() == 1,
+        "rejected staged write polluted the commit"
+    );
+    db.resolve_path(workspace, &path("/staged-ok")?, DbReadCtx::autonomous())
+        .await
+        .context("resolve the committed staged directory")?;
+    Ok(())
+}
+
 pub(crate) async fn db_v2_state_machine_contract(db: &dyn DbAdapter) -> Result<()> {
     db_v2_staging_commit_contract(db).await?;
-    db_v2_staging_rollback_contract(db).await?;
+    // 0022 Phase 5：stale-CAS 回滚是 revision 链语义，只在 full 执行；current_only
+    // 用等长的「显式 base 拒绝 + 会话不受污染」断言替代（0019 §7：不整组跳过）。
+    match db.revision_chain() {
+        RevisionChain::Full => db_v2_staging_rollback_contract(db).await?,
+        RevisionChain::CurrentOnly => db_v2_staging_explicit_base_rejected_contract(db).await?,
+    }
     db_v2_staging_path_rollback_contract(db).await?;
     db_v2_staging_expiry_contract(db).await?;
     db_v2_upload_commit_contract(db).await?;

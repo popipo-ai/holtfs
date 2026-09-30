@@ -1,6 +1,6 @@
 # 9000 Deferred findings backlog
 
-Status: Living document · Last updated: 2026-09-29
+Status: Living document · Last updated: 2026-09-30
 
 本文件登记**已确认为真、但有意不在当前范围内修复**的发现。每条必须写明：证据、不做的理由、以及触发重新评估的条件。
 
@@ -66,15 +66,34 @@ Status: Living document · Last updated: 2026-09-29
 
 **来源**：[`0020`](./0020-p6-db-layout-review.md) R10。
 
-**事实**：`bound_privileges_status` 对**未映射列**逐一查零（SELECT/INSERT/UPDATE/REFERENCES），但对**映射列**只查 manifest 要求的权限是否**齐全**，不查是否**多余**。宿主给某个映射列多授一个 UPDATE，门禁放行。PR 描述里「运行时角色恰持有 per-column manifest 权限」的措辞因此强于实现——doctor 的 pass 文案 `holds exactly the per-column manifest privileges` 同样偏强。
+**已处置（2026-09-30，[0022](./0022-p7-current-only-impl-plan.md) Phase 3+5 / D-impl-9）**：
+触发条件已至并已收口（0019 引入 `revision_chain` 档位，manifest 随档位分形）——
 
-**不做的理由**：这不关闭任何攻击面。红线 7 的边界是**未映射列不可达**，那道门是严格的；映射列上的多余权限 HoltFS 自己也用不到——编译期 plan 只发射 manifest 内的语句，多出来的 UPDATE 没有任何代码路径去行使。而 bound 的存在意义正是绑定宿主**既有**表，既有表上往往已有历史授权；要求"恰好相等"会把适配摩擦显著推高，换来的是零实际收益。仓库自带的 `examples/legacy-adoption/sql/additive_conformance.sql` 就多授了 `revision_metadata.created_at` 的 SELECT（该列 descriptor 标注为任何语句不读不写），是这种自然过度授权的现成例子。
+- manifest 按档位从 compiled plan 机械聚合：`grant_manifest` 接收 profile，
+  current_only 不编译也不访问 revisions/revision_metadata 的语句，nodes 内未映射列
+  零权限门继续生效；`crates/db/src/postgres/plan.rs` 的
+  `statement_usage_matches_descriptor_manifest` 对 managed/bound-full/bound-current-only
+  三种计划做两态机械核对（含内容 INSERT/UPDATE、回执读写与 tombstone 引用扫描的
+  列权限）。
+- 最小授权的运行时证明（同 0018 的方法论）：契约矩阵第四臂
+  `PostgresBoundCurrentOnly` 以「恰为 current_only manifest 的角色」跑全部生命周期
+  套件（`make test-contract` 12 组合）；`layout_gates.rs` 的
+  `current_only_layout_gates_accept_and_reject` 覆盖少授一列必需权限
+  （REVOKE UPDATE content_hash → open 拒绝）与未映射列授权（→ 拒绝）；
+  多授一个未映射列由 doctor provenance 检出（`doctor_contract.rs` 的
+  `doctor_reports_current_only_layout_privileges`：layout_privileges FAIL 且
+  provenance 列出该列）。
 
-**已做的替代**：doctor 的 `layout_privileges` pass 文案已改为陈述门禁的实际强度（manifest 权限齐全 + 未映射列零权限），不再宣称「恰好持有」；该分支还输出 privilege provenance（grantor/privilege/column），运维可以看到实际生效的授权全集并自行判断是否过度。
+D-006 原论证按 D-impl-9 收敛：映射列权限 exactness 仍不强制（bound 绑定宿主既有表，
+历史授权天然存在，且 HoltFS 编译期只发射 manifest 内语句），不伪称 exactness；边界
+保持在「未映射列零授权 + manifest 按档位齐备」。该论证不声称门禁会遍历全库所有
+未绑定表。
 
-**重新评估的触发条件**：出现「映射列上的多余权限被其他组件借用」的实际路径（例如 HoltFS 之外的代码复用同一个 runtime role），或引入 capability profile 使 manifest 本身随 profile 收缩——届时"多余权限"会从无害变成 profile 降级的绕过口。
-
-**2026-09-29 方案已定、待实施**：触发条件已至（0019 引入 `revision_chain` 档位，manifest 随档位分形）。处置方案见 [0022](./0022-p7-current-only-impl-plan.md) D-impl-9：Phase 2 准备接口，Phase 3 从真实语句机械聚合并核对两态 manifest，Phase 5 验证最小授权全矩阵后关闭。current_only 不编译或访问 revisions 系语句，bound nodes 内未映射列零权限门保留。该论证不声称门禁检查全库所有未绑定表；映射列权限 exactness 仍不强制，不能只凭方案修订标记已解决。
+~~**事实**~~（处置前状态，存档）：`bound_privileges_status` 对**未映射列**逐一查零
+（SELECT/INSERT/UPDATE/REFERENCES），但对**映射列**只查 manifest 要求的权限是否
+**齐全**，不查是否**多余**。宿主给某个映射列多授一个 UPDATE，门禁放行。原措辞
+「运行时角色恰持有 per-column manifest 权限」强于实现；doctor pass 文案已按实际
+强度陈述（manifest 权限齐全 + 未映射列零权限），provenance 输出实际生效的授权全集。
 
 ## D-007 · `TableSql::col()` 缺映射时静默回退 canonical 名
 

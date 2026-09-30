@@ -13,7 +13,7 @@ use holtfs_core::{
     ErrorCode, FsError,
     capabilities::RevisionChain,
     contract::{self, LogicalTable, UseContext},
-    layout::{ValidatedLayout, ValidatedTable},
+    layout::{CurrentOnlyNodeColumns, ValidatedFileGraph, ValidatedLayout, ValidatedTable},
     validate_schema_name,
 };
 use sqlx::{AnyConnection, Row as _};
@@ -23,58 +23,124 @@ use crate::backend_err;
 /// `holtfs.control` 中 layout fingerprint 的键（schema/0004 §3）。
 pub const LAYOUT_FINGERPRINT_KEY: &str = "layout_fingerprint";
 
-/// 0022 Phase 1 的边界：catalog/权限门禁的 current_only 收窄在 Phase 5 落地。
-/// 门禁语义 fail-closed——本构建对 current_only 一律拒绝，不存在「跳过即放行」。
-fn current_only_gates_unimplemented() -> FsError {
-    FsError::new(
-        ErrorCode::Unsupported,
-        "current_only bound gates are not implemented by this runtime build",
-    )
-    .with_hint(
-        "use revision_chain full, or upgrade to a runtime that implements the current_only \
-         catalog and privilege gates (specs/schema/0005)",
-    )
-}
-
 /// bound open 的三门硬校验。`managed_schema` 为 HoltFS managed 命名空间（control 表所在）。
 ///
 /// # Errors
 /// `layout_contract_violation`：任一门禁不过，message 精确到 table/column/privilege。
-/// `unsupported`：current_only 档位（门禁收窄在 0022 Phase 5 落地；fail-closed）。
 pub async fn check_bound_open_gates(
     conn: &mut AnyConnection,
     layout: &ValidatedLayout,
     managed_schema: &str,
 ) -> Result<(), FsError> {
-    let Some(file_graph) = layout.file_graph() else {
+    if layout.file_graph().is_none() {
+        return Ok(());
+    }
+    check_fingerprint(conn, managed_schema, layout.fingerprint()).await?;
+    let Some(tables) = BoundTables::bind(layout)? else {
         return Ok(());
     };
-    check_fingerprint(conn, managed_schema, layout.fingerprint()).await?;
-    let Some(full) = file_graph.as_full() else {
-        return Err(current_only_gates_unimplemented());
-    };
-    let nodes = BoundTable::try_new("nodes", full.nodes())?;
-    let revisions = BoundTable::try_new("revisions", full.revisions())?;
-    let metadata = BoundTable::try_new("revision_metadata", full.revision_metadata())?;
-    check_one_table(conn, &nodes).await?;
-    check_one_table(conn, &revisions).await?;
-    check_one_table(conn, &metadata).await
+    tables.check_catalog(conn).await?;
+    tables.check_privileges(conn).await
 }
 
-/// 单张 bound 表的校验输入（descriptor 逻辑定义 + 宿主物理绑定）。
+/// 按档位展开的 bound 表集（0022 Phase 5 / schema/0005 §1、0019 §7、ADR-0012 §Decision 3）。
+///
+/// `full` 验三表闭包；`current_only` 只验 `nodes` 绑定（含内容列）——revision 系表在
+/// 该档位不存在、不要求。收窄只收窄「验证哪些逻辑表」：单表之上的全部安全规则
+///（fingerprint 裁决、relkind/RLS/trigger/rule、约束 allowlist、列形状、列级最小
+/// 授权）无档位豁免，fingerprint 的 canonical 序列化按契约版本选择（v1 字节不变、
+/// v2 含档位键）由 `DbLayout::validate` 承载，match/mismatch 裁决两档同一套。
+enum BoundTables<'a> {
+    /// `full` 档：三表闭包。
+    Full {
+        nodes: BoundTable<'a, holtfs_core::layout::NodeColumns>,
+        revisions: BoundTable<'a, holtfs_core::layout::RevisionColumns>,
+        metadata: BoundTable<'a, holtfs_core::layout::MetadataColumns>,
+    },
+    /// `current_only` 档：仅 nodes（9 树列 + 8 内容列）。
+    CurrentOnly {
+        nodes: BoundTable<'a, CurrentOnlyNodeColumns>,
+    },
+}
+
+impl<'a> BoundTables<'a> {
+    /// 从已校验 layout 展开表集；managed（无绑定）返回 `None`。
+    fn bind(layout: &'a ValidatedLayout) -> Result<Option<Self>, FsError> {
+        let Some(graph) = layout.file_graph() else {
+            return Ok(None);
+        };
+        Ok(Some(match graph {
+            ValidatedFileGraph::Full(full) => Self::Full {
+                nodes: BoundTable::try_new("nodes", RevisionChain::Full, full.nodes())?,
+                revisions: BoundTable::try_new("revisions", RevisionChain::Full, full.revisions())?,
+                metadata: BoundTable::try_new(
+                    "revision_metadata",
+                    RevisionChain::Full,
+                    full.revision_metadata(),
+                )?,
+            },
+            ValidatedFileGraph::CurrentOnly(current) => Self::CurrentOnly {
+                nodes: BoundTable::try_new("nodes", RevisionChain::CurrentOnly, current.nodes())?,
+            },
+        }))
+    }
+
+    /// catalog 门全集（relkind/RLS/trigger/rule/约束 allowlist/列形状 + current_only
+    /// 的条件内容约束定义）。
+    async fn check_catalog(&self, conn: &mut AnyConnection) -> Result<(), FsError> {
+        match self {
+            Self::Full {
+                nodes,
+                revisions,
+                metadata,
+            } => {
+                check_table_catalog(conn, nodes).await?;
+                check_table_catalog(conn, revisions).await?;
+                check_table_catalog(conn, metadata).await
+            }
+            Self::CurrentOnly { nodes } => {
+                check_table_catalog(conn, nodes).await?;
+                check_current_only_constraints(conn, nodes).await
+            }
+        }
+    }
+
+    /// privilege 门全集（superuser/owner/表级授权/未映射列权限/档位 manifest 缺口）。
+    async fn check_privileges(&self, conn: &mut AnyConnection) -> Result<(), FsError> {
+        match self {
+            Self::Full {
+                nodes,
+                revisions,
+                metadata,
+            } => {
+                check_table_privileges(conn, nodes).await?;
+                check_table_privileges(conn, revisions).await?;
+                check_table_privileges(conn, metadata).await
+            }
+            Self::CurrentOnly { nodes } => check_table_privileges(conn, nodes).await,
+        }
+    }
+}
+
+/// 单张 bound 表的校验输入（descriptor 逻辑定义 + 宿主物理绑定 + 所属档位）。
 struct BoundTable<'a, C> {
     logical: &'static LogicalTable,
     physical: &'a ValidatedTable<C>,
     mapped: Vec<(&'static str, &'a str)>,
+    profile: RevisionChain,
 }
 
 impl<'a, C> BoundTable<'a, C> {
-    fn try_new(logical_name: &'static str, physical: &'a ValidatedTable<C>) -> Result<Self, FsError>
+    fn try_new(
+        logical_name: &'static str,
+        profile: RevisionChain,
+        physical: &'a ValidatedTable<C>,
+    ) -> Result<Self, FsError>
     where
         C: BoundEntries,
     {
         // descriptor 静态常量必含该表（一致性测试钉死）；缺失即编译期违约，报 internal 而非 panic。
-        let logical = contract::table_for(logical_name, RevisionChain::Full).ok_or_else(|| {
+        let logical = contract::table_for(logical_name, profile).ok_or_else(|| {
             FsError::new(
                 ErrorCode::Internal,
                 format!("contract descriptor is missing logical table {logical_name}"),
@@ -84,6 +150,7 @@ impl<'a, C> BoundTable<'a, C> {
             logical,
             physical,
             mapped: physical.columns().bound_entries(),
+            profile,
         })
     }
 }
@@ -93,6 +160,11 @@ trait BoundEntries {
     fn bound_entries(&self) -> Vec<(&'static str, &str)>;
 }
 impl BoundEntries for holtfs_core::layout::NodeColumns {
+    fn bound_entries(&self) -> Vec<(&'static str, &str)> {
+        self.entries().to_vec()
+    }
+}
+impl BoundEntries for holtfs_core::layout::CurrentOnlyNodeColumns {
     fn bound_entries(&self) -> Vec<(&'static str, &str)> {
         self.entries().to_vec()
     }
@@ -195,57 +267,36 @@ struct TableFacts {
 /// catalog 门全集（doctor 复用为 `layout_catalog` 检查）。
 ///
 /// # Errors
-/// `layout_contract_violation`：relkind/RLS/trigger/rule/约束/列形状任一不符。
-/// `unsupported`：current_only 档位（门禁收窄在 0022 Phase 5 落地；fail-closed）。
+/// `layout_contract_violation`：relkind/RLS/trigger/rule/约束/列形状任一不符；
+/// current_only 档位还要求 §2 的条件内容约束定义齐全。
 pub async fn bound_catalog_status(
     conn: &mut AnyConnection,
     layout: &ValidatedLayout,
 ) -> Result<(), FsError> {
-    let Some(file_graph) = layout.file_graph() else {
+    let Some(tables) = BoundTables::bind(layout)? else {
         return Ok(());
     };
-    let Some(full) = file_graph.as_full() else {
-        return Err(current_only_gates_unimplemented());
-    };
-    let nodes = BoundTable::try_new("nodes", full.nodes())?;
-    let revisions = BoundTable::try_new("revisions", full.revisions())?;
-    let metadata = BoundTable::try_new("revision_metadata", full.revision_metadata())?;
-    check_table_catalog(conn, &nodes).await?;
-    check_table_catalog(conn, &revisions).await?;
-    check_table_catalog(conn, &metadata).await
+    tables.check_catalog(conn).await
 }
 
 /// privilege 门全集（doctor 复用为 `layout_privileges` 检查）。
 ///
 /// # Errors
 /// `layout_contract_violation`：superuser/owner/表级授权/未映射列权限/manifest 缺口。
-/// `unsupported`：current_only 档位（门禁收窄在 0022 Phase 5 落地；fail-closed）。
 pub async fn bound_privileges_status(
     conn: &mut AnyConnection,
     layout: &ValidatedLayout,
 ) -> Result<(), FsError> {
-    let Some(file_graph) = layout.file_graph() else {
+    let Some(tables) = BoundTables::bind(layout)? else {
         return Ok(());
     };
-    let Some(full) = file_graph.as_full() else {
-        return Err(current_only_gates_unimplemented());
-    };
-    let nodes = BoundTable::try_new("nodes", full.nodes())?;
-    let revisions = BoundTable::try_new("revisions", full.revisions())?;
-    let metadata = BoundTable::try_new("revision_metadata", full.revision_metadata())?;
-    let columns = probe_bound_columns(conn, &nodes).await?;
-    check_privileges(conn, &nodes, &columns).await?;
-    let columns = probe_bound_columns(conn, &revisions).await?;
-    check_privileges(conn, &revisions, &columns).await?;
-    let columns = probe_bound_columns(conn, &metadata).await?;
-    check_privileges(conn, &metadata, &columns).await
+    tables.check_privileges(conn).await
 }
 
-async fn check_one_table<C>(
+async fn check_table_privileges<C>(
     conn: &mut AnyConnection,
     bound: &BoundTable<'_, C>,
 ) -> Result<(), FsError> {
-    check_table_catalog(conn, bound).await?;
     let columns = probe_bound_columns(conn, bound).await?;
     check_privileges(conn, bound, &columns).await
 }
@@ -476,6 +527,196 @@ fn evaluate_columns<C>(
     Ok(())
 }
 
+// ---------- current_only 条件内容约束（schema/0005 §2，0019 §7「均必需」） ----------
+
+/// current_only 的 `nodes` 绑定除列形状外还必须携带的条件约束：目录 8 内容列全 NULL、
+/// file 必填事实/XOR/值域枚举、`current_revision_id IS NULL`；parent 自引用 FK、
+/// sibling 唯一索引、name/kind CHECK 不降级。revision 系 FK/CHECK 在本档位不存在、
+/// 不要求（schema/0005 §2）。
+///
+/// 核对按定义 token（`pg_get_constraintdef` / `pg_indexes` / `pg_constraint` 的规范化
+/// 渲染），不按约束名——宿主保留命名自由。token 由 layout 映射的物理列名构造（与
+/// doctor 的 full 约束核对同源手法）；任一缺失即 fail-closed。
+async fn check_current_only_constraints(
+    conn: &mut AnyConnection,
+    bound: &BoundTable<'_, CurrentOnlyNodeColumns>,
+) -> Result<(), FsError> {
+    let qualified = bound.physical.qualified_ref();
+    let columns = bound.physical.columns();
+
+    // parent 自引用 FK（列对核对，不按约束名）。
+    if !fk_exists(
+        conn,
+        &qualified,
+        &columns.parent_id,
+        &qualified,
+        &columns.id,
+    )
+    .await?
+    {
+        return Err(violation(format!(
+            "bound table {qualified} is missing the parent self-referencing foreign key {} -> \
+             {qualified}({})",
+            columns.parent_id, columns.id
+        )));
+    }
+
+    // sibling 唯一索引（列集 + NULLS NOT DISTINCT + 软删除谓词，不按索引名）。
+    if !sibling_unique_index_present(conn, bound).await? {
+        return Err(violation(format!(
+            "bound table {qualified} is missing the sibling-uniqueness index on ({}, {}, {}) with \
+             NULLS NOT DISTINCT and the soft-delete predicate",
+            columns.workspace_id, columns.parent_id, columns.name
+        )));
+    }
+
+    // 条件内容 CHECK + name/kind CHECK + 空 current 指针（定义 token 核对）。
+    let missing =
+        missing_check_tokens(conn, &qualified, &current_only_check_tokens(columns)).await?;
+    if !missing.is_empty() {
+        return Err(violation(format!(
+            "bound table {qualified} is missing required current_only constraint definition \
+             token(s): {} (schema/0005 §2: directories carry all-NULL content columns, files \
+             carry the required facts with the text/key XOR and value domains, and \
+             current_revision_id stays NULL)",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// current_only 条件约束的定义 token（物理列名由 layout 映射给出）。
+///
+/// PG 的 `pg_get_constraintdef` 规范化渲染保真这些片段：`NOT LIKE` → `!~~`、
+/// `IN (...)` → `= ANY (ARRAY[...])`、`IS [NOT] NULL` 原样；枚举字面量以
+/// `'value'::text` 形态出现（token 只取 `'value'` 前缀部分）。
+fn current_only_check_tokens(columns: &CurrentOnlyNodeColumns) -> Vec<String> {
+    let mut tokens = vec![
+        // name/kind CHECK 不降级（契约 v1/v3 语义）。
+        format!("length({})", columns.name),
+        "!~~".to_string(),
+        "x01-".to_string(),
+        format!("{} = ANY", columns.kind),
+        "'file'".to_string(),
+        "'directory'".to_string(),
+        // current 指针恒 NULL（D19-4）。
+        format!("{} IS NULL", columns.current_revision_id),
+    ];
+    // 目录分支：8 内容列全 NULL。
+    for column in [
+        &columns.content_text,
+        &columns.content_key,
+        &columns.content_hash,
+        &columns.size_bytes,
+        &columns.mime_type,
+        &columns.actor,
+        &columns.integrity_status,
+        &columns.content_ownership,
+    ] {
+        tokens.push(format!("{column} IS NULL"));
+    }
+    // file 分支：必填事实 IS NOT NULL；text/key 的 IS NOT NULL 同时是 XOR（`<>`）
+    // 表达式的两臂。
+    for column in [
+        &columns.content_text,
+        &columns.content_key,
+        &columns.content_hash,
+        &columns.size_bytes,
+        &columns.mime_type,
+        &columns.integrity_status,
+        &columns.content_ownership,
+    ] {
+        tokens.push(format!("{column} IS NOT NULL"));
+    }
+    // 值域与 provenance 枚举（规范化渲染为 `= ANY (ARRAY[...])`）。
+    tokens.push(format!("{} >= 0", columns.size_bytes));
+    tokens.push(format!("{} = ANY", columns.integrity_status));
+    tokens.push(format!("{} = ANY", columns.content_ownership));
+    for literal in ["'declared'", "'verified'", "'managed'", "'borrowed'"] {
+        tokens.push(literal.to_string());
+    }
+    tokens
+}
+
+/// parent 自引用 FK 的列对探测（attnum → attname 解析；不按约束名）。
+async fn fk_exists(
+    conn: &mut AnyConnection,
+    from_table: &str,
+    from_col: &str,
+    to_table: &str,
+    to_col: &str,
+) -> Result<bool, FsError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM pg_constraint con
+             JOIN pg_attribute fa ON fa.attrelid = con.conrelid AND fa.attnum = ANY(con.conkey)
+             JOIN pg_attribute ta ON ta.attrelid = con.confrelid AND ta.attnum = ANY(con.confkey)
+             WHERE con.conrelid = $1::regclass AND con.contype = 'f'
+               AND fa.attname = $2 AND con.confrelid = $3::regclass AND ta.attname = $4
+         )",
+    )
+    .bind(from_table)
+    .bind(from_col)
+    .bind(to_table)
+    .bind(to_col)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| backend_err("probe bound foreign key", e))
+}
+
+/// sibling 唯一索引探测（列集 + `NULLS NOT DISTINCT` + 软删除谓词；不按索引名）。
+async fn sibling_unique_index_present(
+    conn: &mut AnyConnection,
+    bound: &BoundTable<'_, CurrentOnlyNodeColumns>,
+) -> Result<bool, FsError> {
+    let columns = bound.physical.columns();
+    let rows = sqlx::query(
+        "SELECT indexdef::text AS def FROM pg_indexes WHERE schemaname = $1 AND tablename = $2",
+    )
+    .bind(bound.physical.schema().to_string())
+    .bind(bound.physical.table().to_string())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| backend_err("probe bound indexes", e))?;
+    Ok(rows.iter().any(|row| {
+        let def: String = row.try_get("def").unwrap_or_default();
+        def.contains("UNIQUE INDEX")
+            && def.contains(&columns.workspace_id)
+            && def.contains(&columns.parent_id)
+            && def.contains(&columns.name)
+            && def.contains("NULLS NOT DISTINCT")
+            && def.contains(&columns.deleted_at)
+    }))
+}
+
+/// CHECK 定义 token 探测：`pg_get_constraintdef` 的规范化渲染中逐一查找，返回缺失
+/// token（空 = 全齐）。比对前去掉定义中的双引号，与 PG 对需 quote 标识符的渲染
+/// 同形（同 doctor 的 full 约束核对）。
+async fn missing_check_tokens(
+    conn: &mut AnyConnection,
+    qualified: &str,
+    tokens: &[String],
+) -> Result<Vec<String>, FsError> {
+    let rows = sqlx::query(
+        "SELECT pg_get_constraintdef(oid)::text AS def FROM pg_constraint
+         WHERE conrelid = $1::regclass AND contype = 'c'",
+    )
+    .bind(qualified)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| backend_err("probe bound check constraints", e))?;
+    let defs: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.try_get::<String, _>("def").ok())
+        .map(|def| def.replace('"', ""))
+        .collect();
+    Ok(tokens
+        .iter()
+        .filter(|token| !defs.iter().any(|def| def.contains(token.as_str())))
+        .cloned()
+        .collect())
+}
+
 // ---------- privilege 门 ----------
 
 async fn check_privileges<C>(
@@ -514,9 +755,9 @@ async fn check_privileges<C>(
         }
     }
 
-    // 映射列：必须恰好满足 manifest（descriptor 生成）。
+    // 映射列：必须满足本档位的 manifest（descriptor 按档位生成；D-impl-9）。
     for (logical, physical_name) in &bound.mapped {
-        for (_, privilege) in contract::grant_manifest(bound.logical, RevisionChain::Full)
+        for (_, privilege) in contract::grant_manifest(bound.logical, bound.profile)
             .into_iter()
             .filter(|(c, _)| *c == *logical)
         {
@@ -665,7 +906,7 @@ mod tests {
             .as_full()
             .expect("full closure")
             .nodes();
-        BoundTable::try_new("nodes", nodes).expect("nodes bound table")
+        BoundTable::try_new("nodes", RevisionChain::Full, nodes).expect("nodes bound table")
     }
 
     fn physical(name: &str, data_type: &str, nullable: bool) -> PhysicalColumn {
@@ -831,6 +1072,89 @@ mod tests {
                 evaluate_table_facts(&bound, mutant).is_err(),
                 "mutant {i} must be rejected"
             );
+        }
+    }
+
+    // ---- 0022 Phase 5：current_only 档位收窄 ----
+
+    fn validated_current_only() -> ValidatedLayout {
+        let json = r#"{
+          "mode": "bound",
+          "contract_version": 2,
+          "revision_chain": "current_only",
+          "file_graph": {
+            "nodes": {
+              "table": "legacy.files",
+              "columns": {
+                "id": "id", "workspace_id": "workspace_id",
+                "parent_id": "parent_file_id", "name": "basename",
+                "kind": "node_kind", "current_revision_id": "current_version_id",
+                "deleted_at": "deleted_at", "created_at": "created_at",
+                "modified_at": "updated_at",
+                "content_text": "content", "content_key": "object_key",
+                "content_hash": "content_hash", "size_bytes": "size",
+                "mime_type": "mime", "actor": "actor",
+                "integrity_status": "integrity_status",
+                "content_ownership": "content_ownership"
+              }
+            }
+          }
+        }"#;
+        let layout: DbLayout = serde_json::from_str(json).expect("current_only json");
+        layout
+            .validate(holtfs_core::Dialect::Postgres)
+            .expect("current_only layout validates")
+    }
+
+    #[test]
+    fn current_only_binds_only_the_nodes_table() {
+        let layout = validated_current_only();
+        let tables = BoundTables::bind(&layout)
+            .expect("bind")
+            .expect("bound graph");
+        let BoundTables::CurrentOnly { nodes } = tables else {
+            panic!("current_only layout binds only nodes");
+        };
+        assert_eq!(nodes.profile, RevisionChain::CurrentOnly);
+        assert_eq!(nodes.logical.columns.len(), 17);
+        // 档位 manifest：内容列可写；恒 NULL 的 current 指针只读。
+        let manifest = contract::grant_manifest(nodes.logical, nodes.profile);
+        assert!(manifest.contains(&("content_hash", "UPDATE")));
+        assert!(manifest.contains(&("content_text", "INSERT")));
+        assert!(manifest.contains(&("current_revision_id", "SELECT")));
+        assert!(!manifest.contains(&("current_revision_id", "UPDATE")));
+        assert!(!manifest.contains(&("current_revision_id", "INSERT")));
+    }
+
+    #[test]
+    fn current_only_tokens_cover_the_conditional_shape() {
+        let layout = validated_current_only();
+        let graph = layout.file_graph().expect("graph");
+        let current = graph.as_current_only().expect("current_only closure");
+        let tokens = current_only_check_tokens(current.nodes().columns());
+        let joined = tokens.join("\n");
+        // 目录全 NULL、file 必填、XOR 两臂、值域与枚举、current 恒 NULL、name/kind。
+        for expected in [
+            "length(basename)",
+            "node_kind = ANY",
+            "current_version_id IS NULL",
+            "content IS NULL",
+            "object_key IS NULL",
+            "content_hash IS NULL",
+            "content IS NOT NULL",
+            "object_key IS NOT NULL",
+            "content_hash IS NOT NULL",
+            "size IS NOT NULL",
+            "mime IS NOT NULL",
+            "integrity_status IS NOT NULL",
+            "content_ownership IS NOT NULL",
+            "size >= 0",
+            "'declared'",
+            "'verified'",
+            "'managed'",
+            "'borrowed'",
+        ] {
+            assert!(joined.contains(expected), "missing token {expected}");
         }
     }
 }

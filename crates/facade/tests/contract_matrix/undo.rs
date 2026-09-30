@@ -6,11 +6,11 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
 use holtfs_core::{
-    Actor, ConflictPolicy, DbAdapter, Limits, OpKind, OpLogWrite, RuntimeOptions, StorageAdapter,
-    UndoOpts, WorkspaceFs, WorkspacePath, WriteOpts,
+    Actor, ConflictPolicy, DbAdapter, ErrorCode, Limits, OpKind, OpLogWrite, RevisionChain,
+    RuntimeOptions, Savepoint, StorageAdapter, UndoOpts, WorkspaceFs, WorkspacePath, WriteOpts,
 };
 use holtfs_storage::MemoryAdapter;
 use uuid::Uuid;
@@ -51,12 +51,65 @@ pub(crate) async fn undo_contract(
     label: &str,
 ) -> Result<()> {
     let _ = storage;
+    // move detail 的 from_parent/from_name 记录是两档共有契约（move 在 current_only
+    // 不降级，0019 §4）——先全档执行，再按档位分流 undo 语义。
+    move_detail_records_from_fields(db.clone(), label).await?;
+    if db.revision_chain() == RevisionChain::CurrentOnly {
+        return current_only_history_unsupported(db, label).await;
+    }
     happy_path_and_inverse_rows(db.clone(), label).await?;
     nested_undo_is_redo(db.clone(), label).await?;
     batch_replay_returns_first_report(db.clone(), label).await?;
     abort_rolls_back_everything(db.clone(), label).await?;
-    skip_reports_conflicts_and_continues(db.clone(), label).await?;
-    move_detail_records_from_fields(db, label).await
+    skip_reports_conflicts_and_continues(db, label).await
+}
+
+/// current_only 的历史系操作全部结构化 `unsupported`（0019 §4；R9 的反向锚：
+/// 只断言降级面，生命周期套件照常执行）。
+async fn current_only_history_unsupported(db: Arc<dyn DbAdapter>, label: &str) -> Result<()> {
+    let fs = fresh_fs(db, label)?;
+    fs.write(
+        &path("/historyless.txt")?,
+        Bytes::from_static(b"v1"),
+        WriteOpts::new(),
+    )
+    .await?;
+    let undo = fs.undo(&path("/historyless.txt")?, Uuid::new_v4()).await;
+    let Err(error) = undo else {
+        bail!("{label}: current_only undo unexpectedly succeeded");
+    };
+    ensure!(
+        error.code == ErrorCode::Unsupported,
+        "{label}: current_only undo returned {}",
+        error.code
+    );
+    let savepoint = fs.savepoint().await;
+    let Err(error) = savepoint else {
+        bail!("{label}: current_only savepoint unexpectedly succeeded");
+    };
+    ensure!(
+        error.code == ErrorCode::Unsupported,
+        "{label}: current_only savepoint returned {}",
+        error.code
+    );
+    // undo_to 的门禁先于水位校验（L1 在能力层拒绝；Savepoint 是 non_exhaustive
+    // 公开类型，合成值经 serde 形状构造）。
+    let synthetic: Savepoint = serde_json::from_value(serde_json::json!({
+        "workspace": fs.workspace_id(),
+        "watermark": Uuid::new_v4(),
+        "created_at": chrono::Utc::now(),
+    }))
+    .context("build a synthetic savepoint")?;
+    let undo_to = fs.undo_to(&synthetic, UndoOpts::new()).await;
+    let Err(error) = undo_to else {
+        bail!("{label}: current_only undo_to unexpectedly succeeded");
+    };
+    ensure!(
+        error.code == ErrorCode::Unsupported,
+        "{label}: current_only undo_to returned {}",
+        error.code
+    );
+    Ok(())
 }
 
 /// savepoint → mkdir/write×2/move/delete/restore 混合批 → undo_to 全量倒回（逆映射表

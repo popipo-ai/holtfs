@@ -736,3 +736,133 @@ async fn doctor_reports_bound_layout_checks() -> Result<()> {
 
     Ok(())
 }
+
+// ---- current_only 档位的 doctor 证据（0022 Phase 5 / D-006） ----
+
+struct CurrentOnlyDoctorCase {
+    managed_schema: String,
+    role: String,
+    layout: holtfs::DbLayout,
+    fixture: holtfs_schema::fixture::BoundFixture,
+}
+
+async fn provision_current_only_doctor_case(
+    connection: &mut sqlx::AnyConnection,
+) -> Result<CurrentOnlyDoctorCase> {
+    let managed_schema = format!("holtfs_doctor_co_{}", Uuid::new_v4().simple());
+    let host_schema = format!("host_doctor_co_{}", Uuid::new_v4().simple());
+    let role = format!("holtfs_doctor_{}", Uuid::new_v4().simple());
+    holtfs_schema::migrate(connection, holtfs::Dialect::Postgres, &managed_schema)
+        .await
+        .context("migrate current_only doctor managed schema")?;
+    let fixture = holtfs_schema::fixture::emit_current_only_fixture(&host_schema)
+        .context("emit current_only doctor fixture")?;
+    for statement in &fixture.ddl {
+        connection.execute(statement.as_str()).await?;
+    }
+    connection
+        .execute(format!("CREATE ROLE {role} LOGIN PASSWORD '{LIMITED_PASSWORD}'").as_str())
+        .await?;
+    for statement in [
+        format!("GRANT USAGE ON SCHEMA {managed_schema} TO {role}"),
+        format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {role}"),
+        format!("GRANT USAGE ON SCHEMA {host_schema} TO {role}"),
+    ] {
+        connection.execute(statement.as_str()).await?;
+    }
+    for statement in fixture.grant_sql(&role) {
+        connection.execute(statement.as_str()).await?;
+    }
+    let validated = fixture.layout.validate(holtfs::Dialect::Postgres)?;
+    holtfs_schema::bound::claim_layout_fingerprint(
+        connection,
+        holtfs::Dialect::Postgres,
+        &managed_schema,
+        &validated,
+    )
+    .await
+    .context("claim current_only doctor fingerprint")?;
+    Ok(CurrentOnlyDoctorCase {
+        managed_schema,
+        role,
+        layout: fixture.layout.clone(),
+        fixture,
+    })
+}
+
+fn current_only_doctor_config(database_url: &str, case: &CurrentOnlyDoctorCase) -> FsConfig {
+    let url = database_url.replacen(
+        "postgres://postgres:postgres@",
+        &format!("postgres://{}:{LIMITED_PASSWORD}@", case.role),
+        1,
+    );
+    FsConfig::builder()
+        .db(DbConfig::builder()
+            .url(url)
+            .schema(case.managed_schema.clone())
+            .layout(case.layout.clone())
+            .build())
+        .storage(
+            StorageConfig::builder()
+                .backend(StorageBackend::Memory)
+                .build(),
+        )
+        .build()
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; run `make test-contract`"]
+async fn doctor_reports_current_only_layout_privileges() -> Result<()> {
+    use sqlx::Connection as _;
+
+    let container = Postgres::default()
+        .with_tag("17.6-alpine")
+        .start()
+        .await
+        .context("start PostgreSQL container")?;
+    let host_port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .context("host port for doctor PostgreSQL")?;
+    let database_url = format!("postgres://postgres:postgres@127.0.0.1:{host_port}/postgres");
+    sqlx::any::install_default_drivers();
+    let mut connection = sqlx::AnyConnection::connect(&database_url)
+        .await
+        .context("connect doctor PostgreSQL")?;
+
+    // ---- 基线：收窄 manifest 的最小授权角色下，Phase 5 的三门检查全 PASS ----
+    //（约束定义核对/存量扫描/写探测的 current_only 分支在 0022 Phase 6 落地，
+    // 本相只钉 fingerprint/catalog/privileges）。
+    let case = provision_current_only_doctor_case(&mut connection).await?;
+    let report = doctor::diagnose(&current_only_doctor_config(&database_url, &case)).await;
+    for name in ["layout_fingerprint", "layout_catalog", "layout_privileges"] {
+        ensure!(
+            check_status(&report, name) == Some(holtfs_cli::doctor::CheckStatus::Pass),
+            "current_only baseline: {name} must pass, got: {report:?}"
+        );
+    }
+
+    // ---- D-006：多授一个未映射列 → layout_privileges FAIL 且 provenance 定位该列 ----
+    let case = provision_current_only_doctor_case(&mut connection).await?;
+    connection
+        .execute(
+            format!(
+                "GRANT SELECT (asset_name) ON {}.workspace_files TO {}",
+                case.fixture.host_schema, case.role
+            )
+            .as_str(),
+        )
+        .await?;
+    let report = doctor::diagnose(&current_only_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_privileges") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "an unmapped-column grant must fail layout_privileges: {report:?}"
+    );
+    let message = check_message(&report, "layout_privileges");
+    ensure!(
+        message.contains("asset_name") && message.contains("current grants:"),
+        "privilege failure must carry provenance locating the unmapped column: {message}"
+    );
+
+    Ok(())
+}

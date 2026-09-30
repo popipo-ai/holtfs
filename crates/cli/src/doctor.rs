@@ -500,8 +500,8 @@ async fn check_bound_layout(
         )),
         Err(error) => {
             let mut message = format!("privilege gate failed: {}", error.message);
-            if let Some(full) = layout.file_graph().and_then(ValidatedFileGraph::as_full) {
-                if let Ok(provenance) = privilege_provenance(connection, full).await {
+            if let Some(graph) = layout.file_graph() {
+                if let Ok(provenance) = privilege_provenance(connection, graph).await {
                     if !provenance.is_empty() {
                         use std::fmt::Write as _;
                         let _ = write!(message, "; current grants: {}", provenance.join(", "));
@@ -543,18 +543,24 @@ async fn check_bound_layout(
 }
 
 /// privilege provenance：bound 表上当前生效的列级授权（grantor/privilege/column）。
+/// 按档位收窄表集（0022 Phase 5）：current_only 只有 nodes 单表。
 async fn privilege_provenance(
     connection: &mut sqlx::AnyConnection,
-    graph: &ValidatedFullFileGraph,
+    graph: &ValidatedFileGraph,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let tables = [
-        (graph.nodes().schema(), graph.nodes().table()),
-        (graph.revisions().schema(), graph.revisions().table()),
-        (
-            graph.revision_metadata().schema(),
-            graph.revision_metadata().table(),
-        ),
-    ];
+    let tables: Vec<(&str, &str)> = match graph {
+        ValidatedFileGraph::Full(full) => vec![
+            (full.nodes().schema(), full.nodes().table()),
+            (full.revisions().schema(), full.revisions().table()),
+            (
+                full.revision_metadata().schema(),
+                full.revision_metadata().table(),
+            ),
+        ],
+        ValidatedFileGraph::CurrentOnly(current) => {
+            vec![(current.nodes().schema(), current.nodes().table())]
+        }
+    };
     let mut out = Vec::new();
     for (schema, table) in tables {
         let rows = sqlx::query(

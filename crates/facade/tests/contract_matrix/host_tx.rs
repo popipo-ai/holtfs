@@ -82,7 +82,7 @@ pub(crate) async fn host_transaction_contract(
                 .await
                 .context("rollback SQLite host transaction")?;
         }
-        DbKind::Postgres | DbKind::PostgresBound => {
+        DbKind::Postgres | DbKind::PostgresBound | DbKind::PostgresBoundCurrentOnly => {
             let mut connection = sqlx::postgres::PgConnection::connect(&handle.url)
                 .await
                 .context("connect PostgreSQL host transaction")?;
@@ -100,6 +100,75 @@ pub(crate) async fn host_transaction_contract(
     ensure!(
         rolled_back.is_err_and(|error| error.code == ErrorCode::NotFound),
         "{label}: host rollback did not erase post-error write"
+    );
+    if kind == DbKind::PostgresBoundCurrentOnly {
+        current_only_rollback_leaves_no_receipt(&fs, handle, label).await?;
+    }
+    Ok(())
+}
+
+/// R3（schema/0005 §3.2）：外层宿主事务回滚时数据与回执一同回滚——事务内的
+/// current_only 写入回执不得残留为重放命中（回滚后同键同指纹必须**重新执行**，
+/// 返回新节点而非被回滚的首次快照）。
+async fn current_only_rollback_leaves_no_receipt(
+    fs: &WorkspaceFs,
+    handle: &DbHandle,
+    label: &str,
+) -> Result<()> {
+    use sqlx::Connection as _;
+
+    let mut connection = sqlx::postgres::PgConnection::connect(&handle.url)
+        .await
+        .context("connect current_only receipt rollback probe")?;
+    let rolled_back_id = {
+        let mut tx = connection
+            .begin()
+            .await
+            .context("begin current_only receipt transaction")?;
+        let mut scoped = fs.with_tx(&mut *tx);
+        let written = scoped
+            .write(
+                &path("/tx-receipt.txt")?,
+                Bytes::from_static(b"rolled back receipt"),
+                WriteOpts::new()
+                    .with_mime_type("text/plain")
+                    .with_idempotency_key(format!("host-tx-receipt-{label}")),
+            )
+            .await
+            .context("write inside the host transaction")?;
+        tx.rollback()
+            .await
+            .context("rollback the host transaction with a receipt")?;
+        written.id
+    };
+    ensure!(
+        fs.stat(&path("/tx-receipt.txt")?)
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound),
+        "{label}: rolled-back current_only write left a visible node"
+    );
+    // 同键同内容：回执随事务消失，必须重新执行（新节点 id），而非返回被回滚的回执。
+    let reexecuted = fs
+        .write(
+            &path("/tx-receipt.txt")?,
+            Bytes::from_static(b"rolled back receipt"),
+            WriteOpts::new()
+                .with_mime_type("text/plain")
+                .with_idempotency_key(format!("host-tx-receipt-{label}")),
+        )
+        .await
+        .context("re-execute after the receipt rolled back")?;
+    ensure!(
+        reexecuted.id != rolled_back_id,
+        "{label}: replay returned the rolled-back receipt"
+    );
+    let content = fs
+        .read(&path("/tx-receipt.txt")?)
+        .await
+        .context("read the re-executed write")?;
+    ensure!(
+        content.data == Bytes::from_static(b"rolled back receipt"),
+        "{label}: re-executed write content mismatch"
     );
     Ok(())
 }

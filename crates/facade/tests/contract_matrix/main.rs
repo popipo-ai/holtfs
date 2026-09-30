@@ -1,10 +1,11 @@
 //! 完整 adapter 契约矩阵。
 //!
 //! 同一套 DB、storage 与 L1 行为断言跑遍
-//! db{sqlite,postgres} × storage{memory,local,s3} 六种组合。测试用
-//! testcontainers 启动固定 PostgreSQL 17 与 MinIO 镜像，因此默认忽略；CI 与本地
-//! `make test-contract` 显式运行，Docker 不可用时直接失败。
+//! db{sqlite,postgres,postgres-bound,postgres-bound-current-only} × storage{memory,local,s3}
+//! 十二种组合。测试用 testcontainers 启动固定 PostgreSQL 17 与 MinIO 镜像，因此默认
+//! 忽略；CI 与本地 `make test-contract` 显式运行，Docker 不可用时直接失败。
 
+mod current_only;
 mod db_p1;
 mod db_v2;
 mod host_tx;
@@ -28,6 +29,7 @@ use testcontainers_modules::{
 use uuid::Uuid;
 
 use crate::{
+    current_only::current_only_contract,
     db_p1::{db_check_constraints_contract, db_contract},
     host_tx::host_transaction_contract,
     l1_p1::l1_contract,
@@ -127,7 +129,14 @@ async fn run_case(
     undo_contract(db.adapter.clone(), storage.adapter.clone(), &label)
         .await
         .with_context(|| format!("{label}: undo contract"))?;
-    shell_contract(db.adapter, storage.adapter.clone(), &label)
+    // 0022 Phase 5：current_only 臂的定向证据（R1/R2/R3/R6）——回执重放、互斥列
+    // 无残留、载荷完整性与生命周期重放，全在真实后端上执行（R9：不整组跳过）。
+    if db_kind == DbKind::PostgresBoundCurrentOnly {
+        current_only_contract(&db, &storage, &label)
+            .await
+            .with_context(|| format!("{label}: current_only contract"))?;
+    }
+    shell_contract(db.adapter.clone(), storage.adapter.clone(), &label)
         .await
         .with_context(|| format!("{label}: shell contract"))?;
     Ok(())
@@ -135,7 +144,7 @@ async fn run_case(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker; run `make test-contract`"]
-async fn all_nine_adapter_combinations() -> Result<()> {
+async fn all_twelve_adapter_combinations() -> Result<()> {
     let postgres = Postgres::default()
         .with_tag("17.6-alpine")
         .start()
@@ -170,7 +179,12 @@ async fn all_nine_adapter_combinations() -> Result<()> {
     let minio_endpoint = format!("http://{minio_host}:{minio_port}");
     create_minio_bucket(&minio_endpoint).await?;
 
-    for db_kind in [DbKind::Sqlite, DbKind::Postgres, DbKind::PostgresBound] {
+    for db_kind in [
+        DbKind::Sqlite,
+        DbKind::Postgres,
+        DbKind::PostgresBound,
+        DbKind::PostgresBoundCurrentOnly,
+    ] {
         for storage_kind in [StorageKind::Memory, StorageKind::Local, StorageKind::S3] {
             run_case(db_kind, storage_kind, &postgres_url, &minio_endpoint).await?;
         }

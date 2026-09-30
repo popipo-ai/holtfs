@@ -39,12 +39,14 @@ pub(crate) const S3_SECRET_KEY: &str = "minioadmin";
 pub(crate) const S3_BUCKET: &str = "holtfs-contract";
 pub(crate) const S3_REGION: &str = "us-east-1";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DbKind {
     Sqlite,
     Postgres,
     /// bound layout：renamed file_graph 表 + manifest 最小授权角色（0014/0018 P5）。
     PostgresBound,
+    /// bound current_only 档：renamed 单表（含内容列）+ 收窄 manifest 角色（0022 P5）。
+    PostgresBoundCurrentOnly,
 }
 
 impl fmt::Display for DbKind {
@@ -53,6 +55,7 @@ impl fmt::Display for DbKind {
             Self::Sqlite => f.write_str("sqlite"),
             Self::Postgres => f.write_str("postgres"),
             Self::PostgresBound => f.write_str("postgres-bound"),
+            Self::PostgresBoundCurrentOnly => f.write_str("postgres-bound-current-only"),
         }
     }
 }
@@ -211,9 +214,12 @@ pub(crate) async fn collect_storage_bytes(stream: ByteStream) -> Result<Bytes> {
 pub(crate) struct DbHandle {
     pub(crate) adapter: Arc<dyn DbAdapter>,
     pub(crate) url: String,
+    /// 超级用户/管理连接 URL（CHECK 行为断言与载荷 sabotage 用；bound 臂的 `url`
+    /// 是最小授权角色，不能 ASSERT 需要绕开列级授权的写入）。
+    pub(crate) admin_url: String,
     /// PostgreSQL 的合同 schema 名；SQLite 固定为约定前缀 `"holtfs"`。
     pub(crate) schema: String,
-    /// 本次 fixture 的 layout（managed 默认；PostgresBound 为 renamed bound）。
+    /// 本次 fixture 的 layout（managed 默认；bound 臂为 renamed 绑定）。
     pub(crate) layout: holtfs_core::DbLayout,
 }
 
@@ -286,6 +292,57 @@ pub(crate) fn constraint_names(kind: DbKind, db: &DbHandle) -> ConstraintNames {
                 insert_timestamps: false,
             }
         }
+        DbKind::PostgresBoundCurrentOnly => {
+            panic!("current_only has no revisions table; use current_only_constraint_names")
+        }
+    }
+}
+
+/// current_only 臂的物理命名视图：单表 17 列 + managed op_log（0022 P5；
+/// `insert_timestamps=false` 的语义同 bound full 臂——最小授权角色不含时间列
+/// INSERT 权限）。
+pub(crate) struct CurrentOnlyConstraintNames {
+    pub(crate) nodes: String,
+    pub(crate) op_log: String,
+    pub(crate) workspace_id: String,
+    pub(crate) node_name: String,
+    pub(crate) node_kind: String,
+    pub(crate) current_revision_id: String,
+    pub(crate) deleted_at: String,
+    pub(crate) content_text: String,
+    pub(crate) content_key: String,
+    pub(crate) content_hash: String,
+    pub(crate) size: String,
+    pub(crate) mime: String,
+    pub(crate) integrity: String,
+    pub(crate) ownership: String,
+}
+
+pub(crate) fn current_only_constraint_names(db: &DbHandle) -> CurrentOnlyConstraintNames {
+    let graph = db
+        .layout
+        .file_graph
+        .as_ref()
+        .expect("PostgresBoundCurrentOnly handle must carry a file_graph binding");
+    let holtfs_core::FileGraphBinding::CurrentOnly { nodes } = graph else {
+        panic!("PostgresBoundCurrentOnly is the single-table binding");
+    };
+    let c = &nodes.columns;
+    CurrentOnlyConstraintNames {
+        nodes: nodes.table.clone(),
+        op_log: format!("{}.op_log", db.schema),
+        workspace_id: c.workspace_id.clone(),
+        node_name: c.name.clone(),
+        node_kind: c.kind.clone(),
+        current_revision_id: c.current_revision_id.clone(),
+        deleted_at: c.deleted_at.clone(),
+        content_text: c.content_text.clone(),
+        content_key: c.content_key.clone(),
+        content_hash: c.content_hash.clone(),
+        size: c.size_bytes.clone(),
+        mime: c.mime_type.clone(),
+        integrity: c.integrity_status.clone(),
+        ownership: c.content_ownership.clone(),
     }
 }
 
@@ -465,7 +522,7 @@ async fn verify_postgres_name_integrity_constraint(
 }
 
 // bound 臂的 provision（fixture DDL + 角色 + claim）与既有两臂同处，拆开会割裂
-// 「同一 open_db 三种拓扑」的可视性。
+// 「同一 open_db 四种拓扑」的可视性。
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle> {
     sqlx::any::install_default_drivers();
@@ -493,87 +550,23 @@ pub(crate) async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle
                 .context("connect SQLite adapter")?;
             Ok(DbHandle {
                 adapter: Arc::new(adapter),
+                admin_url: url.clone(),
                 url,
                 schema: "holtfs".to_string(),
                 layout: holtfs_core::DbLayout::default(),
             })
         }
         DbKind::PostgresBound => {
-            let managed_schema = format!("holtfs_bound_{}", Uuid::new_v4().simple());
             let host_schema = format!("host_bound_{}", Uuid::new_v4().simple());
-            let role = format!("holtfs_bound_{}", Uuid::new_v4().simple());
-            let mut connection = sqlx::any::AnyConnectOptions::from_str(postgres_url)
-                .context("parse PostgreSQL bound contract URL")?
-                .connect()
-                .await
-                .context("connect PostgreSQL bound contract database")?;
-            // managed schema（协调表 + control）由迁移承载；bound fixture 由 descriptor 发射。
-            holtfs_schema::migrate(
-                &mut connection,
-                holtfs_core::Dialect::Postgres,
-                &managed_schema,
-            )
-            .await
-            .context("migrate PostgreSQL bound managed schema")?;
-            let drifts = holtfs_schema::verify(
-                &mut connection,
-                holtfs_core::Dialect::Postgres,
-                &managed_schema,
-            )
-            .await
-            .context("verify PostgreSQL bound managed schema")?;
-            ensure!(
-                drifts.is_empty(),
-                "PostgreSQL bound schema drift: {drifts:?}"
-            );
             let fixture = holtfs_schema::fixture::emit_file_graph_fixture(&host_schema)
                 .context("emit bound file_graph fixture")?;
-            for statement in &fixture.ddl {
-                connection
-                    .execute(statement.as_str())
-                    .await
-                    .with_context(|| format!("execute bound fixture DDL: {statement}"))?;
-            }
-            // 最小授权角色：恰为 descriptor manifest（F5 的运行时证明）。
-            for statement in [
-                format!("CREATE ROLE {role} LOGIN PASSWORD 'holtfs-bound'"),
-                format!("GRANT USAGE ON SCHEMA {managed_schema} TO {role}"),
-                format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {role}"),
-                format!("GRANT USAGE ON SCHEMA {host_schema} TO {role}"),
-            ] {
-                connection.execute(statement.as_str()).await?;
-            }
-            for statement in fixture.grant_sql(&role) {
-                connection.execute(statement.as_str()).await?;
-            }
-            let validated = fixture.layout.validate(holtfs_core::Dialect::Postgres)?;
-            holtfs_schema::bound::claim_layout_fingerprint(
-                &mut connection,
-                holtfs_core::Dialect::Postgres,
-                &managed_schema,
-                &validated,
-            )
-            .await
-            .context("claim bound layout fingerprint")?;
-            let limited_url = postgres_url.replacen(
-                "postgres://postgres:postgres@",
-                &format!("postgres://{role}:holtfs-bound@"),
-                1,
-            );
-            let adapter = PostgresAdapter::connect_with_layout(
-                &limited_url,
-                &managed_schema,
-                std::num::NonZeroU32::new(10).unwrap_or(std::num::NonZeroU32::MIN),
-                &fixture.layout,
-            )
-            .await
-            .context("connect PostgreSQL bound adapter")?;
-            Ok(DbHandle {
-                adapter: Arc::new(adapter),
-                url: limited_url,
-                schema: managed_schema,
-                layout: fixture.layout,
-            })
+            open_bound_db(postgres_url, &fixture).await
+        }
+        DbKind::PostgresBoundCurrentOnly => {
+            let host_schema = format!("host_bound_co_{}", Uuid::new_v4().simple());
+            let fixture = holtfs_schema::fixture::emit_current_only_fixture(&host_schema)
+                .context("emit bound current_only fixture")?;
+            open_bound_db(postgres_url, &fixture).await
         }
         DbKind::Postgres => {
             let schema = format!("holtfs_contract_{}", Uuid::new_v4().simple());
@@ -595,12 +588,92 @@ pub(crate) async fn open_db(kind: DbKind, postgres_url: &str) -> Result<DbHandle
                 .context("connect PostgreSQL adapter")?;
             Ok(DbHandle {
                 adapter: Arc::new(adapter),
+                admin_url: postgres_url.to_string(),
                 url: postgres_url.to_string(),
                 schema,
                 layout: holtfs_core::DbLayout::default(),
             })
         }
     }
+}
+
+/// 两个 bound 臂共享的 provision：managed 协调表迁移 + fixture DDL + 最小授权角色
+///（恰为 descriptor manifest，F5 的运行时证明）+ fingerprint claim + 受限角色连接。
+async fn open_bound_db(
+    postgres_url: &str,
+    fixture: &holtfs_schema::fixture::BoundFixture,
+) -> Result<DbHandle> {
+    let managed_schema = format!("holtfs_bound_{}", Uuid::new_v4().simple());
+    let role = format!("holtfs_bound_{}", Uuid::new_v4().simple());
+    let mut connection = sqlx::any::AnyConnectOptions::from_str(postgres_url)
+        .context("parse PostgreSQL bound contract URL")?
+        .connect()
+        .await
+        .context("connect PostgreSQL bound contract database")?;
+    holtfs_schema::migrate(
+        &mut connection,
+        holtfs_core::Dialect::Postgres,
+        &managed_schema,
+    )
+    .await
+    .context("migrate PostgreSQL bound managed schema")?;
+    let drifts = holtfs_schema::verify(
+        &mut connection,
+        holtfs_core::Dialect::Postgres,
+        &managed_schema,
+    )
+    .await
+    .context("verify PostgreSQL bound managed schema")?;
+    ensure!(
+        drifts.is_empty(),
+        "PostgreSQL bound schema drift: {drifts:?}"
+    );
+    for statement in &fixture.ddl {
+        connection
+            .execute(statement.as_str())
+            .await
+            .with_context(|| format!("execute bound fixture DDL: {statement}"))?;
+    }
+    for statement in [
+        format!("CREATE ROLE {role} LOGIN PASSWORD 'holtfs-bound'"),
+        format!("GRANT USAGE ON SCHEMA {managed_schema} TO {role}"),
+        format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {role}"),
+        format!("GRANT USAGE ON SCHEMA {} TO {role}", fixture.host_schema),
+    ] {
+        connection.execute(statement.as_str()).await?;
+    }
+    for statement in fixture.grant_sql(&role) {
+        connection.execute(statement.as_str()).await?;
+    }
+    let validated = fixture.layout.validate(holtfs_core::Dialect::Postgres)?;
+    holtfs_schema::bound::claim_layout_fingerprint(
+        &mut connection,
+        holtfs_core::Dialect::Postgres,
+        &managed_schema,
+        &validated,
+    )
+    .await
+    .context("claim bound layout fingerprint")?;
+    let limited_url = postgres_url.replacen(
+        "postgres://postgres:postgres@",
+        &format!("postgres://{role}:holtfs-bound@"),
+        1,
+    );
+    let adapter = PostgresAdapter::connect_with_layout(
+        &limited_url,
+        &managed_schema,
+        std::num::NonZeroU32::new(10).unwrap_or(std::num::NonZeroU32::MIN),
+        &fixture.layout,
+    )
+    .await
+    .context("connect PostgreSQL bound adapter")?;
+    Ok(DbHandle {
+        adapter: Arc::new(adapter),
+        url: limited_url,
+        admin_url: postgres_url.to_string(),
+        schema: managed_schema,
+        layout: fixture.layout.clone(),
+    })
 }
 
 pub(crate) fn open_storage(

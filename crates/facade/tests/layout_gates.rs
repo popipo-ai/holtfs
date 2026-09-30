@@ -51,10 +51,25 @@ async fn connect(url: &str) -> Result<AnyConnection> {
 
 /// 建一套干净 gate case：managed schema（v4 迁移）+ bound fixture + 最小授权角色 + claim。
 async fn provision_case(super_conn: &mut AnyConnection) -> Result<GateCase> {
-    let managed_schema = unique("holtfs_gates");
     let host_schema = unique("host_gates");
-    holtfs_schema::migrate(super_conn, Dialect::Postgres, &managed_schema).await?;
     let fixture = holtfs_schema::fixture::emit_file_graph_fixture(&host_schema)?;
+    provision_with_fixture(super_conn, fixture).await
+}
+
+/// current_only 档位的 gate case：renamed 单表 + 收窄 manifest + v2 claim（0022 Phase 5）。
+async fn provision_current_only_case(super_conn: &mut AnyConnection) -> Result<GateCase> {
+    let host_schema = unique("host_gates_co");
+    let fixture = holtfs_schema::fixture::emit_current_only_fixture(&host_schema)?;
+    provision_with_fixture(super_conn, fixture).await
+}
+
+/// 两档共用的 provision：fixture DDL + 角色授权（恰为 manifest）+ fingerprint claim。
+async fn provision_with_fixture(
+    super_conn: &mut AnyConnection,
+    fixture: holtfs_schema::fixture::BoundFixture,
+) -> Result<GateCase> {
+    let managed_schema = unique("holtfs_gates");
+    holtfs_schema::migrate(super_conn, Dialect::Postgres, &managed_schema).await?;
     for statement in &fixture.ddl {
         super_conn
             .execute(statement.as_str())
@@ -65,7 +80,10 @@ async fn provision_case(super_conn: &mut AnyConnection) -> Result<GateCase> {
     for statement in [
         format!("GRANT USAGE ON SCHEMA {managed_schema} TO {LIMITED_ROLE}"),
         format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {LIMITED_ROLE}"),
-        format!("GRANT USAGE ON SCHEMA {host_schema} TO {LIMITED_ROLE}"),
+        format!(
+            "GRANT USAGE ON SCHEMA {} TO {LIMITED_ROLE}",
+            fixture.host_schema
+        ),
     ] {
         super_conn.execute(statement.as_str()).await?;
     }
@@ -436,5 +454,346 @@ async fn layout_gates_accept_and_reject() -> Result<()> {
         "fingerprint mismatch",
     )?;
 
+    Ok(())
+}
+// ---------- current_only 档（0022 Phase 5 / schema/0005） ----------
+
+#[tokio::test]
+#[ignore = "requires Docker; run `make test-contract`"]
+// current_only 正例 + 门禁负例的顺序验收（同 full 档的同文件论证）。
+#[allow(clippy::too_many_lines)]
+async fn current_only_layout_gates_accept_and_reject() -> Result<()> {
+    let container = Postgres::default()
+        .with_tag("17.6-alpine")
+        .start()
+        .await
+        .context("start PostgreSQL container")?;
+    let super_url = provision(&container).await?;
+    let mut super_conn = connect(&super_url).await?;
+    super_conn
+        .execute(format!("CREATE ROLE {LIMITED_ROLE} LOGIN PASSWORD '{LIMITED_PASSWORD}'").as_str())
+        .await?;
+
+    // ---- 负例（配置校验期，先于任何门禁）：current_only 携带 revisions 绑定 ----
+    // serde 路径：完整三表绑定 + current_only 档位 → 解析期带字段路径拒绝。
+    let full_layout = holtfs_schema::fixture::fixture_layout("host_gates_mixed");
+    let mut mixed_json: serde_json::Value = serde_json::from_str(
+        &serde_json::to_string(&full_layout).context("serialize the full fixture layout")?,
+    )
+    .context("parse the full fixture layout")?;
+    let root = mixed_json.as_object_mut().context("layout root object")?;
+    root.insert(
+        "revision_chain".to_string(),
+        serde_json::json!("current_only"),
+    );
+    root.insert("contract_version".to_string(), serde_json::json!(2));
+    let error = serde_json::from_value::<holtfs::DbLayout>(mixed_json)
+        .expect_err("revision bindings under current_only must fail deserialization");
+    ensure!(
+        error
+            .to_string()
+            .contains("database.layout.file_graph.revisions"),
+        "deserialization error must carry the field path: {error}"
+    );
+    // builder 路径：validate 期 layout_invalid。
+    let full_binding = full_layout
+        .file_graph
+        .context("full fixture carries a binding")?;
+    let mismatched = holtfs::DbLayout::builder()
+        .mode(holtfs::LayoutMode::Bound)
+        .contract_version(2)
+        .revision_chain(holtfs::RevisionChain::CurrentOnly)
+        .file_graph(full_binding)
+        .build();
+    let error = mismatched
+        .validate(Dialect::Postgres)
+        .expect_err("current_only with revision bindings must fail validation");
+    ensure!(
+        error.code == ErrorCode::LayoutInvalid
+            && error.constraint.as_deref() == Some("database.layout.file_graph"),
+        "revision bindings under current_only returned {error:?}"
+    );
+
+    // ---- 正例：收窄 fixture + 收窄 manifest + v2 claim → open 成功，档位如实上报 ----
+    let case = provision_current_only_case(&mut super_conn).await?;
+    let fs = match open_case(&super_url, &case).await {
+        Ok(fs) => fs,
+        Err(error) => anyhow::bail!("current_only happy path: open failed: {error:?}"),
+    };
+    ensure!(
+        fs.capabilities().revision_chain == holtfs::RevisionChain::CurrentOnly,
+        "current_only open must report the current_only profile"
+    );
+    fs.mkdir(&holtfs::WorkspacePath::new("/docs")?, true)
+        .await?;
+    let written = fs
+        .write(
+            &holtfs::WorkspacePath::new("/docs/a.md")?,
+            b"hello current_only".as_slice().into(),
+            holtfs::WriteOpts::new(),
+        )
+        .await?;
+    ensure!(
+        written.current_revision_id.is_none(),
+        "current_only write must not carry a revision id"
+    );
+    let content = fs.read(&holtfs::WorkspacePath::new("/docs/a.md")?).await?;
+    ensure!(content.data.as_ref() == b"hello current_only");
+
+    // ---- 负例：缺内容列（catalog 列形状不降级） ----
+    let case = provision_current_only_case(&mut super_conn).await?;
+    super_conn
+        .execute(
+            format!(
+                "ALTER TABLE {}.workspace_files DROP COLUMN content_hash",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    expect_violation(
+        "missing content column",
+        open_case(&super_url, &case).await,
+        "content_hash",
+    )?;
+
+    // ---- 负例：缺条件内容 CHECK（schema/0005 §2 的形状必须被门禁核对） ----
+    let case = provision_current_only_case(&mut super_conn).await?;
+    super_conn
+        .execute(
+            format!(
+                "ALTER TABLE {}.workspace_files DROP CONSTRAINT workspace_files_content_shape",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    expect_violation(
+        "missing conditional content CHECK",
+        open_case(&super_url, &case).await,
+        "content_hash IS NOT NULL",
+    )?;
+
+    // ---- 负例：缺 current 指针恒 NULL CHECK ----
+    let case = provision_current_only_case(&mut super_conn).await?;
+    super_conn
+        .execute(
+            format!(
+                "ALTER TABLE {}.workspace_files DROP CONSTRAINT \
+                 workspace_files_no_current_revision",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    expect_violation(
+        "missing current-pointer CHECK",
+        open_case(&super_url, &case).await,
+        "current_version_id",
+    )?;
+
+    // ---- 负例：缺 parent 自引用 FK ----
+    let case = provision_current_only_case(&mut super_conn).await?;
+    super_conn
+        .execute(
+            format!(
+                "ALTER TABLE {}.workspace_files DROP CONSTRAINT \
+                 workspace_files_parent_file_id_fkey",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    expect_violation(
+        "missing parent FK",
+        open_case(&super_url, &case).await,
+        "parent_file_id",
+    )?;
+
+    // ---- 负例：缺 sibling 唯一索引 ----
+    let case = provision_current_only_case(&mut super_conn).await?;
+    super_conn
+        .execute(
+            format!(
+                "DROP INDEX {}.workspace_files_uniq_idx",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    expect_violation(
+        "missing sibling unique index",
+        open_case(&super_url, &case).await,
+        "sibling-uniqueness",
+    )?;
+
+    // ---- 负例：越权（未映射列授权；ADR-0011 越权规则无档位豁免） ----
+    let case = provision_current_only_case(&mut super_conn).await?;
+    super_conn
+        .execute(
+            format!(
+                "GRANT SELECT (asset_name) ON {}.workspace_files TO {LIMITED_ROLE}",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    expect_violation(
+        "unmapped column grant",
+        open_case(&super_url, &case).await,
+        "asset_name",
+    )?;
+
+    // ---- 负例：表级授权（无档位豁免） ----
+    let case = provision_current_only_case(&mut super_conn).await?;
+    super_conn
+        .execute(
+            format!(
+                "GRANT SELECT ON {}.workspace_files TO {LIMITED_ROLE}",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    expect_violation(
+        "table grant",
+        open_case(&super_url, &case).await,
+        "table-level",
+    )?;
+
+    // ---- 负例：少授一列 manifest 必需权限（D-006：收窄 manifest 的缺口检测） ----
+    let case = provision_current_only_case(&mut super_conn).await?;
+    super_conn
+        .execute(
+            format!(
+                "REVOKE UPDATE (content_hash) ON {}.workspace_files FROM {LIMITED_ROLE}",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    expect_violation(
+        "missing manifest privilege",
+        open_case(&super_url, &case).await,
+        "content_hash",
+    )?;
+
+    // ---- 负例：fingerprint 未 claim（current_only 同规） ----
+    let case = provision_current_only_case(&mut super_conn).await?;
+    super_conn
+        .execute(
+            format!(
+                "DELETE FROM {}.control WHERE key = '{}'",
+                case.managed_schema,
+                holtfs_schema::bound::LAYOUT_FINGERPRINT_KEY
+            )
+            .as_str(),
+        )
+        .await?;
+    expect_violation(
+        "fingerprint missing",
+        open_case(&super_url, &case).await,
+        "not claimed",
+    )?;
+
+    // ---- 负例：fingerprint 交叉 mismatch（两个方向；v1/v2 无兼容后门） ----
+    let case = provision_current_only_case(&mut super_conn).await?;
+    let full_same_host = holtfs_schema::fixture::fixture_layout(&case.fixture.host_schema);
+    let crossed = GateCase {
+        managed_schema: case.managed_schema.clone(),
+        layout: full_same_host,
+        fixture: case.fixture.clone(),
+    };
+    expect_violation(
+        "v1 config against a v2 claim",
+        open_case(&super_url, &crossed).await,
+        "fingerprint mismatch",
+    )?;
+    let case = provision_case(&mut super_conn).await?;
+    let current_only_same_host =
+        holtfs_schema::fixture::current_only_fixture_layout(&case.fixture.host_schema);
+    let crossed = GateCase {
+        managed_schema: case.managed_schema.clone(),
+        layout: current_only_same_host,
+        fixture: case.fixture.clone(),
+    };
+    expect_violation(
+        "v2 config against a v1 claim",
+        open_case(&super_url, &crossed).await,
+        "fingerprint mismatch",
+    )?;
+
+    Ok(())
+}
+
+/// R4（schema/0005 §5）：升级前的 full/version 1 固定 claim——手工写入的旧形状
+/// 控制行（golden fingerprint，不含 `revision_chain` 键）必须被新 runtime 直接
+/// open，不要求 re-claim。golden 值是 `fixture_layout("host_r4_legacy")` 的 canonical
+/// sha256（0022 之前的算法字节；`layout.rs` 的 golden 测试钉死同一算法）。
+#[tokio::test]
+#[ignore = "requires Docker; run `make test-contract`"]
+async fn legacy_full_v1_claim_opens_directly() -> Result<()> {
+    const GOLDEN_FULL_V1_FINGERPRINT: &str =
+        "613f2ce3560e5679bf98c01a6520fdeb0eb026e1f0206cf9a01def55072bfbfb";
+    let container = Postgres::default()
+        .with_tag("17.6-alpine")
+        .start()
+        .await
+        .context("start PostgreSQL container")?;
+    let super_url = provision(&container).await?;
+    let mut super_conn = connect(&super_url).await?;
+    super_conn
+        .execute(format!("CREATE ROLE {LIMITED_ROLE} LOGIN PASSWORD '{LIMITED_PASSWORD}'").as_str())
+        .await?;
+
+    let managed_schema = unique("holtfs_r4");
+    let host_schema = "host_r4_legacy";
+    holtfs_schema::migrate(&mut super_conn, Dialect::Postgres, &managed_schema).await?;
+    let fixture = holtfs_schema::fixture::emit_file_graph_fixture(host_schema)?;
+    for statement in &fixture.ddl {
+        super_conn.execute(statement.as_str()).await?;
+    }
+    for statement in [
+        format!("GRANT USAGE ON SCHEMA {managed_schema} TO {LIMITED_ROLE}"),
+        format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {LIMITED_ROLE}"),
+        format!("GRANT USAGE ON SCHEMA {host_schema} TO {LIMITED_ROLE}"),
+    ] {
+        super_conn.execute(statement.as_str()).await?;
+    }
+    for statement in fixture.grant_sql(LIMITED_ROLE) {
+        super_conn.execute(statement.as_str()).await?;
+    }
+    let validated = fixture.layout.validate(Dialect::Postgres)?;
+    // canonical 字节钉死：运行时重算的 fingerprint 必须等于 golden 字面量。
+    ensure!(
+        validated.fingerprint() == GOLDEN_FULL_V1_FINGERPRINT,
+        "full v1 fingerprint drifted from the pre-0022 golden value"
+    );
+    // 旧 runtime 的 claim 形状：手工控制行（不经新 runtime 的 claim 路径）。
+    sqlx::query(&format!(
+        "INSERT INTO {managed_schema}.control (key, value, updated_at) VALUES ($1, $2::jsonb, \
+         now())"
+    ))
+    .bind(holtfs_schema::bound::LAYOUT_FINGERPRINT_KEY)
+    .bind(format!(
+        "{{\"sha256\":\"{GOLDEN_FULL_V1_FINGERPRINT}\",\"layout_contract_version\":1}}"
+    ))
+    .execute(&mut super_conn)
+    .await?;
+    let case = GateCase {
+        managed_schema,
+        layout: fixture.layout.clone(),
+        fixture,
+    };
+    let fs = match open_case(&super_url, &case).await {
+        Ok(fs) => fs,
+        Err(error) => anyhow::bail!("legacy v1 claim must open directly: {error:?}"),
+    };
+    ensure!(
+        fs.capabilities().revision_chain == holtfs::RevisionChain::Full,
+        "a legacy v1 claim must open as the full profile"
+    );
+    fs.mkdir(&holtfs::WorkspacePath::new("/legacy")?, true)
+        .await?;
     Ok(())
 }
