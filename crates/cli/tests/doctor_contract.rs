@@ -830,17 +830,27 @@ async fn doctor_reports_current_only_layout_privileges() -> Result<()> {
         .await
         .context("connect doctor PostgreSQL")?;
 
-    // ---- 基线：收窄 manifest 的最小授权角色下，Phase 5 的三门检查全 PASS ----
-    //（约束定义核对/存量扫描/写探测的 current_only 分支在 0022 Phase 6 落地，
-    // 本相只钉 fingerprint/catalog/privileges）。
+    // ---- 基线：收窄 manifest 的最小授权角色下，六项 layout_* 检查全 PASS ----
+    //（0022 Phase 6：约束定义核对/存量行扫描/写探测的 current_only 分支已落地）。
     let case = provision_current_only_doctor_case(&mut connection).await?;
     let report = doctor::diagnose(&current_only_doctor_config(&database_url, &case)).await;
-    for name in ["layout_fingerprint", "layout_catalog", "layout_privileges"] {
+    for name in [
+        "layout_fingerprint",
+        "layout_catalog",
+        "layout_privileges",
+        "layout_constraints",
+        "layout_data_invariants",
+        "layout_write_probes",
+    ] {
         ensure!(
             check_status(&report, name) == Some(holtfs_cli::doctor::CheckStatus::Pass),
             "current_only baseline: {name} must pass, got: {report:?}"
         );
     }
+    ensure!(
+        report.healthy(),
+        "current_only baseline: report must be healthy: {report:?}"
+    );
 
     // ---- D-006：多授一个未映射列 → layout_privileges FAIL 且 provenance 定位该列 ----
     let case = provision_current_only_doctor_case(&mut connection).await?;
@@ -862,6 +872,172 @@ async fn doctor_reports_current_only_layout_privileges() -> Result<()> {
     ensure!(
         message.contains("asset_name") && message.contains("current grants:"),
         "privilege failure must carry provenance locating the unmapped column: {message}"
+    );
+
+    Ok(())
+}
+
+/// current_only 的约束/不变量/写探测负例（0022 Phase 6）：每门一个 sabotage——
+/// 缺条件 CHECK 与缺 sibling 索引 → layout_constraints FAIL；注入 sibling
+/// collision / 目录携内容 / file 缺必填 / current 指针非空 → layout_data_invariants
+/// FAIL（报计数与样例 id，不回显内容）；契约外 CHECK 拦截合法写入 →
+/// layout_write_probes FAIL 而 catalog 仍 PASS（F6：catalog 看不见的机制）。
+#[tokio::test]
+#[ignore = "requires Docker; run `make test-contract`"]
+#[allow(clippy::too_many_lines)]
+async fn doctor_current_only_constraint_invariant_and_probe_negatives() -> Result<()> {
+    use sqlx::Connection as _;
+
+    let container = Postgres::default()
+        .with_tag("17.6-alpine")
+        .start()
+        .await
+        .context("start PostgreSQL container")?;
+    let host_port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .context("host port for doctor PostgreSQL")?;
+    let database_url = format!("postgres://postgres:postgres@127.0.0.1:{host_port}/postgres");
+    sqlx::any::install_default_drivers();
+    let mut connection = sqlx::AnyConnection::connect(&database_url)
+        .await
+        .context("connect doctor PostgreSQL")?;
+
+    // ---- sabotage：缺条件内容 CHECK + 缺空指针 CHECK → layout_constraints FAIL ----
+    let case = provision_current_only_doctor_case(&mut connection).await?;
+    for constraint in [
+        "workspace_files_content_shape",
+        "workspace_files_no_current_revision",
+    ] {
+        connection
+            .execute(
+                format!(
+                    "ALTER TABLE {}.workspace_files DROP CONSTRAINT {constraint}",
+                    case.fixture.host_schema
+                )
+                .as_str(),
+            )
+            .await?;
+    }
+    let report = doctor::diagnose(&current_only_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_constraints") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "dropped conditional CHECKs must fail layout_constraints: {report:?}"
+    );
+    let message = check_message(&report, "layout_constraints");
+    ensure!(
+        message.contains("missing token(s)") && message.contains("content_hash IS NOT NULL"),
+        "layout_constraints must name the missing definition tokens: {message}"
+    );
+
+    // 同一 case 继续注入坏行（CHECK 已删，注入才可行）：
+    // 目录携内容、file 缺 content_hash、目录 current 指针非空。
+    let workspace = Uuid::new_v4();
+    for statement in [
+        format!(
+            "INSERT INTO {}.workspace_files (id, workspace_id, basename, node_kind, content_hash, \
+             size, mime, integrity_status, content_ownership) VALUES (gen_random_uuid(), \
+             '{workspace}', 'dir-with-content', 'directory', '{}', 2, 'text/plain', 'verified', \
+             'managed')",
+            case.fixture.host_schema,
+            "c".repeat(64),
+        ),
+        format!(
+            "INSERT INTO {}.workspace_files (id, workspace_id, basename, node_kind, content, \
+             size, mime, integrity_status, content_ownership) VALUES (gen_random_uuid(), \
+             '{workspace}', 'missing-hash.txt', 'file', 'x', 1, 'text/plain', 'verified', \
+             'managed')",
+            case.fixture.host_schema,
+        ),
+        format!(
+            "INSERT INTO {}.workspace_files (id, workspace_id, basename, node_kind, \
+             current_version_id) VALUES (gen_random_uuid(), '{workspace}', 'pointed', \
+             'directory', gen_random_uuid())",
+            case.fixture.host_schema,
+        ),
+    ] {
+        connection.execute(statement.as_str()).await?;
+    }
+    let report = doctor::diagnose(&current_only_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_data_invariants")
+            == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "injected shape violations must fail layout_data_invariants: {report:?}"
+    );
+    let message = check_message(&report, "layout_data_invariants");
+    for label in [
+        "directory_with_content",
+        "file_shape_violation",
+        "non_null_current_pointer",
+    ] {
+        ensure!(
+            message.contains(label),
+            "invariants report must name {label}: {message}"
+        );
+    }
+
+    // ---- sabotage：缺 sibling 唯一索引 → layout_constraints FAIL；随后注入 sibling
+    // collision → layout_data_invariants FAIL（同 full 档的注入模式） ----
+    let case = provision_current_only_doctor_case(&mut connection).await?;
+    connection
+        .execute(
+            format!(
+                "DROP INDEX {}.workspace_files_uniq_idx",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    let report = doctor::diagnose(&current_only_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_constraints") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "dropped unique index must fail layout_constraints: {report:?}"
+    );
+    let collision_workspace = Uuid::new_v4();
+    for _ in 0..2 {
+        connection
+            .execute(
+                format!(
+                    "INSERT INTO {}.workspace_files (id, workspace_id, basename, node_kind) \
+                     VALUES (gen_random_uuid(), '{collision_workspace}', 'dup-dir', 'directory')",
+                    case.fixture.host_schema
+                )
+                .as_str(),
+            )
+            .await?;
+    }
+    let report = doctor::diagnose(&current_only_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_data_invariants")
+            == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "injected collision must fail layout_data_invariants: {report:?}"
+    );
+    ensure!(
+        check_message(&report, "layout_data_invariants").contains("sibling_collision"),
+        "invariants report must name the sibling collision: {report:?}"
+    );
+
+    // ---- sabotage：契约外 CHECK 拒绝探测写入 → layout_write_probes FAIL，
+    // catalog 仍 PASS（额外 CHECK 在 allowlist 内；write probes 正是为它存在的） ----
+    let case = provision_current_only_doctor_case(&mut connection).await?;
+    connection
+        .execute(
+            format!(
+                "ALTER TABLE {}.workspace_files ADD CONSTRAINT no_probe_names CHECK (basename <> \
+                 'probe.md')",
+                case.fixture.host_schema
+            )
+            .as_str(),
+        )
+        .await?;
+    let report = doctor::diagnose(&current_only_doctor_config(&database_url, &case)).await;
+    ensure!(
+        check_status(&report, "layout_write_probes") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "hostile CHECK must fail layout_write_probes: {report:?}"
+    );
+    ensure!(
+        check_status(&report, "layout_catalog") == Some(holtfs_cli::doctor::CheckStatus::Pass),
+        "catalog must still pass with an allowlisted extra CHECK: {report:?}"
     );
 
     Ok(())

@@ -9,8 +9,8 @@ use std::{
 use bytes::Bytes;
 use holtfs::{
     Actor, DbAdapter as _, Dialect, ErrorCode, FsConfig, FsError, StorageAdapter,
-    ValidatedFileGraph, ValidatedFullFileGraph, ValidatedLayout, database_dialect, open,
-    quote_pg_ident,
+    ValidatedCurrentOnlyFileGraph, ValidatedFileGraph, ValidatedFullFileGraph, ValidatedLayout,
+    database_dialect, open, quote_pg_ident,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -516,26 +516,24 @@ async fn check_bound_layout(
         }
     }
 
-    // 4–6（约束定义核对 / 存量行不变量 / 写探测）的 current_only 分支在 0022 Phase 6
-    // 落地；本构建对该档位 fail-closed——上面的 catalog/privilege 门禁已先行拒绝。
-    let Some(full) = layout.file_graph().and_then(ValidatedFileGraph::as_full) else {
-        checks.push(DoctorCheck {
-            name: "layout_constraints",
-            status: CheckStatus::Fail,
-            message: "current_only bound layout: constraint, invariant, and write-probe checks \
-                      are not implemented by this build"
-                .to_string(),
-        });
-        return;
-    };
+    // 4–5. 约束按定义核对 + 存量行不变量，按档位分形（0022 Phase 6 / schema/0005 §2）：
+    // current_only 收窄为 nodes 单表——revision 链扫描不适用（无表可查），替换为
+    // 目录/文件内容形状与空 current 指针的行级扫描。
+    match layout.file_graph() {
+        Some(ValidatedFileGraph::Full(full)) => {
+            // 4. 约束按定义核对（PK/sibling 唯一/单元内 FK/契约 CHECK；不按名字）。
+            check_layout_constraints(connection, full, checks).await;
+            // 5. 存量行不变量（只读扫描，报告计数与样例 id，不回显内容）。
+            check_layout_data_invariants(connection, full, checks).await;
+        }
+        Some(ValidatedFileGraph::CurrentOnly(current)) => {
+            check_current_only_layout_constraints(connection, current, checks).await;
+            check_current_only_data_invariants(connection, current, checks).await;
+        }
+        None => {}
+    }
 
-    // 4. 约束按定义核对（PK/sibling 唯一/单元内 FK/契约 CHECK；不按名字）。
-    check_layout_constraints(connection, full, checks).await;
-
-    // 5. 存量行不变量（只读扫描，报告计数与样例 id，不回显内容）。
-    check_layout_data_invariants(connection, full, checks).await;
-
-    // 6. 事务内 representative write probes（结尾 ROLLBACK）。
+    // 6. 事务内 representative write probes（结尾 ROLLBACK；两档共用编排）。
     check_layout_write_probes(config, checks).await;
 
     // 7. 物理 content 列的 trgm 加速（仅性能提示）。
@@ -616,25 +614,18 @@ async fn check_layout_constraints(
 
     // ---- sibling 唯一索引：列集 (workspace_id, parent, name) + 软删除谓词 + NULLS NOT DISTINCT
     // ----
-    let uniq_sql =
-        "SELECT indexdef::text AS def FROM pg_indexes WHERE schemaname = $1 AND tablename = $2";
-    let uniq_found = sqlx::query(uniq_sql)
-        .bind(graph.nodes().schema())
-        .bind(graph.nodes().table())
-        .fetch_all(&mut *connection)
-        .await
-        .is_ok_and(|rows| {
-            rows.iter().any(|row| {
-                let def: String = row.try_get("def").unwrap_or_default();
-                def.contains("UNIQUE INDEX")
-                    && def.contains(&graph.nodes().columns().workspace_id)
-                    && def.contains(&graph.nodes().columns().parent_id)
-                    && def.contains(&graph.nodes().columns().name)
-                    && def.contains("NULLS NOT DISTINCT")
-                    && def.contains(&graph.nodes().columns().deleted_at)
-            })
-        });
-    if !uniq_found {
+    let nodes_cols = graph.nodes().columns();
+    if !sibling_unique_index_present(
+        connection,
+        graph.nodes().schema(),
+        graph.nodes().table(),
+        &nodes_cols.workspace_id,
+        &nodes_cols.parent_id,
+        &nodes_cols.name,
+        &nodes_cols.deleted_at,
+    )
+    .await
+    {
         problems.push(format!(
             "{}: no unique index on (workspace_id, parent, name) with the soft-delete predicate",
             graph.nodes().table()
@@ -679,7 +670,7 @@ async fn check_layout_constraints(
     }
 
     // ---- 契约 CHECK 按定义 token（pg_get_constraintdef） ----
-    for (table, tokens) in contract_check_tokens(graph) {
+    for (table, tokens) in contract_check_tokens(&ValidatedFileGraph::Full(graph.clone())) {
         let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
         match check_tokens_present(connection, &table, &tokens).await {
             Ok(missing) if !missing.is_empty() => {
@@ -708,42 +699,133 @@ async fn check_layout_constraints(
     }
 }
 
-/// 契约 CHECK 的期望 token，按 `(qualified table, tokens)` 给出。
+/// current_only 的约束按定义核对（0022 Phase 6 / schema/0005 §2）：单表——PK 恰为
+/// 逻辑 id、sibling 唯一索引、parent 自引用 FK、条件内容 CHECK + name/kind CHECK +
+/// 空 current 指针的 token 集。revision 系 FK/CHECK 在本档位不存在、不要求。
+async fn check_current_only_layout_constraints(
+    connection: &mut sqlx::AnyConnection,
+    graph: &ValidatedCurrentOnlyFileGraph,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let nodes = graph.nodes().qualified_ref();
+    let c = graph.nodes().columns();
+    let mut problems: Vec<String> = Vec::new();
+
+    // PK：恰覆盖逻辑 id 列。
+    match pk_covers(connection, &nodes, &c.id).await {
+        Ok(true) => {}
+        Ok(false) => problems.push(format!(
+            "{nodes}: no primary key on logical id column {}",
+            c.id
+        )),
+        Err(_) => problems.push(format!("{nodes}: primary key probe failed")),
+    }
+
+    // sibling 唯一索引（与 full 同一探测）。
+    if !sibling_unique_index_present(
+        connection,
+        graph.nodes().schema(),
+        graph.nodes().table(),
+        &c.workspace_id,
+        &c.parent_id,
+        &c.name,
+        &c.deleted_at,
+    )
+    .await
+    {
+        problems.push(format!(
+            "{}: no unique index on (workspace_id, parent, name) with the soft-delete predicate",
+            graph.nodes().table()
+        ));
+    }
+
+    // parent 自引用 FK（列对核对；revision 系 FK 不适用）。
+    match fk_exists(connection, &nodes, &c.parent_id, &nodes, &c.id).await {
+        Ok(true) => {}
+        Ok(false) => problems.push(format!(
+            "{nodes}: missing foreign key {} -> {nodes}({})",
+            c.parent_id, c.id
+        )),
+        Err(_) => problems.push(format!("{nodes}: foreign key probe failed")),
+    }
+
+    // 条件内容 CHECK + name/kind CHECK + 空 current 指针（与 open 门禁同源 token）。
+    let tokens = holtfs_schema::bound::current_only_check_tokens(c);
+    let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    match check_tokens_present(connection, &nodes, &tokens).await {
+        Ok(missing) if !missing.is_empty() => {
+            problems.push(format!(
+                "{nodes}: contract CHECK definitions missing token(s): {}",
+                missing.join(", ")
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => problems.push(format!("{nodes}: CHECK probe failed")),
+    }
+
+    if problems.is_empty() {
+        checks.push(pass(
+            "layout_constraints",
+            "primary key, sibling uniqueness, parent foreign key, and the conditional content \
+             CHECKs all hold by definition",
+        ));
+    } else {
+        checks.push(DoctorCheck {
+            name: "layout_constraints",
+            status: CheckStatus::Fail,
+            message: format!("constraint verification failed: {}", problems.join("; ")),
+        });
+    }
+}
+
+/// 契约 CHECK 的期望 token，按 `(qualified table, tokens)` 给出，按档位分形（0022
+/// Phase 6）：`full` 为三表闭包的既有 token 集；`current_only` 为 nodes 单表的条件
+/// 形状 token（与 open 门禁共用 `holtfs_schema::bound::current_only_check_tokens`）。
 ///
 /// token 全部由 layout 映射生成（与 sibling 唯一索引检查同源）：写死 fixture 的物理列名
 /// 会让任何不用 fixture 命名的 bound layout 在此误报 FAIL，与「按定义不按名」的设计相悖。
 /// `!~~` 与 `x01-` 是 PG 对 `NOT LIKE` 与控制字符类的规范化渲染，与列名无关，保持字面量。
-fn contract_check_tokens(graph: &ValidatedFullFileGraph) -> [(String, Vec<String>); 3] {
-    let nodes = graph.nodes().columns();
-    let revisions = graph.revisions().columns();
-    let metadata = graph.revision_metadata().columns();
-    [
-        (
-            graph.nodes().qualified_ref(),
+fn contract_check_tokens(graph: &ValidatedFileGraph) -> Vec<(String, Vec<String>)> {
+    match graph {
+        ValidatedFileGraph::Full(full) => {
+            let nodes = full.nodes().columns();
+            let revisions = full.revisions().columns();
+            let metadata = full.revision_metadata().columns();
             vec![
-                format!("length({})", nodes.name),
-                "!~~".to_string(),
-                nodes.kind.clone(),
-                "x01-".to_string(),
-            ],
-        ),
-        (
-            graph.revisions().qualified_ref(),
-            vec![
-                revisions.storage.clone(),
-                revisions.size_bytes.clone(),
-                revisions.status.clone(),
-                format!("{} IS NOT NULL", revisions.content_text),
-            ],
-        ),
-        (
-            graph.revision_metadata().qualified_ref(),
-            vec![
-                metadata.integrity_status.clone(),
-                metadata.content_ownership.clone(),
-            ],
-        ),
-    ]
+                (
+                    full.nodes().qualified_ref(),
+                    vec![
+                        format!("length({})", nodes.name),
+                        "!~~".to_string(),
+                        nodes.kind.clone(),
+                        "x01-".to_string(),
+                    ],
+                ),
+                (
+                    full.revisions().qualified_ref(),
+                    vec![
+                        revisions.storage.clone(),
+                        revisions.size_bytes.clone(),
+                        revisions.status.clone(),
+                        format!("{} IS NOT NULL", revisions.content_text),
+                    ],
+                ),
+                (
+                    full.revision_metadata().qualified_ref(),
+                    vec![
+                        metadata.integrity_status.clone(),
+                        metadata.content_ownership.clone(),
+                    ],
+                ),
+            ]
+        }
+        // schema/0005 §2：目录 8 内容列全 NULL、file 必填/XOR/值域枚举、current 恒
+        // NULL、name/kind CHECK——token 集与 open 门禁同源（bound.rs）。
+        ValidatedFileGraph::CurrentOnly(current) => vec![(
+            current.nodes().qualified_ref(),
+            holtfs_schema::bound::current_only_check_tokens(current.nodes().columns()),
+        )],
+    }
 }
 
 async fn pk_covers(
@@ -763,6 +845,37 @@ async fn pk_covers(
     .fetch_one(&mut *connection)
     .await?;
     Ok(found.as_deref() == Some(id_column))
+}
+
+/// sibling 唯一索引探测（两档共用）：列集 + `NULLS NOT DISTINCT` + 软删除谓词，
+/// 不按索引名。探测失败按「未找到」处理（fail-closed 的保守方向由调用方裁决）。
+async fn sibling_unique_index_present(
+    connection: &mut sqlx::AnyConnection,
+    schema: &str,
+    table: &str,
+    workspace_id: &str,
+    parent_id: &str,
+    name: &str,
+    deleted_at: &str,
+) -> bool {
+    sqlx::query(
+        "SELECT indexdef::text AS def FROM pg_indexes WHERE schemaname = $1 AND tablename = $2",
+    )
+    .bind(schema)
+    .bind(table)
+    .fetch_all(&mut *connection)
+    .await
+    .is_ok_and(|rows| {
+        rows.iter().any(|row| {
+            let def: String = row.try_get("def").unwrap_or_default();
+            def.contains("UNIQUE INDEX")
+                && def.contains(workspace_id)
+                && def.contains(parent_id)
+                && def.contains(name)
+                && def.contains("NULLS NOT DISTINCT")
+                && def.contains(deleted_at)
+        })
+    })
 }
 
 async fn fk_exists(
@@ -816,10 +929,83 @@ async fn check_tokens_present(
         .collect())
 }
 
+/// sibling collision 扫描 SQL（两档共用：current_only 的树列与 full 同形）。
+fn sibling_collision_scan(
+    nodes: &str,
+    node_id: &str,
+    workspace_id: &str,
+    parent_id: &str,
+    name: &str,
+    deleted_at: &str,
+) -> String {
+    format!(
+        "SELECT n.{node_id}::text AS id FROM {nodes} n JOIN (
+           SELECT {workspace_id}, {parent_id}, {name} FROM {nodes}
+           WHERE {deleted_at} IS NULL
+           GROUP BY {workspace_id}, {parent_id}, {name} HAVING count(*) > 1
+         ) dup ON n.{workspace_id} IS NOT DISTINCT FROM dup.{workspace_id}
+              AND n.{parent_id} IS NOT DISTINCT FROM dup.{parent_id}
+              AND n.{name} = dup.{name}
+         WHERE n.{deleted_at} IS NULL LIMIT 5"
+    )
+}
+
+/// 不变量扫描结果的统一报告（两档共用）：只报计数与样例 id，不回显内容。
+fn report_invariant_results(
+    problems: &[String],
+    scan_failed: bool,
+    pass_message: &str,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    if problems.is_empty() {
+        checks.push(pass("layout_data_invariants", pass_message));
+    } else if scan_failed {
+        checks.push(warn(
+            "layout_data_invariants",
+            &format!("some invariant scans failed: {}", problems.join("; ")),
+        ));
+    } else {
+        checks.push(DoctorCheck {
+            name: "layout_data_invariants",
+            status: CheckStatus::Fail,
+            message: format!("existing rows violate invariants: {}", problems.join("; ")),
+        });
+    }
+}
+
+/// 逐条执行不变量扫描并汇总问题（两档共用）。
+async fn run_invariant_scans(
+    connection: &mut sqlx::AnyConnection,
+    scans: &[(&str, String)],
+) -> (Vec<String>, bool) {
+    let mut problems = Vec::new();
+    let mut scan_failed = false;
+    for (label, query) in scans {
+        match sqlx::query(query).fetch_all(&mut *connection).await {
+            Ok(rows) if !rows.is_empty() => {
+                let sample: Vec<String> = rows
+                    .iter()
+                    .take(3)
+                    .filter_map(|row| row.try_get::<String, _>("id").ok())
+                    .collect();
+                problems.push(format!(
+                    "{label}: {} row(s) (sample: {})",
+                    rows.len(),
+                    sample.join(", ")
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                scan_failed = true;
+                problems.push(format!("{label}: scan failed (backend)"));
+            }
+        }
+    }
+    (problems, scan_failed)
+}
+
 /// 存量行不变量扫描（0014 §7.2.3）：sibling collision、断裂 revision 链、悬空或
 /// 非 committed current pointer、缺失 provenance。只报计数与样例 id。
-// 4 个不变量扫描线性列出：每个都有对应的注入用例在 doctor_contract 覆盖。
-#[allow(clippy::too_many_lines)]
 async fn check_layout_data_invariants(
     connection: &mut sqlx::AnyConnection,
     graph: &ValidatedFullFileGraph,
@@ -847,15 +1033,13 @@ async fn check_layout_data_invariants(
     let scans: [(&str, String); 4] = [
         (
             "sibling_collision",
-            format!(
-                "SELECT n.{node_id}::text AS id FROM {nodes} n JOIN (
-                   SELECT {workspace_id}, {parent_id}, {name} FROM {nodes}
-                   WHERE {deleted_at} IS NULL
-                   GROUP BY {workspace_id}, {parent_id}, {name} HAVING count(*) > 1
-                 ) dup ON n.{workspace_id} IS NOT DISTINCT FROM dup.{workspace_id}
-                      AND n.{parent_id} IS NOT DISTINCT FROM dup.{parent_id}
-                      AND n.{name} = dup.{name}
-                 WHERE n.{deleted_at} IS NULL LIMIT 5"
+            sibling_collision_scan(
+                &nodes,
+                &node_id,
+                &workspace_id,
+                &parent_id,
+                &name,
+                &deleted_at,
             ),
         ),
         (
@@ -882,52 +1066,110 @@ async fn check_layout_data_invariants(
             ),
         ),
     ];
+    let (problems, scan_failed) = run_invariant_scans(connection, &scans).await;
+    report_invariant_results(
+        &problems,
+        scan_failed,
+        "no sibling collisions, broken revision links, dangling current pointers, or missing \
+         provenance",
+        checks,
+    );
+}
 
-    let mut problems = Vec::new();
-    let mut scan_failed = false;
-    for (label, query) in &scans {
-        match sqlx::query(query).fetch_all(&mut *connection).await {
-            Ok(rows) if !rows.is_empty() => {
-                let sample: Vec<String> = rows
-                    .iter()
-                    .take(3)
-                    .filter_map(|row| row.try_get::<String, _>("id").ok())
-                    .collect();
-                problems.push(format!(
-                    "{label}: {} row(s) (sample: {})",
-                    rows.len(),
-                    sample.join(", ")
-                ));
-            }
-            Ok(_) => {}
-            Err(_) => {
-                scan_failed = true;
-                problems.push(format!("{label}: scan failed (backend)"));
-            }
-        }
-    }
-    if problems.is_empty() {
-        checks.push(pass(
-            "layout_data_invariants",
-            "no sibling collisions, broken revision links, dangling current pointers, or missing \
-             provenance",
-        ));
-    } else if scan_failed {
-        checks.push(warn(
-            "layout_data_invariants",
-            &format!("some invariant scans failed: {}", problems.join("; ")),
-        ));
-    } else {
-        checks.push(DoctorCheck {
-            name: "layout_data_invariants",
-            status: CheckStatus::Fail,
-            message: format!("existing rows violate invariants: {}", problems.join("; ")),
-        });
-    }
+/// current_only 的存量行不变量（0022 Phase 6 / schema/0005 §2）：revision 链扫描
+///（断裂 base / 悬空 current / 缺失 provenance）在本档位不适用——没有 revision 表
+/// 可查。保留 sibling collision，新增条件内容形状的行级扫描：目录携内容、file 缺
+/// 必填事实/XOR 破缺/负 size/非法枚举、current 指针非空。只报计数与样例 id。
+async fn check_current_only_data_invariants(
+    connection: &mut sqlx::AnyConnection,
+    graph: &ValidatedCurrentOnlyFileGraph,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let nodes = graph.nodes().qualified_ref();
+    let c = graph.nodes().columns();
+    let (node_id, workspace_id, parent_id, name, kind, deleted_at, current) = (
+        quote_pg_ident(&c.id),
+        quote_pg_ident(&c.workspace_id),
+        quote_pg_ident(&c.parent_id),
+        quote_pg_ident(&c.name),
+        quote_pg_ident(&c.kind),
+        quote_pg_ident(&c.deleted_at),
+        quote_pg_ident(&c.current_revision_id),
+    );
+    let (ct, ck, hash, size, mime, actor, integrity, ownership) = (
+        quote_pg_ident(&c.content_text),
+        quote_pg_ident(&c.content_key),
+        quote_pg_ident(&c.content_hash),
+        quote_pg_ident(&c.size_bytes),
+        quote_pg_ident(&c.mime_type),
+        quote_pg_ident(&c.actor),
+        quote_pg_ident(&c.integrity_status),
+        quote_pg_ident(&c.content_ownership),
+    );
+    let scans: [(&str, String); 4] = [
+        (
+            "sibling_collision",
+            sibling_collision_scan(
+                &nodes,
+                &node_id,
+                &workspace_id,
+                &parent_id,
+                &name,
+                &deleted_at,
+            ),
+        ),
+        // 目录的 8 内容列必须全 NULL（schema/0005 §2）。
+        (
+            "directory_with_content",
+            format!(
+                "SELECT {node_id}::text AS id FROM {nodes} WHERE {kind} = 'directory' AND (
+                   {ct} IS NOT NULL OR {ck} IS NOT NULL OR {hash} IS NOT NULL
+                   OR {size} IS NOT NULL OR {mime} IS NOT NULL OR {actor} IS NOT NULL
+                   OR {integrity} IS NOT NULL OR {ownership} IS NOT NULL
+                 ) LIMIT 5"
+            ),
+        ),
+        // file：必填事实非空 + text/key 严格 XOR + 非负 size + provenance 枚举。
+        (
+            "file_shape_violation",
+            format!(
+                "SELECT {node_id}::text AS id FROM {nodes} WHERE {kind} = 'file' AND (
+                   {hash} IS NULL OR {size} IS NULL OR {mime} IS NULL
+                   OR {integrity} IS NULL OR {ownership} IS NULL
+                   OR ({ct} IS NULL) = ({ck} IS NULL)
+                   OR {size} < 0
+                   OR {integrity} NOT IN ('declared','verified')
+                   OR {ownership} NOT IN ('managed','borrowed')
+                 ) LIMIT 5"
+            ),
+        ),
+        // current 指针恒 NULL（D19-4）。
+        (
+            "non_null_current_pointer",
+            format!(
+                "SELECT {node_id}::text AS id FROM {nodes} WHERE {current} IS NOT NULL LIMIT 5"
+            ),
+        ),
+    ];
+    let (problems, scan_failed) = run_invariant_scans(connection, &scans).await;
+    report_invariant_results(
+        &problems,
+        scan_failed,
+        "no sibling collisions, directory content leakage, file shape violations, or non-null \
+         current pointers",
+        checks,
+    );
 }
 
 /// representative write probes：真实 HoltFS mutation 走 host 事务，结尾 ROLLBACK——
 /// 证明「HoltFS 合法写入」不被 catalog 看不见的机制（契约外 CHECK 等）拒绝（0017 F6）。
+///
+/// 场景（0022 Phase 6 扩充）：目录创建、首次 inline 写、首次 external 写（超过
+/// inline 阈值）、覆写互斥列清空（external → inline）、remove/restore/move——不以
+/// catalog PASS 代替实际可写证据。两档共用同一编排：current_only 的条件内容 CHECK
+/// 正是由这些真实写入行使。
+// 探测序列按执行序线性编排（mkdir → 双形态写 → 覆写 → 删除/恢复/移动）。
+#[allow(clippy::too_many_lines)]
 async fn check_layout_write_probes(config: &FsConfig, checks: &mut Vec<DoctorCheck>) {
     use std::str::FromStr as _;
 
@@ -969,15 +1211,39 @@ async fn check_layout_write_probes(config: &FsConfig, checks: &mut Vec<DoctorChe
             let dir = WorkspacePath::new("/__holtfs_doctor_probe__")?;
             let file = WorkspacePath::new("/__holtfs_doctor_probe__/probe.md")?;
             let moved = WorkspacePath::new("/__holtfs_doctor_probe__/probe-2.md")?;
+            let object = WorkspacePath::new("/__holtfs_doctor_probe__/probe.bin")?;
             let mut scoped = scoped;
             scoped
                 .mkdir(&dir, false)
                 .await
                 .map_err(|e| FsError::new(e.code, format!("probe mkdir: {}", e.message)))?;
+            // 首次 inline 写。
             scoped
                 .write(&file, bytes::Bytes::from_static(b"probe"), WriteOpts::new())
                 .await
                 .map_err(|e| FsError::new(e.code, format!("probe write: {}", e.message)))?;
+            // 首次 external 写（128 KiB 超过默认 64 KiB inline 阈值）。
+            scoped
+                .write(
+                    &object,
+                    bytes::Bytes::from(vec![0xA5u8; 128 * 1024]),
+                    WriteOpts::new(),
+                )
+                .await
+                .map_err(|e| {
+                    FsError::new(e.code, format!("probe external write: {}", e.message))
+                })?;
+            // 覆写互斥列清空：external → inline（current_only 的条件形状由本条行使）。
+            scoped
+                .write(
+                    &object,
+                    bytes::Bytes::from_static(b"probe back to inline"),
+                    WriteOpts::new(),
+                )
+                .await
+                .map_err(|e| {
+                    FsError::new(e.code, format!("probe overwrite to inline: {}", e.message))
+                })?;
             scoped
                 .remove(&file, false)
                 .await
@@ -1001,8 +1267,8 @@ async fn check_layout_write_probes(config: &FsConfig, checks: &mut Vec<DoctorChe
     match probe().await {
         Ok(()) => checks.push(pass(
             "layout_write_probes",
-            "representative mutations (mkdir/write/remove/restore/move) commit and roll back \
-             cleanly",
+            "representative mutations (mkdir/inline+external write/overwrite/remove/restore/move) \
+             commit and roll back cleanly",
         )),
         Err(error) => checks.push(DoctorCheck {
             name: "layout_write_probes",
@@ -1291,12 +1557,8 @@ mod tests {
         let validated = layout
             .validate(Dialect::Postgres)
             .expect("layout must validate");
-        let graph = validated
-            .file_graph()
-            .expect("bound graph")
-            .as_full()
-            .expect("full closure");
-        let tokens = contract_check_tokens(graph);
+        let graph = validated.file_graph().expect("bound graph").clone();
+        let tokens = contract_check_tokens(&graph);
 
         let (nodes_table, nodes_tokens) = &tokens[0];
         assert!(nodes_table.contains("tree_entry"), "{nodes_table}");
@@ -1337,6 +1599,62 @@ mod tests {
             "commit_status",
             "content IS NOT NULL",
         ] {
+            assert!(
+                !flat.contains(fixture_only),
+                "fixture naming leaked: {flat}"
+            );
+        }
+    }
+
+    /// current_only 的 token 同样跟随 layout 映射（0022 Phase 6）：物理列名与
+    /// `holtfs_schema::fixture` 全不相同，写死 fixture 列名的实现会在此失败。
+    #[test]
+    fn current_only_check_tokens_follow_the_layout_mapping() {
+        let layout: holtfs::DbLayout = serde_json::from_str(
+            r#"{
+              "mode": "bound",
+              "contract_version": 2,
+              "revision_chain": "current_only",
+              "file_graph": {
+                "nodes": {
+                  "table": "legacy.entries",
+                  "columns": {
+                    "id": "entry_id", "workspace_id": "tenant", "parent_id": "folder",
+                    "name": "label", "kind": "entry_type", "current_revision_id": "head_rev",
+                    "deleted_at": "trashed_at", "created_at": "born_at", "modified_at": "touched_at",
+                    "content_text": "inline_body", "content_key": "remote_key",
+                    "content_hash": "digest", "size_bytes": "byte_count",
+                    "mime_type": "media_type", "actor": "author",
+                    "integrity_status": "verify_state", "content_ownership": "owned_by_us"
+                  }
+                }
+              }
+            }"#,
+        )
+        .expect("valid current_only layout");
+        let validated = layout
+            .validate(Dialect::Postgres)
+            .expect("layout must validate");
+        let graph = validated.file_graph().expect("bound graph").clone();
+        let tokens = contract_check_tokens(&graph);
+        assert_eq!(tokens.len(), 1, "current_only has exactly one bound table");
+        let (table, tokens) = &tokens[0];
+        assert!(table.contains("entries"), "{table}");
+        for expected in [
+            "length(label)",
+            "entry_type = ANY",
+            "head_rev IS NULL",
+            "inline_body IS NULL",
+            "digest IS NOT NULL",
+            "byte_count >= 0",
+            "verify_state = ANY",
+            "owned_by_us = ANY",
+        ] {
+            assert!(tokens.contains(&expected.to_string()), "{tokens:?}");
+        }
+        // fixture 专有的物理列名不得出现。
+        let flat = format!("{tokens:?}");
+        for fixture_only in ["basename", "node_kind", "current_version_id"] {
             assert!(
                 !flat.contains(fixture_only),
                 "fixture naming leaked: {flat}"

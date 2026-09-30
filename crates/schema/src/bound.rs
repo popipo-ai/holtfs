@@ -590,7 +590,11 @@ async fn check_current_only_constraints(
 /// PG 的 `pg_get_constraintdef` 规范化渲染保真这些片段：`NOT LIKE` → `!~~`、
 /// `IN (...)` → `= ANY (ARRAY[...])`、`IS [NOT] NULL` 原样；枚举字面量以
 /// `'value'::text` 形态出现（token 只取 `'value'` 前缀部分）。
-fn current_only_check_tokens(columns: &CurrentOnlyNodeColumns) -> Vec<String> {
+///
+/// open 门禁与 doctor 的「约束按定义核对」共用本函数（0019 §7：同一条件形状，
+/// 不按约束名）。
+#[must_use]
+pub fn current_only_check_tokens(columns: &CurrentOnlyNodeColumns) -> Vec<String> {
     let mut tokens = vec![
         // name/kind CHECK 不降级（契约 v1/v3 语义）。
         format!("length({})", columns.name),
