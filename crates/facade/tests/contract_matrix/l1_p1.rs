@@ -228,6 +228,7 @@ pub(crate) async fn l1_contract(
         workspace_id,
         Actor::agent("matrix-session", label)?,
         RuntimeOptions::new(32, Limits::default())?,
+        capabilities_for(&*db, &*storage),
     )?;
     let first_revision = l1_inline_contract(&fs, label).await?;
     l1_version_contract(&fs, label, first_revision).await?;

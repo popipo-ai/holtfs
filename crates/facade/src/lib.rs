@@ -125,7 +125,14 @@ async fn open_inner(
 
     // Keep the validation connection alive while the adapter pool connects. Named SQLite shared
     // memory databases only survive while at least one connection remains open.
-    let filesystem = assemble(&config, dialect, workspace, actor).await;
+    let filesystem = assemble(
+        &config,
+        dialect,
+        workspace,
+        actor,
+        validated.revision_chain(),
+    )
+    .await;
     drop(connection);
     filesystem
 }
@@ -135,6 +142,7 @@ async fn assemble(
     dialect: Dialect,
     workspace: uuid::Uuid,
     actor: Actor,
+    revision_chain: RevisionChain,
 ) -> Result<WorkspaceFs, FsError> {
     let pool_size = NonZeroU32::new(config.db.pool_size).ok_or_else(|| {
         FsError::new(
@@ -161,7 +169,18 @@ async fn assemble(
         ),
     };
     let storage = build_storage(&config.storage)?;
-    WorkspaceFs::new(db, storage, workspace, actor, config.runtime_options()?)
+    // 0019 §6 / 0022 D-impl-6：open 期由 ValidatedLayout 档位 + storage 能力合成
+    // capabilities，一次合成、热路径直读。
+    let capabilities =
+        Capabilities::new(revision_chain, PresignSupport::from(storage.capabilities()));
+    WorkspaceFs::new(
+        db,
+        storage,
+        workspace,
+        actor,
+        config.runtime_options()?,
+        capabilities,
+    )
 }
 
 /// Construct the configured storage adapter without opening the database.

@@ -18,6 +18,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+futures.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

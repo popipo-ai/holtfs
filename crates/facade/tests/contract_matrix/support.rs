@@ -162,6 +162,17 @@ pub(crate) fn idempotent_ctx(key: &str) -> OpCtx<'static> {
     op_ctx().with_idempotency_key(key)
 }
 
+/// 由 adapter 绑定的档位与 storage 能力派生 capabilities（与 facade open 期合成同值）。
+pub(crate) fn capabilities_for(
+    db: &dyn DbAdapter,
+    storage: &dyn StorageAdapter,
+) -> holtfs_core::Capabilities {
+    holtfs_core::Capabilities::new(
+        db.revision_chain(),
+        holtfs_core::PresignSupport::from(storage.capabilities()),
+    )
+}
+
 /// full 档位的两态解包：本矩阵的既有臂全部携带 revision 链（0022 Phase 5 才引入
 /// current_only 臂），Unversioned 分支在这些臂上不可达。
 pub(crate) fn expect_versioned_content(content: CurrentContent) -> Result<Revision> {

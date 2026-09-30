@@ -1535,8 +1535,10 @@ dependencies = [
  "brush-parser",
  "bytes",
  "chrono",
+ "futures",
  "holtfs-core",
  "proptest",
+ "tokio",
  "uuid",
 ]
 

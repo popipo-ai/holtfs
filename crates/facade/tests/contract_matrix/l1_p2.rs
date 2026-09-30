@@ -309,12 +309,14 @@ pub(crate) async fn l1_successful_upload_contract(
         replayed_ticket.upload_id == ticket.upload_id,
         "{label}: browser upload request did not replay"
     );
+    let other_workspace_caps = capabilities_for(db.as_ref(), &*storage);
     let other_workspace = WorkspaceFs::new(
         db,
         storage.clone(),
         Uuid::new_v4(),
         Actor::agent("matrix-cross-workspace", label)?,
         RuntimeOptions::new(32, Limits::default())?,
+        other_workspace_caps,
     )?;
     ensure!(
         other_workspace
@@ -524,6 +526,7 @@ pub(crate) async fn l1_cleanup_failure_gc_contract(
         workspace_id,
         Actor::agent("matrix-cleanup-failure", label)?,
         RuntimeOptions::new(32, Limits::default())?,
+        capabilities_for(db.as_ref(), &*storage),
     )?;
     let body = Bytes::from_static(b"cleanup failure upload");
     db.create_upload(

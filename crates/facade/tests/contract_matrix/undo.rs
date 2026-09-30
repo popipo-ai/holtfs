@@ -15,17 +15,21 @@ use holtfs_core::{
 use holtfs_storage::MemoryAdapter;
 use uuid::Uuid;
 
+use crate::support::capabilities_for;
+
 fn path(input: &str) -> Result<WorkspacePath> {
     WorkspacePath::new(input).with_context(|| format!("invalid path {input}"))
 }
 
 fn fresh_fs(db: Arc<dyn DbAdapter>, label: &str) -> Result<WorkspaceFs> {
+    let capabilities = capabilities_for(&*db, &MemoryAdapter::new());
     WorkspaceFs::new(
         db,
         Arc::new(MemoryAdapter::new()),
         Uuid::new_v4(),
         Actor::agent("matrix-undo", label)?,
         RuntimeOptions::new(64 * 1024, Limits::default())?,
+        capabilities,
     )
     .context("build undo workspace")
 }

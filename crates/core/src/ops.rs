@@ -17,13 +17,14 @@ use uuid::Uuid;
 
 use super::fs::{FileContent, NodeStat, WriteOpts};
 use crate::{
+    capabilities::RevisionChain,
     error::{ErrorCode, FsError},
     path::WorkspacePath,
     ports::{ByteStream, DbAdapter, StorageAdapter},
     types::{
         Actor, ContentDigest, ContentWriteResult, CurrentContent, DbReadCtx, GrepHit, NewRevision,
         Node, NodeEntry, NodeKind, ObjectLease, OpCtx, OpEntry, OpFilter, Revision,
-        RevisionContent, RevisionStatus,
+        RevisionContent, RevisionStatus, SemanticFingerprint,
     },
 };
 
@@ -391,6 +392,38 @@ pub async fn write(
 
     let revision = prepare_write_revision(path, &content, &opts, inline_threshold, max_file_size)?;
     configure_file_write_idempotency(&mut ctx, ws, path, &revision);
+
+    // D-impl-10：current_only 的有键请求在任何目标路径解析/对象写入之前预查首次
+    // 回执——命中即返回首次快照（首次写入后路径被移动或软删除，不得阻止重放）。
+    if db.revision_chain() == RevisionChain::CurrentOnly {
+        // 字段级拆解让 key/fingerprint 的不可变借用与 tx 的可变借用不相交
+        //（能借则不拷；ScopedFs 的 host-tx 预查须在同一连接上读）。
+        let OpCtx {
+            idempotency_key,
+            semantic_fingerprint,
+            tx,
+            ..
+        } = &mut ctx;
+        let keyed = idempotency_key.as_deref().zip(
+            semantic_fingerprint
+                .as_ref()
+                .map(SemanticFingerprint::as_str),
+        );
+        if let Some((key, fingerprint)) = keyed
+            && let Some(node) = db
+                .lookup_write_result(
+                    ws,
+                    key,
+                    fingerprint,
+                    DbReadCtx {
+                        tx: tx.as_deref_mut(),
+                    },
+                )
+                .await?
+        {
+            return Ok(node);
+        }
+    }
 
     // 先完成纯 DB 边界校验，避免目标路径本身非法时仍向外部存储写入孤儿对象。
     let target = resolve_write_target(db, ws, path, &mut ctx).await?;
@@ -904,16 +937,7 @@ pub async fn undo(
     let cur = match db.read_current(node.id, read_ctx_for(&mut ctx)).await? {
         CurrentContent::Versioned(current) => current,
         // 0019 §4：undo 需要 revision 链；current_only 档位无历史可回。
-        CurrentContent::Unversioned(_) => {
-            return Err(FsError::new(
-                ErrorCode::Unsupported,
-                "undo is not available: this workspace's layout has no revision chain",
-            )
-            .with_hint(
-                "the layout's revision_chain is current_only; check capabilities() before calling \
-                 history operations",
-            ));
-        }
+        CurrentContent::Unversioned(_) => return Err(FsError::current_only_unsupported("undo")),
     };
     // 读目标历史版本（不论 status）
     let target = db

@@ -56,6 +56,7 @@ pub(crate) async fn host_transaction_contract(
         Uuid::new_v4(),
         Actor::agent("matrix-host-tx", label)?,
         RuntimeOptions::new(64 * 1024, Limits::default())?,
+        capabilities_for(&*handle.adapter, &MemoryAdapter::new()),
     )?;
     for name in ["/a.txt", "/b.txt"] {
         fs.write(

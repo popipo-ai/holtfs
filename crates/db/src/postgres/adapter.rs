@@ -32,8 +32,8 @@ use super::{
 use crate::{
     error::map_db_err,
     shared::{
-        TerminalAction, current_only_unsupported, ensure_upload_expiry_in_future, fingerprint,
-        glob_to_like, replay_current_only_receipt, replay_node_snapshot, staging_abort_action,
+        TerminalAction, ensure_upload_expiry_in_future, fingerprint, glob_to_like,
+        replay_current_only_receipt, replay_node_snapshot, staging_abort_action,
         staging_expire_action, upload_abort_action, upload_expire_action, validate_create_node,
     },
 };
@@ -348,7 +348,7 @@ impl DbAdapter for PostgresAdapter {
     async fn read_revision(&self, id: Uuid, ctx: DbReadCtx<'_>) -> Result<Revision, FsError> {
         // D-impl-1 兜底：current_only 无 revision 表，直接调用也返回 unsupported。
         let ContentPlan::Full(full) = self.sql.content() else {
-            return Err(current_only_unsupported("read_revision"));
+            return Err(FsError::current_only_unsupported("read_revision"));
         };
         let mut conn = PostgresReadConnection::acquire(&self.pool, ctx.tx).await?;
         let row = sqlx::query(&full.rev_read)
@@ -500,10 +500,12 @@ impl DbAdapter for PostgresAdapter {
                 // D-impl-1 兜底：current_only 的写无 CAS base、无 undo（L1 门禁之外的防御）。
                 if let Some(r) = &rev {
                     if r.base_revision_id.is_some() {
-                        return Err(current_only_unsupported("create with base_revision_id"));
+                        return Err(FsError::current_only_unsupported(
+                            "create with base_revision_id",
+                        ));
                     }
                     if r.operation != OpKind::Write {
-                        return Err(current_only_unsupported("undo writes"));
+                        return Err(FsError::current_only_unsupported("undo writes"));
                     }
                 }
                 let (ctext, ckey) = match rev.as_ref().map(|r| &r.content) {
@@ -738,10 +740,12 @@ impl DbAdapter for PostgresAdapter {
             ContentPlan::CurrentOnly(current) => {
                 // D-impl-1 兜底：current_only 无 CAS base、无 undo 写。
                 if rev.base_revision_id.is_some() {
-                    return Err(current_only_unsupported("write with base_revision_id"));
+                    return Err(FsError::current_only_unsupported(
+                        "write with base_revision_id",
+                    ));
                 }
                 if rev.operation != OpKind::Write {
-                    return Err(current_only_unsupported("undo writes"));
+                    return Err(FsError::current_only_unsupported("undo writes"));
                 }
                 lock_postgres_idempotency(&mut tx, ws, ctx.idempotency_key.as_deref()).await?;
                 if let Some(replay) = idem_check(
@@ -1142,7 +1146,7 @@ impl DbAdapter for PostgresAdapter {
             && let StagedOp::Write { revision, .. } = &operation
             && revision.base_revision_id.is_some()
         {
-            return Err(current_only_unsupported(
+            return Err(FsError::current_only_unsupported(
                 "staged write with base_revision_id",
             ));
         }
@@ -1355,7 +1359,9 @@ impl DbAdapter for PostgresAdapter {
         upload.validate()?;
         // 双层校验的 adapter 层（schema/0005 §3.3）：current_only 不接受显式 base。
         if self.revision_chain == RevisionChain::CurrentOnly && upload.base_revision_id.is_some() {
-            return Err(current_only_unsupported("upload with base_revision_id"));
+            return Err(FsError::current_only_unsupported(
+                "upload with base_revision_id",
+            ));
         }
         ensure_upload_expiry_in_future(upload.expires_at)?;
         let fingerprint = upload.request_fingerprint();
@@ -1473,7 +1479,7 @@ impl DbAdapter for PostgresAdapter {
         if self.revision_chain == RevisionChain::CurrentOnly
             && (request.base_revision_id.is_some() || revision.base_revision_id.is_some())
         {
-            return Err(current_only_unsupported(
+            return Err(FsError::current_only_unsupported(
                 "upload finalize with base_revision_id",
             ));
         }

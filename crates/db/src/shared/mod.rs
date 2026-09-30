@@ -11,7 +11,7 @@ mod tables;
 mod terminal;
 mod validation;
 
-pub(crate) use fingerprint::{fingerprint, replay_node_snapshot};
+pub(crate) use fingerprint::{fingerprint, replay_current_only_receipt, replay_node_snapshot};
 pub(crate) use glob::{glob_to_like, glob_to_sqlite_glob};
 pub(crate) use sql_fragments::{
     sqlite_move_cycle_exists, sqlite_restore_subtree, sqlite_soft_delete_recursive,

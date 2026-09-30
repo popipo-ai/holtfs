@@ -1112,6 +1112,11 @@ impl SemanticFingerprint {
     pub(crate) fn new(value: String) -> Self {
         Self(value)
     }
+
+    /// 文本视图（字段级借用场景的零拷贝访问）。
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// 操作上下文：每一次写操作穿过全部层时携带的身份与幂等信息。

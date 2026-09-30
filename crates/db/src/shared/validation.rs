@@ -46,17 +46,3 @@ pub(crate) fn ensure_upload_expiry_in_future(
     }
     Ok(())
 }
-
-/// current_only 档位的结构化 `unsupported`（D-impl-1 兜底与 base/undo 类拒绝）。
-///
-/// hint 指名「无 revision 链」并指向 `capabilities()`（0019 §4 的错误语义约定）。
-pub(crate) fn current_only_unsupported(what: &str) -> FsError {
-    FsError::new(
-        ErrorCode::Unsupported,
-        format!("{what} is not available: this workspace has no revision chain"),
-    )
-    .with_hint(
-        "the layout's revision_chain is current_only; check capabilities() and use \
-         current-content operations (write without base_revision_id) instead",
-    )
-}

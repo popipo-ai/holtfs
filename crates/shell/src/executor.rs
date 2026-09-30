@@ -186,6 +186,9 @@ impl Shell {
             || (Bytes::new(), "text/plain".to_string(), None),
             |(content, revision)| (content.data, content.mime_type, revision),
         );
+        // 0019 §4.1：base 仅来自 stat 的真实 revision 指针——current_only 档位的
+        // stat 恒返回 None，因此 append 自然落为「读当前 → 拼接 → 整体覆写」的
+        // last writer wins，不注入 CAS base，也不伪造版本。
         let prefix_size = u64::try_from(prefix.len()).map_err(|_| output_quota_error())?;
         let appended_size = u64::try_from(appended.len()).map_err(|_| output_quota_error())?;
         let total_size = prefix_size.checked_add(appended_size).ok_or_else(|| {

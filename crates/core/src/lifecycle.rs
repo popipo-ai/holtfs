@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     ErrorCode, FsError,
+    capabilities::RevisionChain,
     fs::{WorkspaceFs, WriteOpts},
     ops,
     path::WorkspacePath,
@@ -78,12 +79,16 @@ impl StagingSession {
     }
 
     /// Stage a complete file create/overwrite using the same content policy as [`WorkspaceFs`].
+    ///
+    /// current_only 档位的显式 `base_revision_id` 在任何副作用（lease/对象写入/
+    /// staged 追加）之前返回 `unsupported`（0019 §4）。
     pub async fn write(
         &self,
         path: &WorkspacePath,
         content: Bytes,
         opts: WriteOpts,
     ) -> Result<StagedOpRecord, FsError> {
+        self.fs.reject_explicit_base(&opts)?;
         self.ensure_open().await?;
         let revision = ops::prepare_write_revision(
             path,
@@ -362,6 +367,9 @@ impl WorkspaceFs {
     }
 
     /// Persist a browser-upload request and return its presigned PUT authorization.
+    ///
+    /// current_only 档位的显式 `base_revision_id` 在任何副作用（pending 行插入、
+    /// URL 签发）之前返回 `unsupported`（0019 §4）。
     #[allow(clippy::too_many_arguments)]
     pub async fn request_upload(
         &self,
@@ -372,6 +380,7 @@ impl WorkspaceFs {
         ttl: Duration,
         opts: WriteOpts,
     ) -> Result<UploadTicket, FsError> {
+        self.reject_explicit_base(&opts)?;
         if opts
             .mime_type
             .as_deref()
@@ -589,6 +598,8 @@ impl WorkspaceFs {
         mode: AdoptMode,
         opts: WriteOpts,
     ) -> Result<Node, FsError> {
+        // T2 门禁（在任何副作用前）：current_only 不接受显式 base。
+        self.reject_explicit_base(&opts)?;
         mode.validate()?;
         reject_reserved_borrowed_key(key)?;
 
@@ -596,7 +607,6 @@ impl WorkspaceFs {
         if let Some(idempotency_key) = opts.idempotency_key.clone() {
             context = context.with_idempotency_key(idempotency_key);
         }
-        let target = ops::resolve_write_target(&*self.db, self.ws, path, &mut context).await?;
         let object = self.storage.head(key).await?;
         if object.size_bytes > self.options.max_file_size().get() {
             return Err(FsError::new(
@@ -656,6 +666,21 @@ impl WorkspaceFs {
         .with_provenance(integrity, ContentOwnership::Borrowed);
         revision.validate_committed()?;
         ops::configure_file_write_idempotency(&mut context, self.ws, path, &revision);
+        // D-impl-10：current_only 的有键请求在目标路径解析前预查首次回执（命中即
+        // 返回首次快照，不重放写入）。
+        if self.db.revision_chain() == RevisionChain::CurrentOnly
+            && let (Some(key), Some(fingerprint)) = (
+                context.idempotency_key.as_deref(),
+                context.semantic_fingerprint(),
+            )
+            && let Some(node) = self
+                .db
+                .lookup_write_result(self.ws, key, fingerprint, DbReadCtx::autonomous())
+                .await?
+        {
+            return Ok(node);
+        }
+        let target = ops::resolve_write_target(&*self.db, self.ws, path, &mut context).await?;
         ops::apply_write_target(&*self.db, self.ws, target, revision, context).await
     }
 

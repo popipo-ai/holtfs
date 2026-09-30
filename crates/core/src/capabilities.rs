@@ -77,6 +77,17 @@ pub struct Capabilities {
     pub presign: PresignSupport,
 }
 
+impl Capabilities {
+    /// open 期合成（`ValidatedLayout` 档位 + storage 能力；0022 D-impl-6）。
+    #[must_use]
+    pub const fn new(revision_chain: RevisionChain, presign: PresignSupport) -> Self {
+        Self {
+            revision_chain,
+            presign,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

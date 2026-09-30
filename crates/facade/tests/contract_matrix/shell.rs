@@ -160,11 +160,12 @@ pub(crate) async fn shell_contract(
     label: &str,
 ) -> Result<()> {
     let fs = WorkspaceFs::new(
-        db,
+        db.clone(),
         storage.clone(),
         Uuid::new_v4(),
         Actor::agent("matrix-shell", label)?,
         RuntimeOptions::new(32, Limits::default())?,
+        capabilities_for(&*db, &*storage),
     )?;
     let shell = Shell::new(fs.clone());
     ensure!(shell.commands().len() == 18, "{label}: incomplete registry");

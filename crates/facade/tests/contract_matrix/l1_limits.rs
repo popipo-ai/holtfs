@@ -27,12 +27,14 @@ pub(crate) async fn l1_concurrent_node_limit_contract(
     storage: Arc<dyn StorageAdapter>,
     label: &str,
 ) -> Result<()> {
+    let concurrent_caps = capabilities_for(db.as_ref(), storage.as_ref());
     let concurrent = WorkspaceFs::new(
         db,
         storage,
         Uuid::new_v4(),
         Actor::agent("matrix-concurrent-node-limit", label)?,
         RuntimeOptions::new(32, Limits::builder().max_nodes_per_workspace(1).build())?,
+        concurrent_caps,
     )?;
     let left_path = path("/left")?;
     let right_path = path("/right")?;
@@ -77,6 +79,7 @@ pub(crate) async fn l1_file_and_direct_node_limits(
         Uuid::new_v4(),
         Actor::agent("matrix-limits", label)?,
         RuntimeOptions::new(32, file_limits)?,
+        capabilities_for(db.as_ref(), storage.as_ref()),
     )?;
     let oversized = Bytes::from_static(b"four");
     let error = limited
@@ -164,6 +167,7 @@ pub(crate) async fn l1_staged_node_limit(
         Uuid::new_v4(),
         Actor::agent("matrix-staged-limit", label)?,
         RuntimeOptions::new(32, Limits::builder().max_nodes_per_workspace(1).build())?,
+        capabilities_for(db.as_ref(), storage.as_ref()),
     )?;
     let staged = staged_limited.stage(Duration::from_mins(5), None).await?;
     staged.mkdir(&path("/one")?, false).await?;
@@ -202,6 +206,7 @@ pub(crate) async fn l1_search_limits(
         search_workspace,
         Actor::agent("matrix-search-limit", label)?,
         RuntimeOptions::new(64 * 1024, search_limits)?,
+        capabilities_for(db.as_ref(), storage.as_ref()),
     )?;
     for name in ["/a.txt", "/b.txt"] {
         search
@@ -243,6 +248,7 @@ pub(crate) async fn l1_search_limits(
     );
 
     // 恰好命中上限仍须成功：溢出探测多取一行，不得把边界值误判为超限。
+    let at_limit_caps = capabilities_for(db.as_ref(), storage.as_ref());
     let at_limit = WorkspaceFs::new(
         db,
         storage,
@@ -255,6 +261,7 @@ pub(crate) async fn l1_search_limits(
                 .max_grep_results(2)
                 .build(),
         )?,
+        at_limit_caps,
     )?;
     ensure!(
         at_limit.find(&WorkspacePath::root(), "*.txt").await?.len() == 2,

@@ -290,6 +290,26 @@ impl FsError {
         ))
     }
 
+    /// current_only 档位的 `unsupported` 快捷构造（0019 §4）：显式 CAS base、
+    /// undo/history 等在 revision 链缺席的 layout 上不可用。
+    ///
+    /// hint 指名档位并指向 `capabilities()`——agent 据此在调用前降级。L1 门禁
+    ///（`fs.rs`/`lifecycle.rs`）与 adapter 兜底（`holtfs-db`）共用同一文案。
+    #[must_use]
+    pub fn current_only_unsupported(what: impl Into<String>) -> Self {
+        Self::new(
+            ErrorCode::Unsupported,
+            format!(
+                "{} is not available: this workspace's layout has no revision chain",
+                what.into()
+            ),
+        )
+        .with_hint(
+            "the layout's revision_chain is current_only; check capabilities() and use \
+             current-content operations (no base_revision_id, no undo) instead",
+        )
+    }
+
     /// `conflict` 快捷构造（CAS 版本不匹配）。
     #[must_use]
     pub fn conflict(path: impl Into<String>, detail: impl Into<String>) -> Self {

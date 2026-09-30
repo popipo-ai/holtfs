@@ -105,3 +105,38 @@ async fn open_rejects_isolated_memory_url_with_actionable_hint() {
             .is_some_and(|hint| hint.contains("cache=shared"))
     );
 }
+
+/// 0019 §6 / 0022 D-impl-6：open 期合成的 capabilities 随 layout 档位与 storage
+/// 能力而定；managed/SQLite 恒为 full revision 链 + 无 presign。
+#[tokio::test]
+async fn opened_workspace_reports_full_capabilities_with_real_revisions() {
+    let file = tempfile::NamedTempFile::new().expect("temporary SQLite file");
+    let filesystem = open_with_migration(
+        sqlite_config(file_url(&file)),
+        Uuid::new_v4(),
+        Actor::agent("facade-open", "capabilities").expect("valid actor"),
+    )
+    .await
+    .expect("open with migration");
+    let capabilities = filesystem.capabilities();
+    assert_eq!(capabilities.revision_chain, holtfs::RevisionChain::Full);
+    assert!(!capabilities.presign.get && !capabilities.presign.put);
+
+    // 真实 optional revision 字段：full 档的写入携带真实 revision id。
+    filesystem
+        .write(
+            &WorkspacePath::new("/cap.txt").expect("valid path"),
+            bytes::Bytes::from_static(b"capability probe"),
+            holtfs::WriteOpts::new(),
+        )
+        .await
+        .expect("write probe file");
+    let stat = filesystem
+        .stat(&WorkspacePath::new("/cap.txt").expect("valid path"))
+        .await
+        .expect("stat probe file");
+    assert!(
+        stat.current_revision_id.is_some(),
+        "full 档位的 stat 必须携带真实 revision id"
+    );
+}

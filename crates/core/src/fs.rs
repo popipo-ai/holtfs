@@ -16,6 +16,7 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use crate::{
+    capabilities::{Capabilities, RevisionChain},
     config::{Limits, RuntimeOptions},
     error::{ErrorCode, FsError},
     ops,
@@ -110,6 +111,7 @@ pub struct WorkspaceFs {
     pub(crate) ws: Uuid,
     pub(crate) actor: Actor,
     pub(crate) options: RuntimeOptions,
+    pub(crate) capabilities: Capabilities,
 }
 
 impl std::fmt::Debug for WorkspaceFs {
@@ -118,12 +120,14 @@ impl std::fmt::Debug for WorkspaceFs {
             .field("ws", &self.ws)
             .field("actor", &self.actor)
             .field("options", &self.options)
+            .field("capabilities", &self.capabilities)
             .finish_non_exhaustive()
     }
 }
 
 impl WorkspaceFs {
-    /// 组装 L1。`db`/`storage` 由 facade 或调用方注入（依赖方向见 §4）。
+    /// 组装 L1。`db`/`storage` 由 facade 或调用方注入（依赖方向见 §4）；
+    /// `capabilities` 由 open 期按 `ValidatedLayout` + storage 能力合成（0022 D-impl-6）。
     /// Returns an error when the supplied runtime limits are invalid.
     pub fn new(
         db: Arc<dyn DbAdapter>,
@@ -131,6 +135,7 @@ impl WorkspaceFs {
         workspace_id: Uuid,
         actor: Actor,
         options: RuntimeOptions,
+        capabilities: Capabilities,
     ) -> Result<Self, FsError> {
         options.limits().validate()?;
         Ok(Self {
@@ -139,6 +144,7 @@ impl WorkspaceFs {
             ws: workspace_id,
             actor,
             options,
+            capabilities,
         })
     }
 
@@ -158,6 +164,24 @@ impl WorkspaceFs {
     #[must_use]
     pub const fn limits(&self) -> &Limits {
         self.options.limits()
+    }
+
+    /// 本 workspace 的能力声明（0019 §6；open 期合成，热路径直读）。
+    #[must_use]
+    pub fn capabilities(&self) -> Capabilities {
+        self.capabilities.clone()
+    }
+
+    /// T2 门禁（0019 §4）：current_only 档位的显式 CAS base 在任何副作用前拒绝。
+    pub(crate) fn reject_explicit_base(&self, opts: &WriteOpts) -> Result<(), FsError> {
+        if self.capabilities.revision_chain == RevisionChain::CurrentOnly
+            && opts.base_revision_id.is_some()
+        {
+            return Err(FsError::current_only_unsupported(
+                "writes with base_revision_id (CAS)",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn write_context(&self) -> OpCtx<'static> {
@@ -197,12 +221,16 @@ impl WorkspaceFs {
     }
 
     /// 整体覆写/新建文件（单 op 原子）。inline/external 按内容大小与类型自动分流。
+    ///
+    /// current_only 档位：显式 `base_revision_id` 在任何副作用前返回 `unsupported`
+    ///（0019 §4；无 revision 链即无 CAS）。
     pub async fn write(
         &self,
         path: &WorkspacePath,
         content: Bytes,
         opts: WriteOpts,
     ) -> Result<Node, FsError> {
+        self.reject_explicit_base(&opts)?;
         ops::write(
             &*self.db,
             &*self.storage,
@@ -247,15 +275,24 @@ impl WorkspaceFs {
                 "edit pattern must not be empty",
             ));
         }
-        // 在读正文前先钉住 CAS base：若两次读取之间或之后发生并发写，最终写入会
-        // 冲突，而不会用旧正文覆盖新版本。
-        let stat = ops::stat(&*self.db, self.ws, path, read_ctx.reborrow()).await?;
-        let base_revision = stat.current_revision_id.ok_or_else(|| {
-            FsError::new(
-                ErrorCode::Internal,
-                format!("file {path} has no committed revision"),
-            )
-        })?;
+        // T2 门禁（在任何副作用前）；T3 分流（0019 §4.1）：full 在读正文前钉住 CAS
+        // base（并发写会在最终写入处冲突）；current_only 无 revision 可钉——读当前
+        // 快照后整体覆写，并发为 last writer wins，不承诺防丢更新、不伪造 CAS。
+        let base_revision = match self.capabilities.revision_chain {
+            RevisionChain::Full => {
+                let stat = ops::stat(&*self.db, self.ws, path, read_ctx.reborrow()).await?;
+                Some(stat.current_revision_id.ok_or_else(|| {
+                    FsError::new(
+                        ErrorCode::Internal,
+                        format!("file {path} has no committed revision"),
+                    )
+                })?)
+            }
+            RevisionChain::CurrentOnly => {
+                self.reject_explicit_base(&opts)?;
+                None
+            }
+        };
         let node = self
             .db
             .resolve_path(self.ws, path, read_ctx.reborrow())
@@ -282,16 +319,18 @@ impl WorkspaceFs {
             .with_hint("include more surrounding context to disambiguate"));
         }
         let updated = text.replacen(old, new, 1);
-        if opts
-            .base_revision_id
-            .is_some_and(|requested| requested != base_revision)
-        {
-            return Err(FsError::conflict(
-                path.as_str(),
-                "requested edit base_revision_id is not the observed current revision",
-            ));
+        if let Some(base_revision) = base_revision {
+            if opts
+                .base_revision_id
+                .is_some_and(|requested| requested != base_revision)
+            {
+                return Err(FsError::conflict(
+                    path.as_str(),
+                    "requested edit base_revision_id is not the observed current revision",
+                ));
+            }
+            opts.base_revision_id = Some(base_revision);
         }
-        opts.base_revision_id = Some(base_revision);
         if opts.mime_type.is_none() {
             opts.mime_type = Some(content.mime_type);
         }
@@ -411,8 +450,12 @@ impl WorkspaceFs {
         ops::log(&*self.db, self.ws, path, last, DbReadCtx::autonomous()).await
     }
 
-    /// 撤销到历史版本（追加指向旧内容的新 revision）。
+    /// 撤销到历史版本（追加指向旧内容的新 revision）。current_only 档位返回
+    /// `unsupported`（0019 §4：无历史可回）。
     pub async fn undo(&self, path: &WorkspacePath, to_revision: Uuid) -> Result<Revision, FsError> {
+        if self.capabilities.revision_chain == RevisionChain::CurrentOnly {
+            return Err(FsError::current_only_unsupported("undo"));
+        }
         ops::undo(
             &*self.db,
             self.ws,
@@ -425,17 +468,25 @@ impl WorkspaceFs {
     }
 
     /// 读取当前 op_log 水位作为 savepoint token（0013：服务端零存储，可持久化）。
+    /// current_only 档位返回 `unsupported`（内容无历史，补偿无从构造，0019 §4）。
     pub async fn savepoint(&self) -> Result<Savepoint, FsError> {
+        if self.capabilities.revision_chain == RevisionChain::CurrentOnly {
+            return Err(FsError::current_only_unsupported("savepoint"));
+        }
         crate::undo::savepoint(&*self.db, self.ws).await
     }
 
     /// 会话级 undo：把水位之后的整批写操作前滚补偿倒回（0013）。冲突按策略
     /// 跳过入报告（Skip，默认）或整批回滚（Abort）；同幂等键重放返回首次报告。
+    /// current_only 档位返回 `unsupported`（0019 §4）。
     pub async fn undo_to(
         &self,
         savepoint: &Savepoint,
         opts: UndoOpts,
     ) -> Result<UndoReport, FsError> {
+        if self.capabilities.revision_chain == RevisionChain::CurrentOnly {
+            return Err(FsError::current_only_unsupported("undo_to"));
+        }
         crate::undo::undo_to(&*self.db, self.ws, &self.actor, savepoint, opts).await
     }
 }
@@ -488,13 +539,15 @@ impl ScopedFs<'_> {
         ops::read_url(&*fs.db, &*fs.storage, &node, ttl, read_ctx).await
     }
 
-    /// 整体覆写/新建（落在宿主事务）。
+    /// 整体覆写/新建（落在宿主事务）。current_only 档位的显式 base 同 L1 门禁
+    ///（在任何副作用前拒绝）。
     pub async fn write(
         &mut self,
         path: &WorkspacePath,
         content: Bytes,
         opts: WriteOpts,
     ) -> Result<Node, FsError> {
+        self.fs.reject_explicit_base(&opts)?;
         ops::write(
             &*self.fs.db,
             &*self.fs.storage,
@@ -655,12 +708,15 @@ impl ScopedFs<'_> {
         ops::log(&*fs.db, fs.ws, path, last, read_ctx).await
     }
 
-    /// 撤销到历史版本（落在宿主事务）。
+    /// 撤销到历史版本（落在宿主事务）。current_only 档位返回 `unsupported`。
     pub async fn undo(
         &mut self,
         path: &WorkspacePath,
         to_revision: Uuid,
     ) -> Result<Revision, FsError> {
+        if self.fs.capabilities.revision_chain == RevisionChain::CurrentOnly {
+            return Err(FsError::current_only_unsupported("undo"));
+        }
         ops::undo(
             &*self.fs.db,
             self.fs.ws,

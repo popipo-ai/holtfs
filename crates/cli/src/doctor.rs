@@ -8,8 +8,9 @@ use std::{
 
 use bytes::Bytes;
 use holtfs::{
-    Actor, Dialect, ErrorCode, FsConfig, FsError, StorageAdapter, ValidatedFileGraph,
-    ValidatedFullFileGraph, ValidatedLayout, database_dialect, open, quote_pg_ident,
+    Actor, DbAdapter as _, Dialect, ErrorCode, FsConfig, FsError, StorageAdapter,
+    ValidatedFileGraph, ValidatedFullFileGraph, ValidatedLayout, database_dialect, open,
+    quote_pg_ident,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -935,12 +936,18 @@ async fn check_layout_write_probes(config: &FsConfig, checks: &mut Vec<DoctorChe
             &config.db.layout,
         )
         .await?;
+        let probe_storage = MemoryAdapter::new();
+        let capabilities = holtfs::Capabilities::new(
+            adapter.revision_chain(),
+            holtfs::PresignSupport::from(probe_storage.capabilities()),
+        );
         let fs = WorkspaceFs::new(
             std::sync::Arc::new(adapter),
-            std::sync::Arc::new(MemoryAdapter::new()),
+            std::sync::Arc::new(probe_storage),
             Uuid::new_v4(),
             Actor::system(),
             config.runtime_options()?,
+            capabilities,
         )?;
         let mut connection = sqlx::postgres::PgConnectOptions::from_str(&config.db.url)
             .map_err(|_| FsError::new(ErrorCode::Backend, "parse probe URL"))?
