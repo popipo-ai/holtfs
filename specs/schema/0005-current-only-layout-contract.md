@@ -1,6 +1,6 @@
 # Bound current_only — layout 契约 v2 与结果载荷
 
-Status: Draft · Created: 2026-09-29 · Layout contract version: **2** · Managed schema version: **4（不变）**
+Status: Implemented · Created: 2026-09-29 · Implemented: 2026-10-01 · Layout contract version: **2** · Managed schema version: **4（不变）**
 
 本文件的 `0005` 是文档序号，**不是第五次 managed 迁移**。这是 [0019](../feat/0019-bound-capability-profiles-design.md) / [0022](../feat/0022-p7-current-only-impl-plan.md) 的待实施契约，当前运行时代码尚不支持。bound 物理表由宿主 provision；HoltFS 不生成或执行其 DDL。本扩展使用现有 `op_log.detail`、`staging_sessions.result` 和 `upload_requests.result` JSON 列，不改变 managed DDL，也不提高 `SCHEMA_VERSION`。以下为 current_only 的唯一 schema 事实源；full 继续遵守 [0001](./0001-contract.md)–[0004](./0004-layout-control-contract.md)。
 

@@ -31,6 +31,21 @@ HoltFS 的每个错误都带一个稳定的 `code`。这张表告诉你：**这�
 | `layout_contract_violation` | bound 表的形状/约束/权限/fingerprint 不符合逻辑契约 | 状态冲突 | 跑 `holtfs doctor` 定位到 table/column；布局变更则携带目标配置重跑 `holtfs migrate up` 重新 claim |
 | `internal` | 未预期的内部错误（已脱敏） | 系统问题 | 重试一次；仍失败请带上操作上下文上报 |
 
+## `unsupported` 与 current_only 档位（0022）
+
+`unsupported` 除了「storage 后端没有 presign」这类能力缺失，还有第二个来源：workspace 的 bound layout 是 `revision_chain: current_only`（内容直接挂在文件行上，没有 revision 链——契约见 `specs/schema/0005`）。此时这些调用在**任何副作用前**返回结构化 `unsupported`：
+
+- 携带显式 `base_revision_id` 的 `write` / `edit` / `adopt` / `request_upload` 与 staged session 的 `write` / `edit`（CAS 在无历史时不存在，不伪造版本语义）；
+- `undo` / `savepoint` / `undo_to`（无历史可读、无版本可回）。
+
+怎么办（hint 同款动作）：
+
+1. 先查 `capabilities()`（0019 §6）确认档位——`revision_chain == "current_only"` 时按当前内容工作；
+2. 写入去掉 `base_revision_id`：edit/append 是「读当前快照 → 整体覆写」，并发语义是 last-writer-wins（不提供丢失更新保护；需要 CAS 就选 full 档）；
+3. 需要历史/undo 的工作负载不要落在 current_only workspace；其余能力（树操作、软删除/恢复、staging、adopt、GC、审计 `log`）照常可用。
+
+`current_only` 的写重放语义：带幂等键的首次写入把首个 `Node` 快照存进 op_log（`current_only_result` 载荷）——之后同键同指纹的重试（哪怕文件已被覆写/移动/软删除）仍返回这份首次回执，不多记一条 op；同键异指纹报 `idempotency_conflict`。
+
 ## 给集成者的三条口诀
 
 1. **策略拒绝不是故障**：`invalid_*` / `quota_exceeded` / `unsupported*` 都是在说「按文档调整你的请求」，不要当系统故障告警或无脑重试。

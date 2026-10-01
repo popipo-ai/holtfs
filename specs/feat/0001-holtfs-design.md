@@ -1,6 +1,6 @@
 # HoltFS — 设计文档
 
-> 状态：Implemented（P0–P4 于 2026-08-21 完成并通过各阶段验证矩阵；P5 savepoint/会话 undo（0013）与 P6 `DbLayout` managed/bound（0018 实施、0020 评审）已实现；P6 其余项（0015 原生 OSS 已设计待实施、0016 integration APIs 未启动）与 P5 回访项进行中，见 §12）
+> 状态：Implemented（P0–P4 于 2026-08-21 完成并通过各阶段验证矩阵；P5 savepoint/会话 undo（0013）、P6 `DbLayout` managed/bound（0018 实施、0020 评审）已实现；能力档位 `revision_chain: full | current_only`（0019 设计 + 0022 实施）已实现——契约矩阵 12 组合、四语言 SDK parity 与 current_only 跨语言验收全绿；宿主接管工具链（0021）与原生 OSS（0015/0023）设计就绪待实施；0016 integration APIs 未启动，P5 回访项进行中，见 §12）
 > 仓库：git@github.com:popipo-ai/holtfs.git
 > 命名：holt（古英语「小树林」）+ fs —— 每个 workspace 是一片小树林。
 
@@ -65,7 +65,7 @@ HoltFS 是一个独立开源的 **agent workspace 文件系统层**：固定**�
 │  read/write/edit/mkdir/move/remove/restore/list/     │
 │  find/grep/stat/url/log/undo —— 幂等键/CAS/审计      │
 ├─ L0 op 原语: holtfs-core::ops ───────────────────────┤
-│  resolve/create_node/write_revision/move_node/       │
+│  resolve/create_node/write_content/move_node/        │
 │  soft_delete/staging_upload/finalize + 原子审计      │
 ├─ Adapters ────────────────────┬──────────────────────┤
 │  holtfs-db: postgres|sqlite   │ holtfs-storage:      │
@@ -246,13 +246,17 @@ pub trait DbAdapter: Send + Sync {
     async fn resolve_path_any(&self, ws: Uuid, path: &WorkspacePath, read: DbReadCtx<'_>) -> Result<Node, FsError>;
     async fn get_node(&self, ws: Uuid, id: Uuid, read: DbReadCtx<'_>) -> Result<Node, FsError>;
     async fn list_children(&self, ws: Uuid, parent: Option<Uuid>, read: DbReadCtx<'_>) -> Result<Vec<NodeEntry>, FsError>;
-    async fn read_current(&self, node: Uuid, read: DbReadCtx<'_>) -> Result<Revision, FsError>;
+    // 0019/0022 起为两态（见下方注）：full 档返回 Revision，current_only 档返回
+    // 无版本身份的内容快照；read_revision 在 current_only 档不可用（unsupported）
+    async fn read_current(&self, node: Uuid, read: DbReadCtx<'_>) -> Result<CurrentContent, FsError>;
     async fn read_revision(&self, revision: Uuid, read: DbReadCtx<'_>) -> Result<Revision, FsError>;
     // 写（单 op = 单事务）
     async fn create_node(&self, ws: Uuid, parent: Option<Uuid>, name: &str,
                          kind: NodeKind, rev: Option<NewRevision>, ctx: OpCtx<'_>) -> Result<Node, FsError>;
-    async fn write_revision(&self, node: Uuid, rev: NewRevision,
-                            ctx: OpCtx<'_>) -> Result<Revision, FsError>;  // rev.base_revision_id 做 CAS
+    // 0022 起 write_revision 更名 write_content 并两态返回：full 档返回新
+    // revision（rev.base_revision_id 做 CAS）；current_only 档返回首次写入的节点快照
+    async fn write_content(&self, node: Uuid, rev: NewRevision,
+                           ctx: OpCtx<'_>) -> Result<ContentWriteResult, FsError>;
     async fn move_node(&self, node: Uuid, new_parent: Option<Uuid>, new_name: &str,
                        ctx: OpCtx<'_>) -> Result<Node, FsError>;
     async fn soft_delete(&self, node: Uuid, recursive: bool, ctx: OpCtx<'_>) -> Result<u64, FsError>;
@@ -272,8 +276,10 @@ pub trait DbAdapter: Send + Sync {
     async fn create_upload(&self, upload: NewUpload, ctx: OpCtx<'_>) -> Result<UploadRequest, FsError>;
     async fn get_upload(&self, upload: Uuid,
                         read: DbReadCtx<'_>) -> Result<UploadRequest, FsError>;
+    // 0022 起返回 StoredUploadResult（公开 commit + current_only 档的持久回执
+    // envelope；公开 UploadCommit.revision_id 为 Option）
     async fn commit_upload(&self, upload: Uuid, rev: NewRevision,
-                           ctx: OpCtx<'_>) -> Result<UploadCommit, FsError>;
+                           ctx: OpCtx<'_>) -> Result<StoredUploadResult, FsError>;
     async fn abort_upload(&self, upload: Uuid, ctx: OpCtx<'_>) -> Result<(), FsError>;
     async fn expire_upload(&self, upload: Uuid, now: DateTime<Utc>,
                            ctx: OpCtx<'_>) -> Result<(), FsError>;
@@ -291,6 +297,8 @@ pub trait DbAdapter: Send + Sync {
                        read: DbReadCtx<'_>) -> Result<Vec<OpEntry>, FsError>;
 }
 ```
+
+**档位两态与能力发现**（0019/0022）：`DbAdapter::revision_chain()` 报告适配器绑定的档位（SQLite 恒 `full`）；`current_only` 档（bound 单表 + layout contract v2，schema/0005）下 `read_current`/`write_content`/`commit_upload` 走 `Unversioned` 分支，带 CAS base 的写与 `undo`/`read_revision`/`savepoint`/`undo_to` 返回结构化 `unsupported`；`lookup_write_result`（仅 current_only）支撑 L1 的路径无关首次回执预查。facade 在 open 期把档位与 storage 能力合成 `Capabilities`（`WorkspaceFs::capabilities()`，SDK 四端透出）。
 
 `referenced_object_keys` 每次最多接受 256 个候选 key；空批直接返回空结果，超限返回
 `invalid_input`。实现必须用参数绑定构造候选 CTE，并对结果去重、排序；调用方据此做固定
@@ -367,7 +375,7 @@ pub trait StorageAdapter: Send + Sync {
 
 **幂等与审计的原子性规则**：写 adapter 方法必须在**同一个 DB 事务**内完成——幂等指纹检查（同键同指纹→返回首次结果；同键不同指纹→`idempotency_conflict`）→ 数据变更（树/revision）→ op log 写入。core 不在操作完成后单独补写日志，避免「数据已改但日志缺失」的崩溃窗口。
 
-L1 的 path-based file write/adopt 使用 core 生成且调用方不可伪造的语义指纹（workspace + path + revision request），因此首次调用走 `create_node`、重试因节点已存在改走 `write_revision` 时仍视为同一请求；adapter 自身的低层指纹继续覆盖直接 port 调用。
+L1 的 path-based file write/adopt 使用 core 生成且调用方不可伪造的语义指纹（workspace + path + revision request），因此首次调用走 `create_node`、重试因节点已存在改走 `write_content` 时仍视为同一请求；adapter 自身的低层指纹继续覆盖直接 port 调用。
 
 同一 workspace 的树结构变更必须串行化：SQLite 自治写使用 `BEGIN IMMEDIATE`，PG 使用 transaction advisory lock。该锁覆盖 parent/kind/workspace 校验与 create/move/delete/restore 的实际更新，避免递归删除的 CTE 快照与并发创建交错后留下存活孤儿；revision CAS 仍可按节点并发。
 
@@ -483,8 +491,8 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 | P2 ✅ | schema v2 + staging/finalize/孤儿 GC + **浏览器直传三步流程 + 存量对象 adopt（§14，均阻塞 ADR-0002）** + facade/config + CLI migrate/doctor/demo | 可运维的 Rust API + 单二进制基础 |
 | P3 ✅ | shell L2（含命令注册表）+ 错误 JSON + `holtfs sh` + shell demo 场景 | shell 可用 |
 | P4 ✅ | sdk-node + sdk-python + **sdk-golang（§4.1：先竖切 gate，再扩全 API）** + 可验证发布制品 + SDK/安全文档；实施/验证 SSOT 为 0007/0008 | OSS 首发 |
-| P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 | v1.1 |
-| P6 | `DbLayout`（managed/bound，ADR-0011 + 0014）✅、原生 OSS adapter 与 typed object locator、integration APIs（ID 反查/历史与递归分页/mutation receipt/结构 op CAS 前置/staging session view） | v1.2 |
+| P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo ✅（0013）、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 ✅（spike 已决，见 docs/research） | v1.1 |
+| P6 | `DbLayout`（managed/bound，ADR-0011 + 0014）✅、能力档位 `revision_chain: full \| current_only` ✅（ADR-0012；0019 设计 + 0022 实施）、宿主接管工具链（0021 设计就绪待实施）、原生 OSS adapter 与 typed object locator（0015 设计就绪，0023 实施计划）、integration APIs（ID 反查/历史与递归分页/mutation receipt/结构 op CAS 前置/staging session view） | v1.2 |
 
 ## 13. 验证方式
 

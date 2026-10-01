@@ -1,6 +1,6 @@
 # 0022-p7-current-only-impl-plan —— bound 能力档位 `current_only` 实施计划
 
-Status: Draft · Owner: holtfs 团队 · Created: 2026-09-29 · Reviewed: 2026-09-29（R1–R10 方案修订，尚未实施）
+Status: Implemented · Owner: holtfs 团队 · Created: 2026-09-29 · Reviewed: 2026-09-29（R1–R10 方案修订）· Implemented: 2026-10-01（八阶段全部落地，退出判据全绿）
 Depends on: [0019-bound-capability-profiles-design](./0019-bound-capability-profiles-design.md)（设计 SSOT）、[ADR-0012](../../docs/adr/0012-capability-profiles-not-migration-tools.md)、[0014-db-layout-design](./0014-db-layout-design.md)、[0018-p6-db-layout-impl-plan](./0018-p6-db-layout-impl-plan.md)（门禁/plan/fixture 机制）、[9000 deferred backlog](./9000-deferred-findings-review.md)（D-004/D-006/D-007 处置）
 
 ## 1. 范围与顺序

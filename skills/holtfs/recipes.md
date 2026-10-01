@@ -91,6 +91,23 @@ report = fs.gc_orphans(GcOptions { grace = 24h, batch = 100, dry_run = true })
 
 Only objects under the managed prefixes (`content/`, `staging/`), older than the grace period, and referenced by no revision/staged op/pending upload/live lease are deleted. Borrowed (adopted) objects are never candidates.
 
+## 9. Work a current_only workspace (no revision history)
+
+A bound workspace can be declared `revision_chain: current_only` (host's file rows carry the current content; there is no version chain). Check first instead of discovering mid-flow:
+
+```text
+caps = fs.capabilities()
+-- caps.revision_chain == "current_only" → plan for current-content work
+```
+
+What changes, and what doesn't:
+
+- **No history**: `undo` / `savepoint` / `undo_to` and reading a revision by id return structured `unsupported`. `log` still works (the audit log is unaffected).
+- **Writes are whole-file overwrites without CAS**: never pass `base_revision_id` (it fails fast with `unsupported`). Concurrent writers race as last-writer-wins — if losing an update would hurt, that's the wrong profile for the task.
+- **Staging still works unchanged** (its state lives in HoltFS-managed tables): stage → write/edit/move/remove → commit, same as recipe 3. A staged `edit` computes its replacement when the op is appended; commit applies it as one overwrite.
+- **Keyed writes still replay the first result**: a retry with the same idempotency key returns the first write's `Node` snapshot — even after the file is overwritten, moved, or soft-deleted in between. Same key + different payload is `idempotency_conflict`.
+- **adopt and GC are unchanged**; soft-deleted content survives GC and `restore` brings it back.
+
 ## Error handling in every recipe
 
 Every call returns structured errors. Follow the playbook in [errors.md](errors.md): policy refusals mean "adjust the request", `conflict` means "re-read and retry", only `backend`/`timeout` are retryable as-is.

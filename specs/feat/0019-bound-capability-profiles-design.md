@@ -1,6 +1,6 @@
 # 0019-bound-capability-profiles-design —— bound 能力档位：`revision_chain`
 
-Status: Draft · Owner: holtfs 团队 · Last updated: 2026-09-29
+Status: Implemented · Owner: holtfs 团队 · Last updated: 2026-10-01（按 0022 八阶段实施完毕并通过全部退出判据）
 Depends on: [0014-db-layout-design](./0014-db-layout-design.md)、[0013-savepoint-session-undo-design](./0013-savepoint-session-undo-design.md)、[ADR-0012](../../docs/adr/0012-capability-profiles-not-migration-tools.md)、[ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)、[schema/0004-layout-control-contract](../schema/0004-layout-control-contract.md)、[schema/0005-current-only-layout-contract](../schema/0005-current-only-layout-contract.md)
 
 ## 1. Purpose

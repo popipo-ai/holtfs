@@ -48,6 +48,14 @@ A deliberately small, Unix-aligned subset. All 18 commands run inside the worksp
 | `log` [--last N] [--] [path] | operation log, newest first; machine-readable UUIDs |
 | `undo` -- path revision-id | append a new revision pointing at the old content (never rewrites history) |
 
+**On a current_only workspace** (bound layout without a revision chain — check
+`capabilities()` first): `undo` returns structured `unsupported` (there is no history
+to return to); `log` keeps working unchanged — the audit log is unaffected by the
+profile. Also note `echo >>`/`edit` there never carry a CAS base: appends and edits
+overwrite the current content with last-writer-wins semantics, so two agents writing
+the same file concurrently can lose one update. If that matters, the task belongs on a
+`full` profile workspace.
+
 ## Rejected syntax (will never work — do not retry)
 
 `&` background, `!`, `time`, command substitution `$(...)`/backticks, parameter/arithmetic expansion (`$VAR`, `$((...))`), tilde/brace expansion, here-docs/here-strings, process substitution, assignments, fd/stdin/stderr redirects (`<`, `2>`, `>&`, `>|`), compound commands (`if`/`for`/`{...}`/functions). The error tells you what to write instead.

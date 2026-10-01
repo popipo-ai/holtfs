@@ -4,6 +4,8 @@ Status: Implemented · Version: 2 · Last updated: 2026-08-20
 
 **逻辑契约 vs canonical managed DDL**（2026-08-23）：同 [v1](./0001-contract.md) 的分层约定——本文件固定的字段/关系/语义是逻辑契约；规范表名只是 canonical managed profile。`bound` 布局下 staging/upload/lease 协调表恒为 managed（0014 D4），不受物理绑定影响。
 
+**档位适用范围**（0022）：本文件的两态结果与 GC 引用规则按 `revision_chain` 分形——full 档的持久结果沿用既有形状；`current_only` 档的 `StagedOpResult.revision_id` 为 null、upload 结果携带首次回执 envelope、GC 引用扫描覆盖全部持久 file 节点（含 tombstone），以 [`0005 §3.3/§4`](./0005-current-only-layout-contract.md) 为准。
+
 ## 1. 范围与不变量
 
 本契约是 v1 的 additive migration；必须先满足 [`0001-contract.md`](./0001-contract.md)。v2 不改变 `nodes` / `revisions` / `op_log` 的既有列和约束，新增五张 HoltFS 独占表：

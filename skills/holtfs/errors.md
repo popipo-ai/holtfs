@@ -27,6 +27,21 @@ Every HoltFS error is one JSON line: `{"code","message","hint","path","constrain
 | `layout_contract_violation` | Bound table fails the logical contract (shape, constraints, privileges, or layout fingerprint) | Host runs `holtfs doctor` for the exact table/column; after an intended layout change, host re-claims with `holtfs migrate up` |
 | `internal` | Unexpected internal error | Retry once; then report with the operation context |
 
+## `unsupported` on a current_only workspace (0022)
+
+Besides storage-capability gaps (e.g. no presign on memory/local), `unsupported` also fires when the workspace's bound layout is `revision_chain: current_only` (content lives on the file row; there is no revision chain — contract: `specs/schema/0005`). These calls then fail with a structured `unsupported` **before any side effect**:
+
+- `write` / `edit` / `adopt` / `request_upload` carrying an explicit `base_revision_id`, and the staged session's `write` / `edit` with one (CAS does not exist without history — HoltFS never fakes a version);
+- `undo` / `savepoint` / `undo_to` (no history to read or return to).
+
+Recovery play (same as the hint):
+
+1. Call `capabilities()` first (0019 §6) — when `revision_chain == "current_only"`, work with current content;
+2. Drop `base_revision_id`: edit/append is read-current-then-overwrite with last-writer-wins concurrency (no lost-update protection; pick the full profile when you need CAS);
+3. Don't route history-dependent work to a current_only workspace. Tree ops, soft delete/restore, staging, adopt, GC, and the audit `log` all keep working unchanged.
+
+Write replay on current_only: the first keyed write persists its first `Node` snapshot in the op log (the `current_only_result` payload) — a retry with the same key and fingerprint returns that first receipt even after the file is overwritten, moved, or soft-deleted, and never appends another op; the same key with a different payload answers `idempotency_conflict`.
+
 ## Reading a refusal correctly
 
 - `invalid_*` / `quota_exceeded` / `unsupported*` mean **your request needs adjustment** — they are the contract working as intended, not HoltFS misbehaving.

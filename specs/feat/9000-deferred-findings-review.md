@@ -50,7 +50,7 @@ Status: Living document · Last updated: 2026-09-30
 
 **重新评估的触发条件**：Node SDK 的下一次 breaking 变更窗口（与其他 ABI 调整合并落地），或 `operation_id` 改为由 native 侧分配。
 
-**2026-09-29 方案已定、待实施**：breaking 窗口随 0022 的 capabilities() SDK 贯穿到来。处置方案见 [0022](./0022-p7-current-only-impl-plan.md) Phase 7 / D-impl-7：napi `operation_id` u32→i64、`remove()` 返回 `i64`（不引 BigInt），TS `#allocateOperationId` 空间放宽至 `Number.MAX_SAFE_INTEGER` 内回绕；保留安全整数边界校验，随 SDK 0.2.0 实施并验证后本条关闭。
+**2026-09-30 已处置**（0022 Phase 7 / D-impl-7）：napi `operation_id` u32→i64（约 35 处，负值结构化拒绝）、`remove()` 返回 `i64`（TS 保持 `number` + `isSafeInteger` 校验）、`#allocateOperationId` 在 `Number.MAX_SAFE_INTEGER` 内回绕，随 SDK 0.2.0 发布。证据：`test-sdk-node` 容器门禁、`test-sdk-node-contract` 与 `test-sdk-go-contract`（含 current_only 场景）全绿、`sdk-version-check` 绿。
 
 ## D-005 · 取消语义不以 `FsError` 形态暴露
 

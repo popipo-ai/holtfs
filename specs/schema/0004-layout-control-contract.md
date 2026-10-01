@@ -45,6 +45,8 @@ VALUES (4, strftime('%Y-%m-%dT%H:%M:%fZ','now'), '$CHECKSUM$');
 
 **canonical serialization**：`DbLayout` 的规范化表示——`mode`、`contract_version`、`file_graph` 绑定（qualified table + 每逻辑字段的物理列名）——序列化为**键排序、无空白**的 JSON，取 sha256 hex（小写、64 字符）。任何字段重排、缺省值显式化或等价空白差异不得改变 fingerprint；序列化规则随 layout contract version 版本化。
 
+**档位版本化**（0022，additive）：本节描述的是 layout contract **v1**（`full` 档，含缺省）的字节形状——full 的 canonical JSON 永不携带 `revision_chain` 键，既有 claim 升级 runtime 后直配、无需 re-claim。`current_only` 档必须显式声明 **v2**（canonical JSON 含 `revision_chain: "current_only"`），其形状与切档流程以 [`0005-current-only-layout-contract`](./0005-current-only-layout-contract.md) §1/§5 为准。
+
 **value 载荷**（PG JSONB；SQLite 为同构 JSON 文本）：
 
 ```json
@@ -98,3 +100,4 @@ v4 对 v1–v3 是**纯 additive**：要求 `>= 3` 的旧 runtime 在 v4 库上�
 - → [`feat/0014-db-layout-design`](../feat/0014-db-layout-design.md) §3（fingerprint 配置侧规则）
 - → [`feat/0018-p6-db-layout-impl-plan`](../feat/0018-p6-db-layout-impl-plan.md)（落地顺序）
 - ← [`schema/0001-contract`](./0001-contract.md) §1（版本规则）、§3.5（schema_migrations 形态）
+- → [`schema/0005-current-only-layout-contract`](./0005-current-only-layout-contract.md) §1/§5（current_only 档的 v2 形状与切档流程，0022）

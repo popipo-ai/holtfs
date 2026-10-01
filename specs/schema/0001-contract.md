@@ -5,6 +5,8 @@ Status: active · Contract version: **1** · Supersedes: none
 
 **逻辑契约 vs canonical managed DDL**（2026-08-23，ADR-0010/0011）：本文件固定的是**逻辑字段、关系与值语义**（列、类型、nullability、约束、不变量）——这是 `DbLayout` 两种物理布局共享的逻辑契约。其中给出的 `holtfs.nodes` 等规范表名是 **canonical managed profile**（HoltFS 自有表的物理形态）；`bound` 布局（仅 PostgreSQL）可把逻辑表/列绑定到宿主既有合约兼容标识符，物理命名由 `DbLayout` 声明而语义不变（见 [`feat/0014-db-layout-design`](../feat/0014-db-layout-design.md)）。
 
+**档位适用范围**（0022）：本文件是 `revision_chain: full`（缺省档）的事实源。bound `current_only` 档（宿主单表承载当前内容、无 revision 链、layout contract v2）的列形状、行级条件约束与写回执载荷以 [`0005-current-only-layout-contract`](./0005-current-only-layout-contract.md) 为准——0005 是纯 additive 的档位扩展，不改变本文件的任何既有约定。
+
 ## 1. 版本规则
 
 - 契约版本为单调递增整数，本版为 **1**。runtime `open()` 要求 `SELECT max(version) FROM <schema>.schema_migrations` ≥ 其编译期 `SCHEMA_VERSION`，否则报结构化错误 `schema_version_too_old`（或 `schema_missing`，当表不存在且未关闭检查时）。

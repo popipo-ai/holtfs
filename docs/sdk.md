@@ -141,4 +141,13 @@ size 并保留 declared integrity 标记。adopt 内容是 borrowed ownership，
 升级时不要混用旧 native asset，并先运行 `holtfs migrate status`；runtime 接受 schema contract
 version 大于或等于其最低版本，但永不自行执行 DDL。
 
+**能力档位与 layout contract 版本**（0019/0022）：`full` 档的 fingerprint canonical 字节保持
+不变——既有 bound-full 部署升级到支持 `current_only` 的 runtime 后**直接 open，无需重新
+claim**（layout contract v1 的 hash 不含档位键）。切档（full ↔ current_only）是显式运维动作，
+不是热切换：停止相关写入并排空旧进程与在途 session/upload，由宿主自己的变更流程准备目标表
+形状与数据，再携带目标 layout 运行 `holtfs migrate up` 完成 claim 与 open。回滚同样必须走
+「停写 + 宿主准备 + 显式 claim」——HoltFS 不自动搬运或转换数据，旧 full runtime 也不能直接
+连到 current_only 布局上。调用方用 `capabilities()` 在发起操作前发现档位并降级（见
+[errors.md](./errors.md) 的 current_only 条目）。
+
 0.1 的自动化 S3-compatible qualification endpoint 是 PostgreSQL 17 + MinIO 组合；部署到其他托管实现前，应以目标环境的最小权限凭证重跑等价的 write/read、presign GET/PUT、finalize、adopt 与 GC 流程。
