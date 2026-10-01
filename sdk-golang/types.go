@@ -215,6 +215,31 @@ type GcOptions struct {
 	DryRun      bool
 }
 
+// RevisionChain is the bound layout's revision-chain profile (spec 0019 / schema/0005).
+type RevisionChain string
+
+const (
+	// RevisionFull keeps the complete revision chain (default; the pre-0.2 contract).
+	RevisionFull RevisionChain = "full"
+	// RevisionCurrentOnly carries current content on the node row without history
+	// (bound + layout contract v2): CAS, undo, and history report unsupported.
+	RevisionCurrentOnly RevisionChain = "current_only"
+)
+
+// PresignSupport reports the storage backend's presign capabilities.
+type PresignSupport struct {
+	Get bool `json:"get"`
+	Put bool `json:"put"`
+}
+
+// Capabilities is the workspace's capability declaration, synthesized once at open
+// from the validated layout and the storage backend (spec 0019 §6). Consult it before
+// relying on CAS, undo/history, or presigned uploads.
+type Capabilities struct {
+	RevisionChain RevisionChain  `json:"revision_chain"`
+	Presign       PresignSupport `json:"presign"`
+}
+
 // Savepoint is a serializable session watermark token (spec 0013). The host may persist it
 // and rebuild it across processes; undoTo consumes the same JSON shape verbatim.
 type Savepoint struct {
@@ -254,7 +279,7 @@ type UndoConflict struct {
 // UndoReport is the exact outcome of one UndoTo batch. Completed is false with non-empty
 // Conflicts on a partial (skip) or fully rolled-back (abort) batch.
 type UndoReport struct {
-	Reverted  []RevertedOp  `json:"reverted"`
+	Reverted  []RevertedOp   `json:"reverted"`
 	Conflicts []UndoConflict `json:"conflicts"`
-	Completed bool          `json:"completed"`
+	Completed bool           `json:"completed"`
 }

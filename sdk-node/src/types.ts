@@ -3,6 +3,25 @@ export type Storage = "inline" | "external";
 export type IntegrityStatus = "verified" | "declared";
 export type ContentOwnership = "managed" | "borrowed";
 
+/** The bound layout's revision-chain profile (spec 0019 / schema/0005). */
+export type RevisionChain = "full" | "current_only";
+
+/** The storage backend's presign capabilities. */
+export interface PresignSupport {
+  readonly get: boolean;
+  readonly put: boolean;
+}
+
+/**
+ * The workspace's capability declaration, synthesized once at open from the validated
+ * layout and the storage backend (spec 0019 §6). Consult it before relying on CAS,
+ * undo/history, or presigned uploads.
+ */
+export interface Capabilities {
+  readonly revision_chain: RevisionChain;
+  readonly presign: PresignSupport;
+}
+
 export interface WriteOptions {
   readonly baseRevisionId?: string;
   readonly mimeType?: string;

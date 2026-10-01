@@ -1103,6 +1103,24 @@ impl HoltFsBridge {
         }
     }
 
+    /// Report the workspace capability declaration (0019 §6；0022 D-impl-6)。
+    ///
+    /// 类型本体在 core（`holtfs::Capabilities`，open 期合成）；FFI 只透传 JSON，
+    /// 不重建字段。
+    pub async fn capabilities(&self, operation_id: u64) -> FfiJsonOutcome {
+        let filesystem = Arc::clone(&self.filesystem);
+        let result = self
+            .run_operation(operation_id, async move {
+                let fs = opened_filesystem(&filesystem).await?;
+                Ok(fs.capabilities())
+            })
+            .await;
+        match result {
+            Ok(capabilities) => FfiJsonOutcome::success(&capabilities),
+            Err(error) => FfiJsonOutcome::failure(error),
+        }
+    }
+
     /// Session-level undo: forward-compensate every write after the watermark (0013).
     pub async fn undo_to(
         &self,
@@ -1876,12 +1894,60 @@ mod tests {
         let encoded = serde_json::to_string(&token)?;
         let decoded = parse_savepoint(&encoded).map_err(|e| format!("{e:?}"))?;
         assert_eq!(decoded, token);
+        // 0022 Phase 7：公开构造器与 serde 形状互逆（持久化重建的两条入口）。
+        let rebuilt = Savepoint::new(token.workspace, token.watermark, token.created_at);
+        assert_eq!(rebuilt, token);
 
         for invalid in ["not-json", "{\"workspace\":1}", "{\"watermark\":\"x\"}"] {
             let error = parse_savepoint(invalid).expect_err("invalid token must fail");
             assert_eq!(error.code, ErrorCode::InvalidInput.as_str());
             assert_eq!(error.constraint.as_deref(), Some("savepoint"));
         }
+        Ok(())
+    }
+
+    /// 0022 Phase 7：capabilities 是 open 期合成值的 JSON 透传（D-impl-6）——
+    /// 未 open 的 client 报 client_lifecycle；open 后 managed/full 的默认值逐字段可见。
+    #[tokio::test]
+    async fn capabilities_passthrough_reports_the_open_profile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bridge = HoltFsBridge::new(
+            memory_config(format!(
+                "sqlite:file:ffi_caps_{}?mode=memory&cache=shared",
+                Uuid::new_v4().simple()
+            )),
+            Uuid::new_v4().to_string(),
+            "system".to_string(),
+        );
+        if bridge.begin_operation(7).error.is_some() {
+            return Err("pre-open operation registration failed".into());
+        }
+        let unopened = bridge.capabilities(7).await;
+        let Some(error) = unopened.error else {
+            return Err("capabilities on a closed client must fail".into());
+        };
+        if error.constraint.as_deref() != Some("client_lifecycle") {
+            return Err(format!("unexpected pre-open error: {error:?}").into());
+        }
+
+        if bridge.begin_operation(1).error.is_some() {
+            return Err("operation registration failed".into());
+        }
+        if bridge.begin_operation(2).error.is_some() {
+            return Err("second operation registration failed".into());
+        }
+        let opened = bridge.open(1).await;
+        if let Some(error) = opened.error {
+            return Err(format!("open failed: {error:?}").into());
+        }
+        let outcome = bridge.capabilities(2).await;
+        if let Some(error) = outcome.error {
+            return Err(format!("capabilities failed: {error:?}").into());
+        }
+        let decoded: holtfs::Capabilities = serde_json::from_str(&outcome.json)?;
+        assert_eq!(decoded.revision_chain, holtfs::RevisionChain::Full);
+        assert!(!decoded.presign.get && !decoded.presign.put);
+        bridge.close().await;
         Ok(())
     }
 

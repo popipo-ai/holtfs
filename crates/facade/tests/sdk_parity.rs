@@ -40,6 +40,8 @@ struct ContractFixture {
     undo_content_bytes: Vec<u8>,
     undo_replacement_bytes: Vec<u8>,
     undo_reverted_count: usize,
+    /// open 期合成的 capabilities 期望档位（D-impl-8：四端同 fixture 断言）。
+    capabilities_revision_chain: String,
 }
 
 fn fixture() -> ContractFixture {
@@ -93,6 +95,14 @@ async fn shared_sdk_facade_contract() {
         .expect("read fixture content");
     assert_eq!(&content.data[..], fixture.content_bytes);
     assert_eq!(content.mime_type, fixture.mime_type);
+
+    // 0019 §6 parity：open 期合成的 capabilities 与 fixture 期望一致（D-impl-8）。
+    let capabilities = filesystem.capabilities();
+    assert_eq!(
+        capabilities.revision_chain.as_str(),
+        fixture.capabilities_revision_chain
+    );
+    assert!(!capabilities.presign.get && !capabilities.presign.put);
 
     // FFI-01：空 buffer 的无损 round trip
     filesystem

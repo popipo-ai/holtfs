@@ -25,5 +25,6 @@
   "undo_path": "/notes/session-undo.bin",
   "undo_content_bytes": [115, 101, 115, 115, 105, 111, 110],
   "undo_replacement_bytes": [118, 50],
-  "undo_reverted_count": 2
+  "undo_reverted_count": 2,
+  "capabilities_revision_chain": "full"
 }

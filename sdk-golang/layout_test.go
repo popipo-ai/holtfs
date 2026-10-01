@@ -134,6 +134,125 @@ func TestLayoutContractVersion(t *testing.T) {
 	}
 }
 
+// currentOnlyLayoutFixture 是 legacy_co.files 单表（schema/0005 §2 的 17 列形状）。
+func currentOnlyLayoutFixture() DatabaseLayout {
+	return DatabaseLayout{
+		Mode:            LayoutBound,
+		ContractVersion: 2,
+		RevisionChain:   RevisionCurrentOnly,
+		CurrentOnlyGraph: &CurrentOnlyFileGraphBinding{
+			Nodes: CurrentOnlyNodeTableBinding{
+				Table: "legacy_co.files",
+				Columns: CurrentOnlyNodeColumns{
+					ID: "id", WorkspaceID: "workspace_id", ParentID: "parent_file_id",
+					Name: "basename", Kind: "node_kind", CurrentRevisionID: "current_version_id",
+					DeletedAt: "deleted_at", CreatedAt: "created_at", ModifiedAt: "updated_at",
+					ContentText: "content", ContentKey: "object_key", ContentHash: "content_hash",
+					SizeBytes: "size", MimeType: "mime", Actor: "actor",
+					IntegrityStatus: "integrity_status", ContentOwnership: "content_ownership",
+				},
+			},
+		},
+	}
+}
+
+// schema/0005 §1：current_only 必须显式 version 2、单表绑定、与 full 图互斥；
+// full 的渲染字节不含 revision_chain 键（既有部署的 fingerprint 语义不变）。
+func TestCurrentOnlyLayoutMarshalAndValidate(t *testing.T) {
+	layout := currentOnlyLayoutFixture()
+	if err := layout.validate(); err != nil {
+		t.Fatalf("valid current_only layout must pass validation: %v", err)
+	}
+	encoded, err := layout.marshal()
+	if err != nil {
+		t.Fatalf("marshal current_only layout: %v", err)
+	}
+	for _, needle := range []string{
+		`"mode":"bound"`,
+		`"contract_version":2`,
+		`"revision_chain":"current_only"`,
+		`"table":"legacy_co.files"`,
+		`"content_text":"content"`,
+		`"integrity_status":"integrity_status"`,
+	} {
+		if !strings.Contains(encoded, needle) {
+			t.Errorf("marshalled current_only layout missing %s: %s", needle, encoded)
+		}
+	}
+	for _, absent := range []string{`"revisions"`, `"revision_metadata"`} {
+		if strings.Contains(encoded, absent) {
+			t.Errorf("current_only layout must not carry %s: %s", absent, encoded)
+		}
+	}
+
+	// full 的渲染不带 revision_chain 键（D-impl-11）。
+	full, err := boundLayoutFixture().marshal()
+	if err != nil {
+		t.Fatalf("marshal full layout: %v", err)
+	}
+	if strings.Contains(full, "revision_chain") {
+		t.Errorf("full layout must not carry the revision_chain key: %s", full)
+	}
+}
+
+func TestCurrentOnlyLayoutValidationRules(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*DatabaseLayout)
+		wantSub string
+	}{
+		{
+			name: "implicit version 1",
+			mutate: func(l *DatabaseLayout) {
+				l.ContractVersion = 0
+			},
+			wantSub: "contract_version",
+		},
+		{
+			name: "full closure under current_only",
+			mutate: func(l *DatabaseLayout) {
+				l.FileGraph = boundLayoutFixture().FileGraph
+			},
+			wantSub: "mutually exclusive",
+		},
+		{
+			name: "current_only graph under full",
+			mutate: func(l *DatabaseLayout) {
+				l.RevisionChain = RevisionFull
+				l.ContractVersion = 1
+			},
+			wantSub: "revision_chain current_only",
+		},
+		{
+			name: "managed current_only",
+			mutate: func(l *DatabaseLayout) {
+				l.Mode = LayoutManaged
+			},
+			wantSub: "managed layout",
+		},
+		{
+			name: "missing content column",
+			mutate: func(l *DatabaseLayout) {
+				l.CurrentOnlyGraph.Nodes.Columns.ContentHash = ""
+			},
+			wantSub: "file_graph.nodes.columns.content_hash",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			layout := currentOnlyLayoutFixture()
+			testCase.mutate(&layout)
+			err := layout.validate()
+			if err == nil {
+				t.Fatal("invalid current_only layout must fail validation")
+			}
+			if !strings.Contains(err.Error(), testCase.wantSub) {
+				t.Errorf("error must locate %s, got: %v", testCase.wantSub, err)
+			}
+		})
+	}
+}
+
 func TestBindingConfigCarriesLayoutJSON(t *testing.T) {
 	layout := boundLayoutFixture()
 	config := Config{

@@ -1,4 +1,5 @@
 import { invalidInput } from "./errors.js";
+import type { RevisionChain } from "./types.js";
 
 export interface DatabaseConfig {
   readonly url: string;
@@ -19,6 +20,21 @@ export interface NodeColumns {
   readonly deletedAt: string;
   readonly createdAt: string;
   readonly modifiedAt: string;
+}
+
+/**
+ * Column mapping for the current_only `nodes` table: the 9 tree columns plus the
+ * 8 content columns carried on the node row (schema/0005 §2; all fields required).
+ */
+export interface CurrentOnlyNodeColumns extends NodeColumns {
+  readonly contentText: string;
+  readonly contentKey: string;
+  readonly contentHash: string;
+  readonly sizeBytes: string;
+  readonly mimeType: string;
+  readonly actor: string;
+  readonly integrityStatus: string;
+  readonly contentOwnership: string;
 }
 
 /** Column mapping for the logical `revisions` table (all fields required). */
@@ -51,17 +67,29 @@ export interface TableBinding<C> {
   readonly columns: C;
 }
 
-/** The `file_graph` relational closure: three tables bound together (ADR-0011). */
-export interface FileGraphBinding {
+/** The full profile's `file_graph` closure: three tables bound together (ADR-0011). */
+export interface FullFileGraphBinding {
   readonly nodes: TableBinding<NodeColumns>;
   readonly revisions: TableBinding<RevisionColumns>;
   readonly revisionMetadata: TableBinding<MetadataColumns>;
 }
 
-/** DbLayout document; `mode` defaults to `managed`, `contractVersion` to 1. */
+/** The current_only profile's `file_graph`: only `nodes`, with content columns. */
+export interface CurrentOnlyFileGraphBinding {
+  readonly nodes: TableBinding<CurrentOnlyNodeColumns>;
+}
+
+/** `file_graph` 绑定按档位分形（schema/0005 §1）：full 三表闭包或 current_only 单表。 */
+export type FileGraphBinding = FullFileGraphBinding | CurrentOnlyFileGraphBinding;
+
+/**
+ * DbLayout document; `mode` defaults to `managed`, `contractVersion` to 1, and
+ * `revisionChain` to `full`. current_only requires `contractVersion: 2` explicitly.
+ */
 export interface DatabaseLayout {
   readonly mode?: "managed" | "bound";
   readonly contractVersion?: number;
+  readonly revisionChain?: RevisionChain;
   readonly fileGraph?: FileGraphBinding;
 }
 
@@ -255,65 +283,151 @@ function encodeLayout(layout: DatabaseLayout | undefined): string | null {
   if (mode !== "managed" && mode !== "bound") {
     throw invalidInput("layout mode must be managed or bound", "database_layout");
   }
+  const revisionChain = layout.revisionChain ?? "full";
+  if (revisionChain !== "full" && revisionChain !== "current_only") {
+    throw invalidInput("layout revision_chain must be full or current_only", "database_layout");
+  }
   if (mode === "bound" && layout.fileGraph === undefined) {
     throw invalidInput("bound layout requires a complete file_graph binding", "database_layout");
   }
   if (mode === "managed" && layout.fileGraph !== undefined) {
     throw invalidInput("managed layout must not declare file_graph bindings", "database_layout");
   }
-  if (layout.contractVersion !== undefined && layout.contractVersion !== 1) {
-    throw invalidInput("unsupported layout contract version", "database_layout");
+
+  // schema/0005 §1：current_only 必须显式 contract v2 且只绑 nodes 单表。
+  if (revisionChain === "current_only") {
+    if (mode !== "bound") {
+      throw invalidInput(
+        "revision_chain current_only is only valid with mode bound",
+        "database_layout",
+      );
+    }
+    if (layout.contractVersion !== 2) {
+      throw invalidInput(
+        "revision_chain current_only requires an explicit contractVersion 2",
+        "database_layout",
+      );
+    }
+    const graph = layout.fileGraph;
+    if (graph === undefined || "revisions" in graph || "revisionMetadata" in graph) {
+      throw invalidInput(
+        "revision_chain current_only binds only the nodes table (with content columns)",
+        "database_layout",
+      );
+    }
+    return JSON.stringify({
+      mode,
+      contract_version: 2,
+      revision_chain: "current_only",
+      file_graph: {
+        nodes: {
+          table: requiredTable(graph.nodes, "nodes"),
+          columns: requiredColumns(graph.nodes, "nodes", CURRENT_ONLY_NODE_COLUMNS),
+        },
+      },
+    });
   }
+
   const document: Record<string, unknown> = {
     mode,
     contract_version: layout.contractVersion ?? 1,
   };
-  if (layout.fileGraph !== undefined) {
-    const graph = layout.fileGraph;
-    document.file_graph = {
-      nodes: {
-        table: requiredTable(graph.nodes, "nodes"),
-        columns: requiredColumns(graph.nodes, "nodes", [
-          ["id", "id"],
-          ["workspace_id", "workspaceId"],
-          ["parent_id", "parentId"],
-          ["name", "name"],
-          ["kind", "kind"],
-          ["current_revision_id", "currentRevisionId"],
-          ["deleted_at", "deletedAt"],
-          ["created_at", "createdAt"],
-          ["modified_at", "modifiedAt"],
-        ]),
-      },
-      revisions: {
-        table: requiredTable(graph.revisions, "revisions"),
-        columns: requiredColumns(graph.revisions, "revisions", [
-          ["id", "id"],
-          ["node_id", "nodeId"],
-          ["base_revision_id", "baseRevisionId"],
-          ["storage", "storage"],
-          ["content_text", "contentText"],
-          ["content_key", "contentKey"],
-          ["content_hash", "contentHash"],
-          ["size_bytes", "sizeBytes"],
-          ["mime_type", "mimeType"],
-          ["status", "status"],
-          ["actor", "actor"],
-          ["created_at", "createdAt"],
-        ]),
-      },
-      revision_metadata: {
-        table: requiredTable(graph.revisionMetadata, "revision_metadata"),
-        columns: requiredColumns(graph.revisionMetadata, "revision_metadata", [
-          ["revision_id", "revisionId"],
-          ["integrity_status", "integrityStatus"],
-          ["content_ownership", "contentOwnership"],
-          ["created_at", "createdAt"],
-        ]),
-      },
-    };
+  if (layout.fileGraph === undefined) {
+    if (layout.contractVersion !== undefined && layout.contractVersion !== 1) {
+      throw invalidInput("unsupported layout contract version", "database_layout");
+    }
+    return JSON.stringify(document);
   }
+  const graph = layout.fileGraph;
+  // 形状诊断先于版本：nodes-only 单表是档位声明缺失，不是版本问题。
+  if (!("revisions" in graph) || !("revisionMetadata" in graph)) {
+    throw invalidInput(
+      'a nodes-only file_graph binding requires revisionChain: "current_only"',
+      "database_layout",
+    );
+  }
+  if (layout.contractVersion !== undefined && layout.contractVersion !== 1) {
+    throw invalidInput("unsupported layout contract version", "database_layout");
+  }
+  rejectContentColumnsOnFull(graph.nodes.columns);
+  document.file_graph = {
+    nodes: {
+      table: requiredTable(graph.nodes, "nodes"),
+      columns: requiredColumns(graph.nodes, "nodes", FULL_NODE_COLUMNS),
+    },
+    revisions: {
+      table: requiredTable(graph.revisions, "revisions"),
+      columns: requiredColumns(graph.revisions, "revisions", REVISION_COLUMNS),
+    },
+    revision_metadata: {
+      table: requiredTable(graph.revisionMetadata, "revision_metadata"),
+      columns: requiredColumns(graph.revisionMetadata, "revision_metadata", METADATA_COLUMNS),
+    },
+  };
   return JSON.stringify(document);
+}
+
+const FULL_NODE_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["id", "id"],
+  ["workspace_id", "workspaceId"],
+  ["parent_id", "parentId"],
+  ["name", "name"],
+  ["kind", "kind"],
+  ["current_revision_id", "currentRevisionId"],
+  ["deleted_at", "deletedAt"],
+  ["created_at", "createdAt"],
+  ["modified_at", "modifiedAt"],
+];
+
+const REVISION_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["id", "id"],
+  ["node_id", "nodeId"],
+  ["base_revision_id", "baseRevisionId"],
+  ["storage", "storage"],
+  ["content_text", "contentText"],
+  ["content_key", "contentKey"],
+  ["content_hash", "contentHash"],
+  ["size_bytes", "sizeBytes"],
+  ["mime_type", "mimeType"],
+  ["status", "status"],
+  ["actor", "actor"],
+  ["created_at", "createdAt"],
+];
+
+const METADATA_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["revision_id", "revisionId"],
+  ["integrity_status", "integrityStatus"],
+  ["content_ownership", "contentOwnership"],
+  ["created_at", "createdAt"],
+];
+
+const CONTENT_COLUMN_KEYS: ReadonlyArray<readonly [string, string]> = [
+  ["content_text", "contentText"],
+  ["content_key", "contentKey"],
+  ["content_hash", "contentHash"],
+  ["size_bytes", "sizeBytes"],
+  ["mime_type", "mimeType"],
+  ["actor", "actor"],
+  ["integrity_status", "integrityStatus"],
+  ["content_ownership", "contentOwnership"],
+];
+
+const CURRENT_ONLY_NODE_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ...FULL_NODE_COLUMNS,
+  ...CONTENT_COLUMN_KEYS,
+];
+
+/** full 档 nodes 绑定出现内容列即拒绝（档位与列形状不匹配，schema/0005 §1）。 */
+function rejectContentColumnsOnFull(columns: NodeColumns): void {
+  const source = columns as unknown as Record<string, unknown>;
+  for (const [, tsKey] of CONTENT_COLUMN_KEYS) {
+    if (source[tsKey] !== undefined) {
+      throw invalidInput(
+        `the full nodes binding must not carry ${tsKey}; declare revisionChain "current_only"`,
+        "database_layout",
+      );
+    }
+  }
 }
 
 function requiredTable<C>(binding: TableBinding<C> | undefined, label: string): string {

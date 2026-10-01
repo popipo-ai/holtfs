@@ -135,6 +135,18 @@ func (client *Client) Read(ctx context.Context, path string) (FileContent, error
 	}, nil
 }
 
+// Capabilities reports the workspace's capability declaration (spec 0019 §6): the
+// revision-chain profile and storage presign support, synthesized once at open.
+func (client *Client) Capabilities(ctx context.Context) (Capabilities, error) {
+	outcome, err := runOperation(ctx, client, func(operationID uint64) bindings.FfiJsonOutcome {
+		return client.bridge.Capabilities(operationID)
+	})
+	if err != nil {
+		return Capabilities{}, err
+	}
+	return decodeJSONOutcome[Capabilities](outcome)
+}
+
 // Exec executes one source through the restricted Rust shell.
 func (client *Client) Exec(ctx context.Context, source string) (ShellResult, error) {
 	outcome, err := runOperation(ctx, client, func(operationID uint64) bindings.FfiShellOutcome {

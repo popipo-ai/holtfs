@@ -1,0 +1,26 @@
+# Node SDK 宿主侧（glibc）门禁镜像：npm ci + napi 构建 + typecheck + 测试套件。
+#
+# 与 ci.yml 的 sdk-node job 等价，全部构建在容器内完成——.node 产物是
+# linux/x64-gnu，darwin 等开发机无法加载，测试只能在 linux 容器里跑
+# （sdk-golang/Dockerfile.glibc-test 同款先例）。
+
+FROM node:24.21.0-bookworm@sha256:64af3819f9275802414d7cdc38c27e9d82bd564dec4d4da87d008255d36c63b4 AS node
+
+FROM rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
+
+COPY --from=node /usr/local /usr/local
+ENV PATH="/usr/local/bin:${PATH}"
+
+# zig 与 Makefile 的 ZIG_VERSION 钉在同一版本（napi --cross-compile 的链接器）。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends make pkgconf xz-utils ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -sSfL "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz" \
+       | tar -xJ -C /opt \
+    && ln -s /opt/zig-x86_64-linux-0.16.0/zig /usr/local/bin/zig
+
+WORKDIR /source
+COPY . .
+
+# 与 CI step 完全相同的门禁：npm ci + napi/tsc 构建 + typecheck + node --test。
+RUN make test-sdk-node sdk-native-safety

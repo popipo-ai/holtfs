@@ -1,6 +1,6 @@
 {
   "name": "@holtfs/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Node.js SDK for the HoltFS agent workspace filesystem",
   "license": "MIT OR Apache-2.0",
   "repository": {

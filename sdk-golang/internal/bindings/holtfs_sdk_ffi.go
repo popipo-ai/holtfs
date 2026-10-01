@@ -411,6 +411,15 @@ func uniffiCheckChecksums() {
 	}
 	{
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_capabilities()
+		})
+		if checksum != 22923 {
+			// If this happens try cleaning and rebuilding your project
+			panic("holtfs_sdk_ffi: uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_capabilities: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_holtfs_sdk_ffi_checksum_method_holtfsbridge_close()
 		})
 		if checksum != 31915 {
@@ -998,6 +1007,11 @@ type HoltFsBridgeInterface interface {
 	BeginOperation(operationId uint64) FfiVoidOutcome
 	// Cancel a registered operation. Completion still owns removal of its token.
 	CancelOperation(operationId uint64) bool
+	// Report the workspace capability declaration (0019 §6；0022 D-impl-6)。
+	//
+	// 类型本体在 core（`holtfs::Capabilities`，open 期合成）；FFI 只透传 JSON，
+	// 不重建字段。
+	Capabilities(operationId uint64) FfiJsonOutcome
 	// Cancel active operations, wait for them to settle, and release the facade.
 	Close() FfiVoidOutcome
 	// Replace one unambiguous UTF-8 text occurrence.
@@ -1143,6 +1157,41 @@ func (_self *HoltFsBridge) CancelOperation(operationId uint64) bool {
 		return C.uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_cancel_operation(
 			_pointer, FfiConverterUint64INSTANCE.Lower(operationId), _uniffiStatus)
 	}))
+}
+
+// Report the workspace capability declaration (0019 §6；0022 D-impl-6)。
+//
+// 类型本体在 core（`holtfs::Capabilities`，open 期合成）；FFI 只透传 JSON，
+// 不重建字段。
+func (_self *HoltFsBridge) Capabilities(operationId uint64) FfiJsonOutcome {
+	_pointer := _self.ffiObject.incrementPointer("*HoltFsBridge")
+	defer _self.ffiObject.decrementPointer()
+	res, _ := uniffiRustCallAsync[error](
+		nil,
+		// completeFn
+		func(handle C.uint64_t, status *C.RustCallStatus) RustBufferI {
+			res := C.ffi_holtfs_sdk_ffi_rust_future_complete_rust_buffer(handle, status)
+			return GoRustBuffer{
+				inner: res,
+			}
+		},
+		// liftFn
+		func(ffi RustBufferI) FfiJsonOutcome {
+			return FfiConverterFfiJsonOutcomeINSTANCE.Lift(ffi)
+		},
+		C.uniffi_holtfs_sdk_ffi_fn_method_holtfsbridge_capabilities(
+			_pointer, FfiConverterUint64INSTANCE.Lower(operationId)),
+		// pollFn
+		func(handle C.uint64_t, continuation C.UniffiRustFutureContinuationCallback, data C.uint64_t) {
+			C.ffi_holtfs_sdk_ffi_rust_future_poll_rust_buffer(handle, continuation, data)
+		},
+		// freeFn
+		func(handle C.uint64_t) {
+			C.ffi_holtfs_sdk_ffi_rust_future_free_rust_buffer(handle)
+		},
+	)
+
+	return res
 }
 
 // Cancel active operations, wait for them to settle, and release the facade.

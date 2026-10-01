@@ -12,6 +12,7 @@ export type { RestrictedBashOptions } from "./just-bash-fs.js";
 export type {
   Actor,
   AdoptPolicy,
+  Capabilities,
   ConflictPolicy,
   ContentOwnership,
   FileContent,
@@ -25,7 +26,9 @@ export type {
   NodeKind,
   NodeStat,
   OpEntry,
+  PresignSupport,
   Revision,
+  RevisionChain,
   RevisionContent,
   RevertedOp,
   Savepoint,

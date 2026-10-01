@@ -103,3 +103,95 @@ test("layout column completeness is enforced", () => {
     /columns\.name/,
   );
 });
+
+function currentOnlyLayout() {
+  return {
+    mode: "bound",
+    contractVersion: 2,
+    revisionChain: "current_only",
+    fileGraph: {
+      nodes: {
+        table: "legacy.files",
+        columns: {
+          id: "id",
+          workspaceId: "workspace_id",
+          parentId: "parent_file_id",
+          name: "basename",
+          kind: "node_kind",
+          currentRevisionId: "current_version_id",
+          deletedAt: "deleted_at",
+          createdAt: "created_at",
+          modifiedAt: "updated_at",
+          contentText: "content",
+          contentKey: "object_key",
+          contentHash: "content_hash",
+          sizeBytes: "size",
+          mimeType: "mime",
+          actor: "actor",
+          integrityStatus: "integrity_status",
+          contentOwnership: "content_ownership",
+        },
+      },
+    },
+  };
+}
+
+test("current_only layout encodes the single-table v2 shape", () => {
+  const { json } = encodeConfig({
+    database: { url: "postgres://localhost/holtfs", layout: currentOnlyLayout() },
+  });
+  const layout = JSON.parse(JSON.parse(json).databaseLayout);
+  assert.equal(layout.mode, "bound");
+  assert.equal(layout.contract_version, 2);
+  assert.equal(layout.revision_chain, "current_only");
+  assert.equal(layout.file_graph.nodes.table, "legacy.files");
+  assert.equal(layout.file_graph.nodes.columns.content_text, "content");
+  assert.equal(layout.file_graph.nodes.columns.integrity_status, "integrity_status");
+  assert.equal("revisions" in layout.file_graph, false);
+  assert.equal("revision_metadata" in layout.file_graph, false);
+});
+
+test("current_only requires explicit contractVersion 2", () => {
+  const layout = currentOnlyLayout();
+  delete layout.contractVersion;
+  assert.throws(
+    () => encodeConfig({ database: { url: "postgres://localhost/holtfs", layout } }),
+    /contractVersion 2/,
+  );
+});
+
+test("current_only rejects the three-table closure", () => {
+  const layout = currentOnlyLayout();
+  layout.fileGraph.revisions = boundLayout().fileGraph.revisions;
+  assert.throws(
+    () => encodeConfig({ database: { url: "postgres://localhost/holtfs", layout } }),
+    /only the nodes table/,
+  );
+});
+
+test("a nodes-only binding without revisionChain is rejected", () => {
+  const layout = currentOnlyLayout();
+  delete layout.revisionChain;
+  assert.throws(
+    () => encodeConfig({ database: { url: "postgres://localhost/holtfs", layout } }),
+    /revisionChain: "current_only"/,
+  );
+});
+
+test("the full nodes binding rejects content columns", () => {
+  const layout = boundLayout();
+  layout.fileGraph.nodes.columns.contentHash = "content_hash";
+  assert.throws(
+    () => encodeConfig({ database: { url: "postgres://localhost/holtfs", layout } }),
+    /must not carry contentHash/,
+  );
+});
+
+test("current_only requires every content column", () => {
+  const layout = currentOnlyLayout();
+  delete layout.fileGraph.nodes.columns.contentKey;
+  assert.throws(
+    () => encodeConfig({ database: { url: "postgres://localhost/holtfs", layout } }),
+    /columns\.contentKey/,
+  );
+});

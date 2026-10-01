@@ -92,14 +92,8 @@ async fn current_only_history_unsupported(db: Arc<dyn DbAdapter>, label: &str) -
         "{label}: current_only savepoint returned {}",
         error.code
     );
-    // undo_to 的门禁先于水位校验（L1 在能力层拒绝；Savepoint 是 non_exhaustive
-    // 公开类型，合成值经 serde 形状构造）。
-    let synthetic: Savepoint = serde_json::from_value(serde_json::json!({
-        "workspace": fs.workspace_id(),
-        "watermark": Uuid::new_v4(),
-        "created_at": chrono::Utc::now(),
-    }))
-    .context("build a synthetic savepoint")?;
+    // undo_to 的门禁先于水位校验（L1 在能力层拒绝；合成值经公开构造器）。
+    let synthetic = Savepoint::new(fs.workspace_id(), Uuid::new_v4(), chrono::Utc::now());
     let undo_to = fs.undo_to(&synthetic, UndoOpts::new()).await;
     let Err(error) = undo_to else {
         bail!("{label}: current_only undo_to unexpectedly succeeded");

@@ -122,6 +122,23 @@ class Savepoint(TypedDict):
     created_at: str
 
 
+class PresignSupport(TypedDict):
+    """The storage backend's presign capabilities."""
+
+    get: bool
+    put: bool
+
+
+class Capabilities(TypedDict):
+    """The workspace's capability declaration, synthesized once at open (spec 0019 §6).
+
+    Consult it before relying on CAS, undo/history, or presigned uploads.
+    """
+
+    revision_chain: Literal["full", "current_only"]
+    presign: PresignSupport
+
+
 ConflictPolicy = Literal["skip", "abort"]
 
 

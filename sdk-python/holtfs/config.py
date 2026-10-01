@@ -72,7 +72,7 @@ class MetadataTableBinding:
 
 @dataclass(frozen=True, slots=True)
 class FileGraphBinding:
-    """The `file_graph` relational closure: three tables bound together (ADR-0011)."""
+    """The full profile's `file_graph` closure: three tables bound together (ADR-0011)."""
 
     nodes: NodeTableBinding
     revisions: RevisionTableBinding
@@ -80,12 +80,54 @@ class FileGraphBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class CurrentOnlyNodeColumns:
+    """Column mapping for the current_only `nodes` table: 9 tree + 8 content columns
+    (schema/0005 §2; all fields required)."""
+
+    id: str
+    workspace_id: str
+    parent_id: str
+    name: str
+    kind: str
+    current_revision_id: str
+    deleted_at: str
+    created_at: str
+    modified_at: str
+    content_text: str
+    content_key: str
+    content_hash: str
+    size_bytes: str
+    mime_type: str
+    actor: str
+    integrity_status: str
+    content_ownership: str
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentOnlyNodeTableBinding:
+    table: str
+    columns: CurrentOnlyNodeColumns
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentOnlyFileGraphBinding:
+    """The current_only profile's `file_graph`: only `nodes`, with content columns."""
+
+    nodes: CurrentOnlyNodeTableBinding
+
+
+@dataclass(frozen=True, slots=True)
 class DatabaseLayout:
-    """DbLayout document (spec 0014); `None` on DatabaseConfig keeps managed."""
+    """DbLayout document (spec 0014); `None` on DatabaseConfig keeps managed.
+
+    `revision_chain` defaults to `full`; `current_only` requires
+    `contract_version=2` explicitly and the single-table binding (schema/0005 §1).
+    """
 
     mode: str = "managed"
     contract_version: int = 1
-    file_graph: FileGraphBinding | None = None
+    revision_chain: str = "full"
+    file_graph: FileGraphBinding | CurrentOnlyFileGraphBinding | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -251,6 +293,11 @@ def _encode_layout(layout: DatabaseLayout | None) -> str | None:
     mode = layout.mode
     if mode not in ("managed", "bound"):
         raise invalid_input("layout mode must be managed or bound", "database_layout")
+    revision_chain = layout.revision_chain
+    if revision_chain not in ("full", "current_only"):
+        raise invalid_input(
+            "layout revision_chain must be full or current_only", "database_layout"
+        )
     if mode == "bound" and layout.file_graph is None:
         raise invalid_input(
             "bound layout requires a complete file_graph binding", "database_layout"
@@ -259,14 +306,47 @@ def _encode_layout(layout: DatabaseLayout | None) -> str | None:
         raise invalid_input(
             "managed layout must not declare file_graph bindings", "database_layout"
         )
+
+    # schema/0005 §1：current_only 必须显式 contract v2 且只绑 nodes 单表。
+    if revision_chain == "current_only":
+        if mode != "bound":
+            raise invalid_input(
+                "revision_chain current_only is only valid with mode bound", "database_layout"
+            )
+        if layout.contract_version != 2:
+            raise invalid_input(
+                "revision_chain current_only requires an explicit contract_version 2",
+                "database_layout",
+            )
+        graph = layout.file_graph
+        if not isinstance(graph, CurrentOnlyFileGraphBinding):
+            raise invalid_input(
+                "revision_chain current_only binds only the nodes table (with content columns)",
+                "database_layout",
+            )
+        document: dict[str, object] = {
+            "mode": mode,
+            "contract_version": 2,
+            "revision_chain": "current_only",
+            "file_graph": {
+                "nodes": _table_document(graph.nodes, "nodes", _CURRENT_ONLY_NODE_FIELDS),
+            },
+        }
+        return json.dumps(document, separators=(",", ":"))
+
     if layout.contract_version != 1:
         raise invalid_input("unsupported layout contract version", "database_layout")
-    document: dict[str, object] = {
+    document = {
         "mode": mode,
         "contract_version": layout.contract_version,
     }
     if layout.file_graph is not None:
         graph = layout.file_graph
+        if not isinstance(graph, FileGraphBinding):
+            raise invalid_input(
+                'a nodes-only file_graph binding requires revision_chain "current_only"',
+                "database_layout",
+            )
         document["file_graph"] = {
             "nodes": _table_document(graph.nodes, "nodes", _NODE_FIELDS),
             "revisions": _table_document(graph.revisions, "revisions", _REVISION_FIELDS),
@@ -309,6 +389,18 @@ _METADATA_FIELDS = (
     "integrity_status",
     "content_ownership",
     "created_at",
+)
+
+_CURRENT_ONLY_NODE_FIELDS = (
+    *_NODE_FIELDS,
+    "content_text",
+    "content_key",
+    "content_hash",
+    "size_bytes",
+    "mime_type",
+    "actor",
+    "integrity_status",
+    "content_ownership",
 )
 
 

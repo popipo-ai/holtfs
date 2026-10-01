@@ -3,6 +3,7 @@ import { ClientClosedError, fromNativeError, invalidInput } from "./errors.js";
 import { NativeClientConstructor, type NativeClient } from "./native.js";
 import type {
   AdoptPolicy,
+  Capabilities,
   FileContent,
   GcOptions,
   GcReport,
@@ -116,10 +117,10 @@ export class Client {
   }
 
   async remove(path: string, recursive = false, signal?: AbortSignal): Promise<number> {
-    const decimal = await this.#run(signal, (operationId) =>
+    // D-004: the native side returns i64; a plain number keeps the JS surface simple.
+    const affected = await this.#run(signal, (operationId) =>
       this.#native.remove(operationId, path, recursive),
     );
-    const affected = Number(decimal);
     if (!Number.isSafeInteger(affected) || affected < 0) {
       throw invalidInput("native affected-node count exceeds JavaScript range", "native_boundary");
     }
@@ -167,6 +168,14 @@ export class Client {
   /** Read the current op-log watermark as a serializable savepoint token (spec 0013). */
   async savepoint(signal?: AbortSignal): Promise<Savepoint> {
     return this.#json(signal, (operationId) => this.#native.savepoint(operationId));
+  }
+
+  /**
+   * Report the workspace capability declaration (spec 0019 §6): the revision-chain
+   * profile and storage presign support, synthesized once at open.
+   */
+  async capabilities(signal?: AbortSignal): Promise<Capabilities> {
+    return this.#json(signal, (operationId) => this.#native.capabilities(operationId));
   }
 
   /** Session-level undo: forward-compensate every write after the watermark. */
@@ -399,8 +408,10 @@ export class Client {
   }
 
   #allocateOperationId(): number {
+    // D-004: the id space wraps inside the exact-integer range shared with the
+    // native i64 ABI (was 1..=2^32-1 before 0.2.0).
     for (let attempt = 0; attempt < 0xffff_ffff; attempt += 1) {
-      this.#nextOperationId = (this.#nextOperationId % 0xffff_ffff) + 1;
+      this.#nextOperationId = (this.#nextOperationId % Number.MAX_SAFE_INTEGER) + 1;
       if (!this.#activeIds.has(this.#nextOperationId)) {
         this.#activeIds.add(this.#nextOperationId);
         return this.#nextOperationId;

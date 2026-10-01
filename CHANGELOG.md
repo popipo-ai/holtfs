@@ -3,6 +3,22 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 ---
+## [Unreleased]
+
+### Breaking Changes
+
+- [**breaking**] Core port 两态化：`read_current` 返回 `CurrentContent`、`write_revision` 更名 `write_content` 并返回 `ContentWriteResult`、`UploadCommit.revision_id` 改 `Option<Uuid>`、`commit_upload` 返回 `StoredUploadResult`、`WorkspaceFs::new` 新增 `Capabilities` 参数
+- [**breaking**] `DbLayout` 两态化：`revision_chain` 档位（`full` 缺省 / `current_only` 单表 + 显式 `contract_version: 2`），full 的 fingerprint 字节不变
+- [**breaking**] 公开 DTO nullability：current_only 档位的 `Node.current_revision_id` / `NodeStat.current_revision_id` / `StagedOpResult.revision_id` 为 null；SDK 四端同步
+- [**breaking**] sdk-node ABI：`operation_id` u32→i64、`remove()` 返回 i64（D-004），TS `#allocateOperationId` 放宽至 `Number.MAX_SAFE_INTEGER` 内回绕
+
+### Features
+
+- 能力发现 `capabilities()`：core → facade → FFI → Go/Node/Python 四端
+- bound `current_only` 能力档位：门禁收窄、fixture、12 组合契约矩阵、doctor 分支、真实 PG 的 SDK 契约验收
+
+---
+
 ## [0.1.0] - 2026-08-22
 
 ### Bug Fixes

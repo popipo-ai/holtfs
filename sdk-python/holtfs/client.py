@@ -16,6 +16,7 @@ from .config import Config, duration_nanos, encode_config, nonnegative_int, posi
 from .errors import ClientClosedError, invalid_input, map_native_error
 from .types import (
     AdoptPolicy,
+    Capabilities,
     DeclareAdopt,
     FileContent,
     GcOptions,
@@ -185,6 +186,12 @@ class Client:
     async def savepoint(self) -> Savepoint:
         """Read the current op-log watermark as a serializable token (spec 0013)."""
         return await self._json(lambda operation_id: self._native.savepoint(operation_id))
+
+    async def capabilities(self) -> Capabilities:
+        """Report the workspace capability declaration (spec 0019 §6)."""
+        return await self._json(
+            lambda operation_id: self._native.capabilities(operation_id)
+        )
 
     async def undo_to(
         self,

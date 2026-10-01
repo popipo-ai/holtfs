@@ -923,6 +923,19 @@ pub struct Savepoint {
     pub created_at: DateTime<Utc>,
 }
 
+impl Savepoint {
+    /// 由持久化的分量重建 token（0013：serde JSON 是传输形状，本构造器是调用方
+    /// 侧的程序化入口；0022 Phase 7）。
+    #[must_use]
+    pub const fn new(workspace: Uuid, watermark: Uuid, created_at: DateTime<Utc>) -> Self {
+        Self {
+            workspace,
+            watermark,
+            created_at,
+        }
+    }
+}
+
 /// 冲突处理策略（0013 D3）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

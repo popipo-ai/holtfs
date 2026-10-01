@@ -54,6 +54,7 @@ class ContractFixture(TypedDict):
     undo_content_bytes: list[int]
     undo_replacement_bytes: list[int]
     undo_reverted_count: int
+    capabilities_revision_chain: str
 
 
 CONTRACT_FIXTURE = cast(
@@ -84,6 +85,14 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(CONTRACT_FIXTURE["version"], 1)
         directory = await self.client.mkdir(CONTRACT_FIXTURE["directory"], parents=True)
         self.assertEqual(directory["kind"], "directory")
+
+        # 0019 §6 parity：open 期合成的 capabilities 与 fixture 期望一致（D-impl-8）。
+        capabilities = await self.client.capabilities()
+        self.assertEqual(
+            capabilities["revision_chain"], CONTRACT_FIXTURE["capabilities_revision_chain"]
+        )
+        self.assertFalse(capabilities["presign"]["get"])
+        self.assertFalse(capabilities["presign"]["put"])
 
         source = bytearray(CONTRACT_FIXTURE["content_bytes"])
         binary = await self.client.write(

@@ -23,7 +23,8 @@ export interface NativeClient {
   readUrl(operationId: number, path: string, ttlNanos: number): Promise<string>;
   edit(operationId: number, path: string, oldText: string, newText: string, optionsJson: string): Promise<string>;
   movePath(operationId: number, source: string, destination: string): Promise<string>;
-  remove(operationId: number, path: string, recursive: boolean): Promise<string>;
+  /** D-004: the affected-node count crosses the ABI as i64 (a plain JS number). */
+  remove(operationId: number, path: string, recursive: boolean): Promise<number>;
   restore(operationId: number, path: string): Promise<void>;
   list(operationId: number, path: string): Promise<string>;
   find(operationId: number, path: string, glob: string): Promise<string>;
@@ -32,6 +33,7 @@ export interface NativeClient {
   log(operationId: number, path: string | undefined, last: number): Promise<string>;
   undo(operationId: number, path: string, revisionId: string): Promise<string>;
   savepoint(operationId: number): Promise<string>;
+  capabilities(operationId: number): Promise<string>;
   undoTo(operationId: number, savepointJson: string, optionsJson: string): Promise<string>;
   stage(operationId: number, ttlNanos: number, idempotencyKey: string | undefined): Promise<string>;
   stagingInfo(operationId: number, sessionId: string): Promise<string>;

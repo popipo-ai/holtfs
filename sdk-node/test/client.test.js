@@ -43,6 +43,12 @@ test("complete tree, history, staging, bytes, and lifecycle contract", async (t)
   const directory = await client.mkdir(fixture.directory, true);
   assert.equal(directory.kind, "directory");
 
+  // 0019 §6 parity: open-time capabilities match the fixture expectation (D-impl-8).
+  const capabilities = await client.capabilities();
+  assert.equal(capabilities.revision_chain, fixture.capabilities_revision_chain);
+  assert.equal(capabilities.presign.get, false);
+  assert.equal(capabilities.presign.put, false);
+
   const input = Buffer.from(fixture.content_bytes);
   const written = await client.write(fixture.file, input, {
     mimeType: fixture.mime_type,

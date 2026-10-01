@@ -46,6 +46,8 @@ type sdkContractFixture struct {
 	UndoContent       []byte   `json:"undo_content_bytes"`
 	UndoReplacement   []byte   `json:"undo_replacement_bytes"`
 	UndoRevertedCount int      `json:"undo_reverted_count"`
+	// CapabilitiesRevisionChain 是 open 期合成的档位期望（0022 D-impl-8：四端同 fixture 断言）。
+	CapabilitiesRevisionChain string `json:"capabilities_revision_chain"`
 }
 
 func TestVerticalFacade(t *testing.T) {
@@ -77,6 +79,19 @@ func TestVerticalFacade(t *testing.T) {
 	want := fixture.ContentBytes
 	if !bytes.Equal(content.Data, want) {
 		t.Fatalf("read bytes = %v, want %v", content.Data, want)
+	}
+
+	// 0019 §6 parity：open 期合成的 capabilities 与 fixture 期望一致（0022 D-impl-8）。
+	capabilities, err := client.Capabilities(ctx)
+	if err != nil {
+		t.Fatalf("capabilities: %v", err)
+	}
+	if capabilities.RevisionChain != RevisionChain(fixture.CapabilitiesRevisionChain) {
+		t.Fatalf("capabilities revision chain = %q, want %q",
+			capabilities.RevisionChain, fixture.CapabilitiesRevisionChain)
+	}
+	if capabilities.Presign.Get || capabilities.Presign.Put {
+		t.Fatalf("memory storage must not presign: %#v", capabilities.Presign)
 	}
 	if content.MimeType != fixture.MimeType || content.Inline {
 		t.Fatalf("read metadata = mime %q inline %t", content.MimeType, content.Inline)
@@ -195,7 +210,8 @@ func TestSavepointUndoParity(t *testing.T) {
 	}
 }
 
-func TestStructuredErrorAndLifecycle(t *testing.T) {	fixture := loadSDKContractFixture(t)
+func TestStructuredErrorAndLifecycle(t *testing.T) {
+	fixture := loadSDKContractFixture(t)
 	client := openTestClient(t)
 
 	_, err := client.Read(context.Background(), fixture.MissingPath)

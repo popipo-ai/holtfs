@@ -298,6 +298,12 @@ impl NativeClient {
         self.json_future(py, async move |bridge| bridge.savepoint(operation_id).await)
     }
 
+    fn capabilities<'py>(&self, py: Python<'py>, operation_id: u64) -> PyResult<Bound<'py, PyAny>> {
+        self.json_future(py, async move |bridge| {
+            bridge.capabilities(operation_id).await
+        })
+    }
+
     fn undo_to<'py>(
         &self,
         py: Python<'py>,

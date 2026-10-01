@@ -153,6 +153,12 @@ jobs:
         with:
           version: 0.16.0
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      # current_only 的跨语言验收（0022 Phase 7）：真实 PG 单表场景在
+      # `make test-sdk-go-contract`（Go，本仓库常驻 CI）与
+      # `make test-sdk-node-contract`（Node，sdk-golang compose 栈 +
+      # holtfs-sdk-node-glibc-test 镜像，darwin 开发机同路径可复现）；
+      # Python 侧为 tests/test_current_only.py 的 env 门控场景（复现命令见文件
+      # docstring）。CI 原生接线（services/env）留待单独评审，本 job 行为不变。
       - run: make test-sdk-node sdk-native-safety
 
   sdk-python:
