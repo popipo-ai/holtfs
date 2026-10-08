@@ -13,7 +13,9 @@ use holtfs_core::{
     ErrorCode, FsError,
     capabilities::RevisionChain,
     contract::{self, LogicalTable, UseContext},
-    layout::{CurrentOnlyNodeColumns, ValidatedFileGraph, ValidatedLayout, ValidatedTable},
+    layout::{
+        CurrentOnlyNodeColumns, ValidatedFileGraph, ValidatedLayout, ValidatedTable, quote_pg_ident,
+    },
     validate_schema_name,
 };
 use sqlx::{AnyConnection, Row as _};
@@ -40,7 +42,17 @@ pub async fn check_bound_open_gates(
         return Ok(());
     };
     tables.check_catalog(conn).await?;
-    tables.check_privileges(conn).await
+    let role = current_role(conn).await?;
+    tables.check_privileges(conn, &role).await
+}
+
+/// 连接当前角色名（runtime 自己的最小权限角色）。
+/// `current_user` 是 NAME 类型——Any 驱动不解码 NAME，显式转 text。
+async fn current_role(conn: &mut AnyConnection) -> Result<String, FsError> {
+    sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| backend_err("probe current role", e))
 }
 
 /// 按档位展开的 bound 表集（0022 Phase 5 / schema/0005 §1、0019 §7、ADR-0012 §Decision 3）。
@@ -106,18 +118,20 @@ impl<'a> BoundTables<'a> {
     }
 
     /// privilege 门全集（superuser/owner/表级授权/未映射列权限/档位 manifest 缺口）。
-    async fn check_privileges(&self, conn: &mut AnyConnection) -> Result<(), FsError> {
+    /// 所有探测针对 `role`（has_table/has_column_privilege 的 role 实参），不混用
+    /// 连接自身的 current_user（0021 §2.4 角色参数化）。
+    async fn check_privileges(&self, conn: &mut AnyConnection, role: &str) -> Result<(), FsError> {
         match self {
             Self::Full {
                 nodes,
                 revisions,
                 metadata,
             } => {
-                check_table_privileges(conn, nodes).await?;
-                check_table_privileges(conn, revisions).await?;
-                check_table_privileges(conn, metadata).await
+                check_table_privileges(conn, nodes, role).await?;
+                check_table_privileges(conn, revisions, role).await?;
+                check_table_privileges(conn, metadata, role).await
             }
-            Self::CurrentOnly { nodes } => check_table_privileges(conn, nodes).await,
+            Self::CurrentOnly { nodes } => check_table_privileges(conn, nodes, role).await,
         }
     }
 }
@@ -287,18 +301,52 @@ pub async fn bound_privileges_status(
     conn: &mut AnyConnection,
     layout: &ValidatedLayout,
 ) -> Result<(), FsError> {
+    let role = current_role(conn).await?;
+    bound_privileges_status_for_role(conn, layout, &role).await
+}
+
+/// 角色参数化的 privilege 门（0021 §2.4，`adopt verify` 用）：superuser/表级授权/
+/// 未映射列权限/manifest 缺口的全部探测针对显式 `role`，operator 的连接权限不影响结论。
+///
+/// # Errors
+/// `invalid_input`：role 不是合法标识符或不存在；`layout_contract_violation`：门禁不过。
+pub async fn bound_privileges_status_for_role(
+    conn: &mut AnyConnection,
+    layout: &ValidatedLayout,
+    role: &str,
+) -> Result<(), FsError> {
+    validate_role(role)?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)")
+        .bind(role)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| backend_err("probe runtime role", e))?;
+    if !exists {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            format!("runtime role {role} does not exist in the target database"),
+        )
+        .with_constraint("runtime_role"));
+    }
     let Some(tables) = BoundTables::bind(layout)? else {
         return Ok(());
     };
-    tables.check_privileges(conn).await
+    tables.check_privileges(conn, role).await
+}
+
+/// runtime role 标识符校验（绑定前；constraint 指到 CLI 的 `--runtime-role`）。
+fn validate_role(role: &str) -> Result<(), FsError> {
+    validate_schema_name(role)
+        .map_err(|error| FsError::new(error.code, error.message).with_constraint("runtime_role"))
 }
 
 async fn check_table_privileges<C>(
     conn: &mut AnyConnection,
     bound: &BoundTable<'_, C>,
+    role: &str,
 ) -> Result<(), FsError> {
     let columns = probe_bound_columns(conn, bound).await?;
-    check_privileges(conn, bound, &columns).await
+    check_privileges(conn, bound, &columns, role).await
 }
 
 async fn check_table_catalog<C>(
@@ -727,25 +775,34 @@ async fn check_privileges<C>(
     conn: &mut AnyConnection,
     bound: &BoundTable<'_, C>,
     physical_columns: &[PhysicalColumn],
+    role: &str,
 ) -> Result<(), FsError> {
     let qualified = bound.physical.qualified_ref();
 
-    let rolsuper: bool = sqlx::query("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| backend_err("probe current role", e))?
-        .try_get("rolsuper")
-        .map_err(|e| backend_err("decode rolsuper", e))?;
+    let rolsuper: Option<bool> =
+        sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = $1")
+            .bind(role)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| backend_err("probe role", e))?;
+    let Some(rolsuper) = rolsuper else {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            format!("runtime role {role} does not exist in the target database"),
+        )
+        .with_constraint("runtime_role"));
+    };
     if rolsuper {
-        return Err(privilege_violation(
-            "the runtime role is a superuser; bound tables require a least-privilege role \
-             (ADR-0011)",
-        ));
+        return Err(privilege_violation(format!(
+            "role {role} is a superuser; bound tables require a least-privilege role (ADR-0011)"
+        )));
     }
 
-    // 表级权限（owner/直接授权/角色继承/PUBLIC 全部经 has_table_privilege 有效评估）。
+    // 表级权限（owner/直接授权/角色继承/PUBLIC 全部经 has_table_privilege 有效评估；
+    // role 绑定为函数首参——不拼接、不混用 current_user）。
     for privilege in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
-        let has: bool = sqlx::query_scalar("SELECT has_table_privilege($1::regclass, $2)")
+        let has: bool = sqlx::query_scalar("SELECT has_table_privilege($1, $2::regclass, $3)")
+            .bind(role)
             .bind(qualified.clone())
             .bind(privilege)
             .fetch_one(&mut *conn)
@@ -753,8 +810,8 @@ async fn check_privileges<C>(
             .map_err(|e| backend_err("probe table privilege", e))?;
         if has {
             return Err(privilege_violation(format!(
-                "the runtime role holds table-level {privilege} on {qualified} (via ownership, \
-                 direct grant, role inheritance or PUBLIC)"
+                "role {role} holds table-level {privilege} on {qualified} (via ownership, direct \
+                 grant, role inheritance or PUBLIC)"
             )));
         }
     }
@@ -766,10 +823,10 @@ async fn check_privileges<C>(
             .filter(|(c, _)| *c == *logical)
         {
             let has: bool =
-                has_column_privilege(conn, &qualified, physical_name, privilege).await?;
+                has_column_privilege(conn, &qualified, physical_name, privilege, role).await?;
             if !has {
                 return Err(privilege_violation(format!(
-                    "the runtime role lacks {privilege} on {qualified}.{physical_name} (logical \
+                    "role {role} lacks {privilege} on {qualified}.{physical_name} (logical \
                      `{logical}`, required by the privilege manifest)"
                 )));
             }
@@ -784,10 +841,10 @@ async fn check_privileges<C>(
             continue;
         }
         for privilege in ["SELECT", "INSERT", "UPDATE", "REFERENCES"] {
-            if has_column_privilege(conn, &qualified, &extra.name, privilege).await? {
+            if has_column_privilege(conn, &qualified, &extra.name, privilege, role).await? {
                 return Err(privilege_violation(format!(
-                    "the runtime role holds {privilege} on unmapped column {qualified}.{} \
-                     (business columns must be unreachable, ADR-0011)",
+                    "role {role} holds {privilege} on unmapped column {qualified}.{} (business \
+                     columns must be unreachable, ADR-0011)",
                     extra.name
                 )));
             }
@@ -801,14 +858,78 @@ async fn has_column_privilege(
     qualified: &str,
     column: &str,
     privilege: &str,
+    role: &str,
 ) -> Result<bool, FsError> {
-    sqlx::query_scalar("SELECT has_column_privilege($1::regclass, $2, $3)")
+    sqlx::query_scalar("SELECT has_column_privilege($1, $2::regclass, $3, $4)")
+        .bind(role)
         .bind(qualified)
         .bind(column)
         .bind(privilege)
         .fetch_one(&mut *conn)
         .await
         .map_err(|e| backend_err("probe column privilege", e))
+}
+
+// ---------- manifest GRANT 渲染（verify 附赠产物；0021 §2.4、0014 §9） ----------
+
+/// 按提议 layout 机械渲染 bound manifest GRANT 草案（`adopt verify` 的输出之一）。
+///
+/// 与 `crate::fixture::BoundFixture::grant_sql` 同源：descriptor manifest 按档位聚合，
+/// 逻辑→物理列映射，schema/table/column/role 全部 quote。文本只由已验证标识符与
+/// 契约权限枚举生成，不夹带 catalog 原文。managed（无绑定）返回空清单。
+///
+/// # Errors
+/// `invalid_input`：role 不是合法标识符（constraint `runtime_role`）；
+/// `internal`：descriptor 绑定违约。
+pub fn grant_statements(layout: &ValidatedLayout, role: &str) -> Result<Vec<String>, FsError> {
+    validate_role(role)?;
+    let Some(tables) = BoundTables::bind(layout)? else {
+        return Ok(Vec::new());
+    };
+    let mut statements = Vec::new();
+    match &tables {
+        BoundTables::Full {
+            nodes,
+            revisions,
+            metadata,
+        } => {
+            render_table_grants(nodes, role, &mut statements);
+            render_table_grants(revisions, role, &mut statements);
+            render_table_grants(metadata, role, &mut statements);
+        }
+        BoundTables::CurrentOnly { nodes } => render_table_grants(nodes, role, &mut statements),
+    }
+    Ok(statements)
+}
+
+/// 单表的 manifest GRANT（SELECT/INSERT/UPDATE 语境序，列序取 descriptor 序——
+/// 与 fixture 渲染逐字节同形）。
+fn render_table_grants<C>(bound: &BoundTable<'_, C>, role: &str, out: &mut Vec<String>) {
+    let manifest = contract::grant_manifest(bound.logical, bound.profile);
+    let physical = |logical: &str| {
+        bound
+            .mapped
+            .iter()
+            .find(|(mapped, _)| *mapped == logical)
+            .map(|(_, physical)| *physical)
+    };
+    for privilege in ["SELECT", "INSERT", "UPDATE"] {
+        let columns: Vec<String> = manifest
+            .iter()
+            .filter(|(_, granted)| *granted == privilege)
+            .filter_map(|(logical, _)| physical(logical))
+            .map(quote_pg_ident)
+            .collect();
+        if columns.is_empty() {
+            continue;
+        }
+        out.push(format!(
+            "GRANT {privilege} ({}) ON {} TO {}",
+            columns.join(", "),
+            bound.physical.qualified_ref(),
+            quote_pg_ident(role)
+        ));
+    }
 }
 
 // ---------- fingerprint claim（schema/0004 §3：claim 归 migrate，open/doctor 只读） ----------
@@ -1160,5 +1281,52 @@ mod tests {
         ] {
             assert!(joined.contains(expected), "missing token {expected}");
         }
+    }
+
+    // ---- 0021 §2.4：verify 的 manifest GRANT 草案渲染器 ----
+
+    #[test]
+    fn grant_statements_match_the_full_fixture_renderer() {
+        // 同一份 layout：verify 的渲染必须与 fixture（DDL/layout/GRANT 同源机制）逐字节一致。
+        let fixture = crate::fixture::emit_file_graph_fixture("host_full").expect("fixture");
+        let validated = fixture
+            .layout
+            .validate(holtfs_core::Dialect::Postgres)
+            .expect("fixture layout validates");
+        let statements = grant_statements(&validated, "runtime_role").expect("grants");
+        assert_eq!(statements, fixture.grant_sql("runtime_role"));
+        assert!(!statements.is_empty());
+    }
+
+    #[test]
+    fn grant_statements_match_the_current_only_fixture_renderer() {
+        let fixture = crate::fixture::emit_current_only_fixture("host_co").expect("fixture");
+        let validated = fixture
+            .layout
+            .validate(holtfs_core::Dialect::Postgres)
+            .expect("fixture layout validates");
+        let statements = grant_statements(&validated, "runtime_role").expect("grants");
+        assert_eq!(statements, fixture.grant_sql("runtime_role"));
+        assert!(!statements.is_empty());
+    }
+
+    #[test]
+    fn grant_statements_validate_role_and_skip_managed() {
+        let layout = validated();
+        let error = grant_statements(&layout, "bad;role").expect_err("invalid role must fail");
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        assert_eq!(error.constraint.as_deref(), Some("runtime_role"));
+
+        let managed: DbLayout =
+            serde_json::from_str(r#"{"mode": "managed"}"#).expect("managed json");
+        let managed = managed
+            .validate(holtfs_core::Dialect::Postgres)
+            .expect("managed layout validates");
+        assert!(
+            grant_statements(&managed, "runtime_role")
+                .expect("managed grants")
+                .is_empty(),
+            "managed layout carries no bound grants"
+        );
     }
 }

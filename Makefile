@@ -38,6 +38,7 @@ test-contract:
 	@cargo test -p holtfs --test contract_matrix --all-features --locked -- --ignored --nocapture
 	@cargo test -p holtfs --test layout_gates --all-features --locked -- --ignored --nocapture
 	@cargo test -p holtfs-cli --test doctor_contract --all-features --locked -- --ignored --nocapture
+	@cargo test -p holtfs-cli --test adopt_contract --all-features --locked -- --ignored --nocapture
 
 # legacy-adoption 示例的端到端回归（0018 Phase 7；与 README 步骤等价，逐项断言）。
 # 覆盖：baseline → doctor 投票 FAIL → migrate claim → 原地合约化 → doctor PASS →

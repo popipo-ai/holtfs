@@ -31,7 +31,7 @@
 ### 2.1 总体流程
 
 ```text
-holtfs adopt scan --db <operator-dsn> --schema legacy --managed-schema holtfs
+holtfs adopt scan --operator-db <operator-dsn> --host-schema legacy --managed-schema holtfs
         │  结构化 catalog JSON（不含原始定义/字面量，版本化契约）
         ▼
 LLM（adoption skill 引导）：候选表识别 → 映射表 → 四结局决策
@@ -45,7 +45,7 @@ operator: holtfs migrate up --config <managed-provision.yaml>
 宿主应用 additive SQL + managed 与 bound 的 runtime 角色授权
         │  宿主自己的 migration 体系；bound 表 DDL 归宿主
         ▼
-holtfs adopt verify --db <operator-dsn> --layout <layout.yaml>
+holtfs adopt verify --operator-db <operator-dsn> --layout <layout.yaml>
                    --runtime-role <role> --managed-schema holtfs
         │  失败则带结构化报告回 LLM 迭代；未 claim 为 PENDING
         ▼
@@ -63,8 +63,8 @@ holtfs doctor --config <runtime.yaml>（全量证据）→ open
 
 新 `crates/cli/src/adopt.rs`（与 `doctor.rs` 平级），`Command::Adopt { Scan | Verify }` 子命令族。
 
-- **连接与权限**：`--db`（operator DSN，flag/env，与 runtime 配置分离；不从 runtime 配置隐式取连接）。scan 使用具备目标 catalog 可见性的只读 operator 角色，不要求业务表行数据的 SELECT 权限。不能把 `information_schema` 因权限过滤后的残缺结果当成完整 catalog；权限或可见性不足时结构化失败，不静默省略表/列。
-- **范围**：`--schema <name>` 必填，可重复；`--managed-schema <name>` 默认 `holtfs`，自定义部署须显式传入实际值。不默认扫全库；拒绝扫描 `pg_catalog`/`information_schema` 及指定的 managed schema。
+- **连接与权限**：`--operator-db`（operator DSN，flag/env `HOLTFS_ADOPT_DB`，与 runtime 配置分离；不从 runtime 配置隐式取连接）。命名说明：`--db`/`--schema` 与全局 flag 别名冲突，scan/verify 的 operator 前缀 flag（`--operator-db`/`--host-schema`）同时强化 D21-7 的凭证分离语义。scan 使用具备目标 catalog 可见性的只读 operator 角色，不要求业务表行数据的 SELECT 权限。不能把 `information_schema` 因权限过滤后的残缺结果当成完整 catalog；权限或可见性不足时结构化失败，不静默省略表/列。
+- **范围**：`--host-schema <name>` 必填，可重复；`--managed-schema <name>` 默认 `holtfs`，自定义部署须显式传入实际值。不默认扫全库；拒绝扫描 `pg_catalog`/`information_schema` 及指定的 managed schema。
 - **仅 PostgreSQL**：SQLite DSN → 结构化 `unsupported`（bound 仅 PG，0014 D2；SQLite 无接管场景）。
 - **metadata-only（硬纪律，R1 延伸）**：查询限定为描述 schema/表/列/类型/约束/索引/trigger/rule/继承关系的 catalog 字段；**永不 `SELECT` 任何业务表的行**，不读取统计样本、最常见值、直方图、注释、函数体或凭证 catalog。行数只给 `pg_class.reltuples` 估计值，不 `COUNT(*)`。
 - **结构化输出白名单**：只输出标识符、类型族、布尔事实、列关系、已知规则编号与三态判定；DEFAULT/生成表达式仅输出是否存在，trigger/rule 仅输出数量等结构事实。原始 DEFAULT/CHECK/index/trigger/rule 定义及其字面量、enum 标签一律不进入 JSON、human 渲染、日志或错误。v1 不提供原始定义输出模式。
@@ -124,7 +124,7 @@ R5 的依据：PostgreSQL 的 [catalog 信息函数](https://www.postgresql.org/
 
 ### 2.4 `holtfs adopt verify`
 
-对一份**提议的** layout YAML（含 `revision_chain` 档位）做 dry-run 门禁。`--db`、`--layout`、`--runtime-role`、`--managed-schema` 为显式输入；`--layout` 是 DbLayout YAML，角色与 managed schema 不从该文件或 operator 当前角色推断。连接前校验 layout/schema/角色标识符，权限查询绑定参数，生成 GRANT 时 quote 标识符。
+对一份**提议的** layout YAML（含 `revision_chain` 档位）做 dry-run 门禁。`--operator-db`、`--layout`、`--runtime-role`、`--managed-schema` 为显式输入；`--layout` 是 DbLayout YAML，角色与 managed schema 不从该文件或 operator 当前角色推断。连接前校验 layout/schema/角色标识符，权限查询绑定参数，生成 GRANT 时 quote 标识符。
 
 - 复用 `holtfs-schema` 的 catalog/privilege 探测（`bound_catalog_status` / `bound_privileges_status` 族），按提议 profile 的完整列集和约束输出 doctor 风格逐项 PASS/FAIL 报告。每 FAIL 只输出检查编号、相关标识符、预期结构和固定模板修复指引（缺哪列、类型族不符、哪条 GRANT 缺失），不附实际表达式、字面量或底层数据库错误原文；JSON/human/日志遵守同一白名单。
 - **未知不是反例，也不是通过**：内部结论 `unknown` 在报告中保留原因类别（例如不支持的表达式形态），对应门禁 FAIL，错误使用 `layout_contract_violation`，说明“尚不能证明满足契约”，不得声称已证明违反某条约束。operator 在本地检查或应用经审阅的规范约束后重跑；只把结构化报告交回 LLM。

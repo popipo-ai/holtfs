@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use holtfs::{ErrorCode, FsError, ShellExecution};
 use serde_json::Value;
 
+mod adopt;
 pub mod config;
 pub mod demo;
 pub mod doctor;
@@ -43,6 +44,12 @@ pub enum Command {
     },
     /// Check database, schema, storage, presign, permissions, and orphan visibility.
     Doctor,
+    /// Scan host catalogs and dry-run proposed bound layouts for adoption.
+    Adopt {
+        /// Adoption operation.
+        #[command(subcommand)]
+        command: adopt::AdoptCommand,
+    },
     /// Run a zero-dependency in-process semantic demonstration.
     Demo,
     /// Execute a restricted workspace shell command or start an interactive session.
@@ -167,6 +174,7 @@ pub async fn execute(cli: &Cli) -> Result<CommandResult, FsError> {
             let config = config::load(&cli.config)?;
             Ok(doctor::run(&config).await)
         }
+        Command::Adopt { command } => adopt::run(command).await,
         Command::Migrate { command } => {
             let config = config::load(&cli.config)?;
             match command {

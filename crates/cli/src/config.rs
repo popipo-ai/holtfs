@@ -272,7 +272,8 @@ fn load_with_environment(
 }
 
 /// 从 YAML 文件加载 `DbLayout`（含 mode/file_graph 的完整 layout 文档）。
-fn load_layout_file(path: &std::path::Path) -> Result<holtfs::DbLayout, FsError> {
+/// `pub(crate)`：`adopt verify` 的 `--layout` 复用同一加载与脱敏路径。
+pub(crate) fn load_layout_file(path: &std::path::Path) -> Result<holtfs::DbLayout, FsError> {
     Config::builder()
         .add_source(
             File::from(path.to_path_buf())

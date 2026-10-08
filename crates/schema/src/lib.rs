@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bound;
+pub mod catalog_scan;
 #[doc(hidden)]
 pub mod fixture;
 
