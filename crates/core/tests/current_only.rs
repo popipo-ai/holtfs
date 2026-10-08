@@ -50,47 +50,57 @@ impl StorageAdapter for FakeStorage {
         }
     }
 
-    async fn put(&self, key: &str, data: Bytes, _mime: &str) -> Result<(), FsError> {
+    async fn put(
+        &self,
+        key: &holtfs_core::ObjectLocator,
+        data: Bytes,
+        _mime: &str,
+    ) -> Result<(), FsError> {
         self.puts.fetch_add(1, Ordering::Relaxed);
         self.objects
             .lock()
             .expect("storage lock")
-            .insert(key.to_string(), (data, Utc::now()));
+            .insert(key.key().to_string(), (data, Utc::now()));
         Ok(())
     }
 
     async fn get(
         &self,
-        key: &str,
+        key: &holtfs_core::ObjectLocator,
         _range: Option<Range<u64>>,
         _max_bytes: NonZeroU64,
     ) -> Result<Bytes, FsError> {
         self.objects
             .lock()
             .expect("storage lock")
-            .get(key)
+            .get(key.key())
             .map(|(data, _)| data.clone())
-            .ok_or_else(|| FsError::new(ErrorCode::NotFound, format!("object {key} is missing")))
+            .ok_or_else(|| {
+                FsError::new(
+                    ErrorCode::NotFound,
+                    format!("object {} is missing", key.key()),
+                )
+            })
     }
 
-    async fn head(&self, key: &str) -> Result<ObjectInfo, FsError> {
+    async fn head(&self, key: &holtfs_core::ObjectLocator) -> Result<ObjectInfo, FsError> {
         self.heads.fetch_add(1, Ordering::Relaxed);
         let objects = self.objects.lock().expect("storage lock");
-        let Some((data, last_modified)) = objects.get(key) else {
+        let Some((data, last_modified)) = objects.get(key.key()) else {
             return Err(FsError::new(
                 ErrorCode::NotFound,
-                format!("object {key} is missing"),
+                format!("object {} is missing", key.key()),
             ));
         };
         Ok(ObjectInfo::new(
-            key.to_string(),
+            key.key().to_string(),
             data.len() as u64,
             *last_modified,
             None,
         ))
     }
 
-    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError> {
+    async fn get_stream(&self, key: &holtfs_core::ObjectLocator) -> Result<ByteStream, FsError> {
         let data = self.get(key, None, NonZeroU64::MAX).await?;
         Ok(Box::pin(futures::stream::once(async move { Ok(data) })))
     }
@@ -114,31 +124,43 @@ impl StorageAdapter for FakeStorage {
         Box::pin(futures::stream::iter(items))
     }
 
-    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError> {
+    async fn copy(
+        &self,
+        from: &holtfs_core::ObjectLocator,
+        to: &holtfs_core::ObjectLocator,
+    ) -> Result<(), FsError> {
         let data = self.get(from, None, NonZeroU64::MAX).await?;
         self.put(to, data, "application/octet-stream").await
     }
 
-    async fn presign_get(&self, key: &str, _ttl: Duration) -> Result<String, FsError> {
+    async fn presign_get(
+        &self,
+        key: &holtfs_core::ObjectLocator,
+        _ttl: Duration,
+    ) -> Result<String, FsError> {
         Err(FsError::unsupported(
-            format!("presign_get for {key}"),
+            format!("presign_get for {}", key.key()),
             "fake storage",
         ))
     }
 
-    async fn presign_put(&self, key: &str, _ttl: Duration) -> Result<String, FsError> {
+    async fn presign_put(
+        &self,
+        key: &holtfs_core::ObjectLocator,
+        _ttl: Duration,
+    ) -> Result<String, FsError> {
         self.presign_puts.fetch_add(1, Ordering::Relaxed);
         if !*self.presign.lock().expect("presign lock") {
             return Err(FsError::unsupported(
-                format!("presign_put for {key}"),
+                format!("presign_put for {}", key.key()),
                 "fake storage",
             ));
         }
-        Ok(format!("fake://presign-put/{key}"))
+        Ok(format!("fake://presign-put/{}", key.key()))
     }
 
-    async fn delete(&self, key: &str) -> Result<(), FsError> {
-        self.objects.lock().expect("storage lock").remove(key);
+    async fn delete(&self, key: &holtfs_core::ObjectLocator) -> Result<(), FsError> {
+        self.objects.lock().expect("storage lock").remove(key.key());
         Ok(())
     }
 }
@@ -989,7 +1011,7 @@ async fn explicit_base_is_rejected_before_any_side_effect() {
 
     storage
         .put(
-            "objects/one",
+            &holtfs_core::ObjectLocator::borrowed("objects/one").expect("borrowed locator"),
             Bytes::from_static(b"blob"),
             "application/octet-stream",
         )
@@ -1250,7 +1272,15 @@ async fn gc_orphans_runs_and_protects_referenced_content() {
     )
     .await
     .expect("write external file");
-    assert!(storage.head(&format!("content/{sha256}")).await.is_ok());
+    assert!(
+        storage
+            .head(
+                &holtfs_core::ObjectLocator::managed(format!("content/{sha256}"))
+                    .expect("managed locator")
+            )
+            .await
+            .is_ok()
+    );
     // 越过 grace 使对象成为候选；引用扫描必须保护它（current_only 语义含 tombstone）。
     tokio::time::sleep(Duration::from_millis(2)).await;
     let report = fs
@@ -1301,7 +1331,12 @@ async fn upload_finalize_replays_the_envelope_receipt() {
         .expect("request upload without base");
     storage
         .put(
-            &format!("staging/{}/{}", fs.workspace_id(), ticket.upload_id),
+            &holtfs_core::ObjectLocator::managed(format!(
+                "staging/{}/{}",
+                fs.workspace_id(),
+                ticket.upload_id
+            ))
+            .expect("managed locator"),
             Bytes::from_static(body),
             "application/octet-stream",
         )

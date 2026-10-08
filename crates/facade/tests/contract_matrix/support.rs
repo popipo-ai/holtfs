@@ -22,7 +22,8 @@ use bytes::Bytes;
 use futures::TryStreamExt as _;
 use holtfs_core::{
     Actor, ByteStream, ContentWriteResult, CurrentContent, DbAdapter, ErrorCode, FsError,
-    ObjectInfoStream, OpCtx, Revision, S3Config, StorageAdapter, StorageCaps, WorkspacePath,
+    ObjectInfoStream, ObjectLocator, OpCtx, Revision, S3Config, StorageAdapter, StorageCaps,
+    WorkspacePath,
 };
 use holtfs_db::{PostgresAdapter, SqliteAdapter};
 use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
@@ -79,7 +80,43 @@ impl fmt::Display for StorageKind {
 
 pub(crate) struct StorageFixture {
     pub(crate) adapter: Arc<dyn StorageAdapter>,
-    pub(crate) _local_root: Option<TempDir>,
+    seeder: BorrowedSeeder,
+    _local_root: Option<TempDir>,
+}
+
+/// D-impl-4：borrowed 种子一律带外播种（port 的 `put(Borrowed)` 被 §2.4 拒绝）——
+/// memory/s3 用 adapter 的 doc-hidden inherent seed；local 直接写 root 下文件。
+enum BorrowedSeeder {
+    Memory(MemoryAdapter),
+    LocalFs(std::path::PathBuf),
+    S3(Arc<S3Adapter>),
+}
+
+impl StorageFixture {
+    /// 带外播种 borrowed 对象（位于 managed 命名空间之外——D-impl-2 回归的前提）。
+    pub(crate) async fn seed_borrowed(&self, key: &str, data: Bytes, mime: &str) -> Result<()> {
+        match &self.seeder {
+            BorrowedSeeder::Memory(adapter) => adapter
+                .seed_object(key, data, mime)
+                .await
+                .context("seed memory borrowed"),
+            BorrowedSeeder::LocalFs(root) => {
+                let path = root.join(key);
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .context("create local borrowed seed parent")?;
+                }
+                tokio::fs::write(&path, &data)
+                    .await
+                    .context("write local borrowed seed")
+            }
+            BorrowedSeeder::S3(adapter) => adapter
+                .seed_object(key, data, mime)
+                .await
+                .context("seed s3 borrowed"),
+        }
+    }
 }
 
 /// Fault-injection boundary for proving post-commit cleanup and GC convergence.
@@ -105,24 +142,24 @@ impl StorageAdapter for DeleteFailureStorage {
         self.inner.capabilities()
     }
 
-    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError> {
+    async fn put(&self, key: &ObjectLocator, data: Bytes, mime: &str) -> Result<(), FsError> {
         self.inner.put(key, data, mime).await
     }
 
     async fn get(
         &self,
-        key: &str,
+        key: &ObjectLocator,
         range: Option<Range<u64>>,
         max_bytes: NonZeroU64,
     ) -> Result<Bytes, FsError> {
         self.inner.get(key, range, max_bytes).await
     }
 
-    async fn head(&self, key: &str) -> Result<holtfs_core::ObjectInfo, FsError> {
+    async fn head(&self, key: &ObjectLocator) -> Result<holtfs_core::ObjectInfo, FsError> {
         self.inner.head(key).await
     }
 
-    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError> {
+    async fn get_stream(&self, key: &ObjectLocator) -> Result<ByteStream, FsError> {
         self.inner.get_stream(key).await
     }
 
@@ -130,20 +167,20 @@ impl StorageAdapter for DeleteFailureStorage {
         self.inner.list_stream(prefix)
     }
 
-    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError> {
+    async fn copy(&self, from: &ObjectLocator, to: &ObjectLocator) -> Result<(), FsError> {
         self.inner.copy(from, to).await
     }
 
-    async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
+    async fn presign_get(&self, key: &ObjectLocator, ttl: Duration) -> Result<String, FsError> {
         self.inner.presign_get(key, ttl).await
     }
 
-    async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError> {
+    async fn presign_put(&self, key: &ObjectLocator, ttl: Duration) -> Result<String, FsError> {
         self.inner.presign_put(key, ttl).await
     }
 
-    async fn delete(&self, key: &str) -> Result<(), FsError> {
-        if key == self.failed_key && self.enabled.load(Ordering::Relaxed) {
+    async fn delete(&self, key: &ObjectLocator) -> Result<(), FsError> {
+        if key.key() == self.failed_key && self.enabled.load(Ordering::Relaxed) {
             return Err(FsError::new(
                 ErrorCode::Backend,
                 "injected storage delete failure",
@@ -684,15 +721,20 @@ pub(crate) fn open_storage(
     case_id: Uuid,
 ) -> Result<StorageFixture> {
     match kind {
-        StorageKind::Memory => Ok(StorageFixture {
-            adapter: Arc::new(MemoryAdapter::new()),
-            _local_root: None,
-        }),
+        StorageKind::Memory => {
+            let adapter = MemoryAdapter::new();
+            Ok(StorageFixture {
+                adapter: Arc::new(adapter.clone()),
+                seeder: BorrowedSeeder::Memory(adapter),
+                _local_root: None,
+            })
+        }
         StorageKind::Local => {
             let root = tempfile::tempdir().context("create local storage contract root")?;
             let adapter = LocalFsAdapter::new(root.path());
             Ok(StorageFixture {
                 adapter: Arc::new(adapter),
+                seeder: BorrowedSeeder::LocalFs(root.path().to_path_buf()),
                 _local_root: Some(root),
             })
         }
@@ -705,9 +747,10 @@ pub(crate) fn open_storage(
                 .secret_access_key(S3_SECRET_KEY)
                 .prefix(format!("matrix/{case_id}"))
                 .build();
-            let adapter = S3Adapter::new(&config).context("build S3 contract adapter")?;
+            let adapter = Arc::new(S3Adapter::new(&config).context("build S3 contract adapter")?);
             Ok(StorageFixture {
-                adapter: Arc::new(adapter),
+                adapter: adapter.clone(),
+                seeder: BorrowedSeeder::S3(adapter),
                 _local_root: None,
             })
         }

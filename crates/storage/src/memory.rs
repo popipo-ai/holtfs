@@ -6,11 +6,15 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
 use holtfs_core::{
-    ByteStream, ErrorCode, FsError, ObjectInfo, ObjectInfoStream, StorageAdapter, StorageCaps,
+    ByteStream, ErrorCode, FsError, ObjectInfo, ObjectInfoStream, ObjectLocator, StorageAdapter,
+    StorageCaps, validate_object_key, validate_object_prefix,
 };
 use tokio::sync::RwLock;
 
-use crate::{bounded_read_range, validate_mime_type, validate_object_key, validate_prefix};
+use crate::{
+    bounded_read_range, locator_logical_key, reject_borrowed_write,
+    require_staging_presign_put_key, validate_mime_type,
+};
 
 #[derive(Clone, Debug)]
 struct MemoryObject {
@@ -20,7 +24,7 @@ struct MemoryObject {
 }
 
 /// 进程内内存对象存储。
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MemoryAdapter {
     objects: Arc<RwLock<BTreeMap<String, MemoryObject>>>,
 }
@@ -31,6 +35,23 @@ impl MemoryAdapter {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// 带外播种（0023 D-impl-4）：`put(Borrowed)` 被 §2.4 拒绝后，测试播种 borrowed
+    /// 对象必须绕过 port。**契约测试与 examples 专用，非生产 API**。
+    #[doc(hidden)]
+    pub async fn seed_object(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError> {
+        validate_object_key(key)?;
+        validate_mime_type(mime)?;
+        self.objects.write().await.insert(
+            key.to_string(),
+            MemoryObject {
+                data,
+                mime_type: mime.to_string(),
+                last_modified: Utc::now(),
+            },
+        );
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -39,8 +60,9 @@ impl StorageAdapter for MemoryAdapter {
         StorageCaps::local()
     }
 
-    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError> {
-        validate_object_key(key)?;
+    async fn put(&self, locator: &ObjectLocator, data: Bytes, mime: &str) -> Result<(), FsError> {
+        reject_borrowed_write(locator, "put")?;
+        let key = locator_logical_key(locator)?;
         validate_mime_type(mime)?;
         self.objects.write().await.insert(
             key.to_string(),
@@ -55,11 +77,11 @@ impl StorageAdapter for MemoryAdapter {
 
     async fn get(
         &self,
-        key: &str,
+        locator: &ObjectLocator,
         range: Option<Range<u64>>,
         max_bytes: NonZeroU64,
     ) -> Result<Bytes, FsError> {
-        validate_object_key(key)?;
+        let key = locator_logical_key(locator)?;
         let objects = self.objects.read().await;
         let Some(object) = objects.get(key) else {
             return Err(FsError::not_found(format!("object {key}")));
@@ -78,8 +100,8 @@ impl StorageAdapter for MemoryAdapter {
         Ok(object.data.slice(start..end))
     }
 
-    async fn head(&self, key: &str) -> Result<ObjectInfo, FsError> {
-        validate_object_key(key)?;
+    async fn head(&self, locator: &ObjectLocator) -> Result<ObjectInfo, FsError> {
+        let key = locator_logical_key(locator)?;
         let objects = self.objects.read().await;
         let Some(object) = objects.get(key) else {
             return Err(FsError::not_found(format!("object {key}")));
@@ -98,8 +120,8 @@ impl StorageAdapter for MemoryAdapter {
         ))
     }
 
-    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError> {
-        validate_object_key(key)?;
+    async fn get_stream(&self, locator: &ObjectLocator) -> Result<ByteStream, FsError> {
+        let key = locator_logical_key(locator)?;
         let objects = self.objects.read().await;
         let Some(object) = objects.get(key) else {
             return Err(FsError::not_found(format!("object {key}")));
@@ -109,7 +131,7 @@ impl StorageAdapter for MemoryAdapter {
     }
 
     fn list_stream(&self, prefix: &str) -> ObjectInfoStream {
-        if let Err(error) = validate_prefix(prefix) {
+        if let Err(error) = validate_object_prefix(prefix) {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
         let initial = (Arc::clone(&self.objects), prefix.to_string(), None);
@@ -148,9 +170,11 @@ impl StorageAdapter for MemoryAdapter {
         ))
     }
 
-    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError> {
-        validate_object_key(from)?;
-        validate_object_key(to)?;
+    async fn copy(&self, from: &ObjectLocator, to: &ObjectLocator) -> Result<(), FsError> {
+        reject_borrowed_write(from, "copy")?;
+        reject_borrowed_write(to, "copy")?;
+        let from = locator_logical_key(from)?;
+        let to = locator_logical_key(to)?;
         let mut objects = self.objects.write().await;
         let Some(source) = objects.get(from).cloned() else {
             return Err(FsError::not_found(format!("object {from}")));
@@ -168,24 +192,33 @@ impl StorageAdapter for MemoryAdapter {
         Ok(())
     }
 
-    async fn presign_get(&self, key: &str, _ttl: Duration) -> Result<String, FsError> {
-        validate_object_key(key)?;
+    async fn presign_get(
+        &self,
+        locator: &ObjectLocator,
+        _ttl: Duration,
+    ) -> Result<String, FsError> {
+        let key = locator_logical_key(locator)?;
         Err(FsError::unsupported(
             format!("presign_get for {key}"),
             "memory",
         ))
     }
 
-    async fn presign_put(&self, key: &str, _ttl: Duration) -> Result<String, FsError> {
-        validate_object_key(key)?;
+    async fn presign_put(
+        &self,
+        locator: &ObjectLocator,
+        _ttl: Duration,
+    ) -> Result<String, FsError> {
+        let key = require_staging_presign_put_key(locator)?;
         Err(FsError::unsupported(
             format!("presign_put for {key}"),
             "memory",
         ))
     }
 
-    async fn delete(&self, key: &str) -> Result<(), FsError> {
-        validate_object_key(key)?;
+    async fn delete(&self, locator: &ObjectLocator) -> Result<(), FsError> {
+        reject_borrowed_write(locator, "delete")?;
+        let key = locator_logical_key(locator)?;
         self.objects.write().await.remove(key);
         Ok(())
     }

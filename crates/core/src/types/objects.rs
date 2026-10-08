@@ -25,7 +25,6 @@ pub enum IntegrityStatus {
     /// The adopt caller declared the digest; HoltFS only checked object size.
     Declared,
 }
-
 impl IntegrityStatus {
     /// Stable schema representation.
     #[must_use]
@@ -97,6 +96,159 @@ impl TryFrom<&str> for ContentOwnership {
 impl fmt::Display for ContentOwnership {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+// ---------- ObjectLocator 与对象 key 校验（0015 §2.1/§2.4；0023 D-impl-3 单一事实源） ----------
+
+/// 校验逻辑对象 key 的字符规则（reject, don't sanitize）。
+///
+/// 所有后端共享同一语法（storage 此前私有实现的同源上移）：不带前导 `/`、不含 NUL、
+/// 禁止空段与 `.`/`..` 段。adapter 入口与 locator 构造器共用本函数——语义漂移
+/// （如 local-fs 接受绝对路径而 S3 静默去掉前导 `/`）在编译期不可能发生。
+pub fn validate_object_key(key: &str) -> Result<(), FsError> {
+    validate_object_key_shape(key, false, false)
+}
+
+/// 校验 list/config 用的逻辑前缀（允许空串与末尾 `/`）。
+pub fn validate_object_prefix(prefix: &str) -> Result<(), FsError> {
+    validate_object_key_shape(prefix, true, true)
+}
+
+fn validate_object_key_shape(
+    key: &str,
+    allow_empty: bool,
+    allow_trailing_slash: bool,
+) -> Result<(), FsError> {
+    if key.is_empty() {
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err(FsError::new(
+                ErrorCode::InvalidPath,
+                "object key must not be empty",
+            ))
+        };
+    }
+    if key.starts_with('/') || key.contains('\0') {
+        return Err(FsError::new(
+            ErrorCode::InvalidPath,
+            format!("invalid object key: {key:?}"),
+        ));
+    }
+    let segments: Vec<_> = key.split('/').collect();
+    let last = segments.len().saturating_sub(1);
+    for (index, segment) in segments.iter().enumerate() {
+        if segment.is_empty() && allow_trailing_slash && index == last {
+            continue;
+        }
+        if segment.is_empty() || matches!(*segment, "." | "..") {
+            return Err(FsError::new(
+                ErrorCode::InvalidPath,
+                format!("invalid object key: {key:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 保留前缀判定（`content/` 与 `staging/` 是 HoltFS 的 managed 命名空间）：
+/// locator 构造器、adapter 入口复检、`NewRevision::validate_committed`、adopt 的
+/// borrowed key 拒绝共用本函数——此前散在两处的同一规则（0023 D-impl-3）。
+#[must_use]
+pub fn is_reserved_object_key(key: &str) -> bool {
+    key == "content"
+        || key.starts_with("content/")
+        || key == "staging"
+        || key.starts_with("staging/")
+}
+
+/// 对象在存储后端的定位符（0015 §2.1）。core 由 revision 的 `content_ownership`
+/// 重建；调用方与 adapter 都**不得按字符串前缀猜测所有权**。
+///
+/// 变体字段公开（与类型同可见性），因此构造器校验只是 DX 层（早失败、好错误消息）；
+/// 安全层是各 storage adapter 入口的复检（§2.4，不依赖调用方自觉，0023 D-impl-3）。
+/// runtime 派生类型：不进 serde、不进持久载荷、不进 FFI。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectLocator {
+    /// HoltFS 管理的逻辑 key（保留前缀 `content/` 或 `staging/`）；
+    /// adapter 负责叠加后端前缀。
+    Managed {
+        /// 逻辑 key（`content/<sha256>` 或 `staging/<ws>/<upload-id>` 等）。
+        logical_key: String,
+    },
+    /// 宿主 bucket 内既有对象的原始 key（borrowed adopt）；adapter 永不叠加前缀、
+    /// 永不 delete（§2.4）。
+    Borrowed {
+        /// 原始对象 key（禁止保留前缀）。
+        object_key: String,
+    },
+}
+
+impl ObjectLocator {
+    /// 构造 Managed locator（构造即校验：字符规则 + 必须落在保留前缀）。
+    ///
+    /// # Errors
+    /// `invalid_path`：key 语法非法；`invalid_input`：不在 `content/`/`staging/` 前缀。
+    pub fn managed(logical_key: impl Into<String>) -> Result<Self, FsError> {
+        let logical_key = logical_key.into();
+        validate_object_key(&logical_key)?;
+        if !(logical_key.starts_with("content/") || logical_key.starts_with("staging/")) {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "managed object key must use the reserved content/ or staging/ prefix: \
+                     {logical_key}"
+                ),
+            )
+            .with_constraint("managed_key_prefix"));
+        }
+        Ok(Self::Managed { logical_key })
+    }
+
+    /// 构造 Borrowed locator（构造即校验：字符规则 + 禁止保留前缀）。
+    ///
+    /// # Errors
+    /// `invalid_path`：key 语法非法；`invalid_input`：占用保留前缀。
+    pub fn borrowed(object_key: impl Into<String>) -> Result<Self, FsError> {
+        let object_key = object_key.into();
+        validate_object_key(&object_key)?;
+        if is_reserved_object_key(&object_key) {
+            return Err(FsError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "borrowed object key cannot use the reserved content/ or staging/ prefix: \
+                     {object_key}"
+                ),
+            )
+            .with_constraint("borrowed_key_reserved_prefix"));
+        }
+        Ok(Self::Borrowed { object_key })
+    }
+
+    /// core 调用点的唯一重建规则（0015 §2.1）：`Managed → Managed(content_key)`，
+    /// `Borrowed → Borrowed(content_key)`；inline revision 不触 storage，无 locator。
+    ///
+    /// # Errors
+    /// 与 [`Self::managed`] / [`Self::borrowed`] 相同——DB 读回的 key 理论上已被
+    /// `NewRevision::validate_committed` 校验过，构造失败即数据损坏，按结构化错误上抛。
+    pub fn for_revision_content(
+        content_key: &str,
+        ownership: ContentOwnership,
+    ) -> Result<Self, FsError> {
+        match ownership {
+            ContentOwnership::Managed => Self::managed(content_key),
+            ContentOwnership::Borrowed => Self::borrowed(content_key),
+        }
+    }
+
+    /// 逻辑 key（错误消息/`ObjectInfo.key` 用——永不带后端物理前缀）。
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Managed { logical_key } => logical_key,
+            Self::Borrowed { object_key } => object_key,
+        }
     }
 }
 
@@ -1168,5 +1320,104 @@ mod tests {
             .expect_err("oversized DB reference batches must fail");
         assert_eq!(error.code, ErrorCode::InvalidInput);
         assert_eq!(error.constraint.as_deref(), Some("gc_batch_size"));
+    }
+}
+
+#[cfg(test)]
+mod locator_tests {
+    use super::*;
+
+    #[test]
+    fn managed_locator_requires_a_reserved_prefix() {
+        for valid in ["content/abc", "staging/ws/upload-1", "staging/a/b/c"] {
+            let locator = ObjectLocator::managed(valid).expect("reserved prefix");
+            assert_eq!(locator.key(), valid);
+        }
+        for invalid in [
+            "prod/a.png",
+            "content",
+            "staging",
+            "contentx/abc",
+            "",
+            "/content/abc",
+        ] {
+            let error = ObjectLocator::managed(invalid).expect_err("off-prefix must fail");
+            assert!(
+                matches!(error.code, ErrorCode::InvalidInput | ErrorCode::InvalidPath),
+                "{invalid}: {error:?}"
+            );
+        }
+        // 保留前缀外的 key → managed_key_prefix；语法非法 → InvalidPath。
+        let off = ObjectLocator::managed("prod/a.png").expect_err("off-prefix");
+        assert_eq!(off.code, ErrorCode::InvalidInput);
+        assert_eq!(off.constraint.as_deref(), Some("managed_key_prefix"));
+        let bad = ObjectLocator::managed("content/a//b").expect_err("empty segment");
+        assert_eq!(bad.code, ErrorCode::InvalidPath);
+    }
+
+    #[test]
+    fn borrowed_locator_rejects_reserved_prefixes() {
+        let locator = ObjectLocator::borrowed("prod/a.png").expect("borrowed");
+        assert_eq!(locator.key(), "prod/a.png");
+        for reserved in ["content", "content/abc", "staging", "staging/ws/1"] {
+            let error = ObjectLocator::borrowed(reserved).expect_err("reserved must fail");
+            assert_eq!(error.code, ErrorCode::InvalidInput, "{reserved}");
+            assert_eq!(
+                error.constraint.as_deref(),
+                Some("borrowed_key_reserved_prefix"),
+                "{reserved}"
+            );
+        }
+        let bad = ObjectLocator::borrowed("a/./b").expect_err("dot segment");
+        assert_eq!(bad.code, ErrorCode::InvalidPath);
+    }
+
+    #[test]
+    fn for_revision_content_rebuilds_from_ownership_never_prefix_guessing() {
+        // core 唯一重建规则（0015 §2.1）：按 content_ownership 而非字符串前缀。
+        let managed = ObjectLocator::for_revision_content("content/abc", ContentOwnership::Managed)
+            .expect("managed rebuild");
+        assert_eq!(managed, ObjectLocator::managed("content/abc").expect("ok"));
+        let borrowed =
+            ObjectLocator::for_revision_content("imports/existing.bin", ContentOwnership::Borrowed)
+                .expect("borrowed rebuild");
+        assert_eq!(
+            borrowed,
+            ObjectLocator::borrowed("imports/existing.bin").expect("ok")
+        );
+        // 数据损坏（ownership 与 key 前缀矛盾）→ 结构化错误，不静默猜。
+        assert!(
+            ObjectLocator::for_revision_content("prod/a.png", ContentOwnership::Managed).is_err()
+        );
+        assert!(
+            ObjectLocator::for_revision_content("content/abc", ContentOwnership::Borrowed).is_err()
+        );
+    }
+
+    #[test]
+    fn object_key_validation_matches_the_shared_character_rules() {
+        for valid in ["a", "a/b/c", "staging/ws/upload"] {
+            assert!(validate_object_key(valid).is_ok(), "{valid}");
+        }
+        for invalid in ["", "/abs", "a//b", "a/./b", "a/../b", "nul\0key", ".", ".."] {
+            assert_eq!(
+                validate_object_key(invalid).expect_err("invalid key").code,
+                ErrorCode::InvalidPath,
+                "{invalid:?}"
+            );
+        }
+        assert!(validate_object_prefix("").is_ok());
+        assert!(validate_object_prefix("staging/").is_ok());
+        assert!(validate_object_prefix("a//b").is_err());
+        for (key, reserved) in [
+            ("content", true),
+            ("content/abc", true),
+            ("staging", true),
+            ("staging/x", true),
+            ("contentx/abc", false),
+            ("prod/content/abc", false),
+        ] {
+            assert_eq!(is_reserved_object_key(key), reserved, "{key}");
+        }
     }
 }

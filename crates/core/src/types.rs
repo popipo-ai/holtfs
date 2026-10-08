@@ -13,7 +13,8 @@ use chrono::{DateTime, Utc};
 pub use objects::{
     AdoptMode, ContentDigest, ContentOwnership, CurrentOnlyWriteReceipt, GcFailure, GcOptions,
     GcReport, IntegrityStatus, MAX_REFERENCE_KEY_BATCH, NewUpload, ObjectInfo, ObjectLease,
-    StoredUploadResult, UploadCommit, UploadRequest, UploadStatus, UploadTicket,
+    ObjectLocator, StoredUploadResult, UploadCommit, UploadRequest, UploadStatus, UploadTicket,
+    is_reserved_object_key, validate_object_key, validate_object_prefix,
 };
 use serde::{Deserialize, Serialize};
 pub use staging::{
@@ -581,11 +582,7 @@ impl NewRevision {
                         }
                     }
                     ContentOwnership::Borrowed => {
-                        if content_key == "content"
-                            || content_key.starts_with("content/")
-                            || content_key == "staging"
-                            || content_key.starts_with("staging/")
-                        {
+                        if objects::is_reserved_object_key(content_key) {
                             return Err(FsError::new(
                                 ErrorCode::InvalidInput,
                                 "borrowed content cannot use the reserved content/ or staging/ \

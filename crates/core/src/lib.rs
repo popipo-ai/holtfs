@@ -51,10 +51,11 @@ pub use types::{
     Actor, AdoptMode, ConflictPolicy, ContentDigest, ContentOwnership, ContentSnapshot,
     ContentWriteResult, CurrentContent, CurrentOnlyWriteReceipt, DbReadCtx, Dialect, GcFailure,
     GcOptions, GcReport, GrepHit, IntegrityStatus, MAX_REFERENCE_KEY_BATCH, NewRevision, NewUpload,
-    Node, NodeEntry, NodeKind, ObjectInfo, ObjectLease, OpCtx, OpEntry, OpFilter, OpKind,
-    OpLogWrite, RevertedOp, Revision, RevisionContent, RevisionStatus, Savepoint, StagedCommit,
-    StagedOp, StagedOpRecord, StagedOpResult, StagingSessionInfo, StagingStatus, Storage,
-    StoredUploadResult, UndoConflict, UndoOpts, UndoReport, UploadCommit, UploadRequest,
-    UploadStatus, UploadTicket,
+    Node, NodeEntry, NodeKind, ObjectInfo, ObjectLease, ObjectLocator, OpCtx, OpEntry, OpFilter,
+    OpKind, OpLogWrite, RevertedOp, Revision, RevisionContent, RevisionStatus, Savepoint,
+    StagedCommit, StagedOp, StagedOpRecord, StagedOpResult, StagingSessionInfo, StagingStatus,
+    Storage, StoredUploadResult, UndoConflict, UndoOpts, UndoReport, UploadCommit, UploadRequest,
+    UploadStatus, UploadTicket, is_reserved_object_key, validate_object_key,
+    validate_object_prefix,
 };
 pub use undo::{savepoint, undo_to};

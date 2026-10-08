@@ -12,8 +12,8 @@ use anyhow::{Context as _, Result, ensure};
 use bytes::Bytes;
 use holtfs_core::{
     Actor, AdoptMode, ContentOwnership, DbAdapter, DbReadCtx, ErrorCode, GcOptions,
-    IntegrityStatus, Limits, NewUpload, RuntimeOptions, StorageAdapter, UploadStatus, WorkspaceFs,
-    WriteOpts,
+    IntegrityStatus, Limits, NewUpload, ObjectLocator, RuntimeOptions, StorageAdapter,
+    UploadStatus, WorkspaceFs, WriteOpts,
 };
 use uuid::Uuid;
 
@@ -237,15 +237,17 @@ pub(crate) async fn l1_adopt_error_contract(
 
 pub(crate) async fn l1_adopt_contract(
     fs: &WorkspaceFs,
-    storage: &dyn StorageAdapter,
+    storage: &StorageFixture,
     label: &str,
 ) -> Result<String> {
     let borrowed_key = format!("imports/{}/existing.bin", Uuid::new_v4());
     let body = Bytes::from_static(b"matrix borrowed bytes");
+    // D-impl-4：borrowed 种子带外播种（`put(Borrowed)` 已被 §2.4 拒绝）——同时把
+    //「borrowed 位于 managed prefix 之外」从隐式约定升级为显式结构（D-impl-2 前提）。
     storage
-        .put(&borrowed_key, body.clone(), "application/octet-stream")
+        .seed_borrowed(&borrowed_key, body.clone(), "application/octet-stream")
         .await
-        .context("put L1 borrowed object")?;
+        .context("seed L1 borrowed object out of band")?;
     let body_size = u64::try_from(body.len()).context("borrowed object length")?;
     l1_adopt_replay_and_cas_contract(fs, &borrowed_key, body_size, label).await?;
     ensure!(
@@ -485,7 +487,11 @@ pub(crate) async fn l1_expired_upload_gc_contract(
     .await
     .context("create expired L1 upload")?;
     storage
-        .put(&staging_key, body, "application/octet-stream")
+        .put(
+            &ObjectLocator::managed(staging_key.clone()).context("managed locator")?,
+            body,
+            "application/octet-stream",
+        )
         .await
         .context("put expired L1 upload object")?;
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -518,6 +524,8 @@ pub(crate) async fn l1_expired_upload_gc_contract(
     Ok(())
 }
 
+// 探测序列按执行序线性编排（fault 注入 → finalize → GC 收敛），拆分会割裂可见顺序。
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn l1_cleanup_failure_gc_contract(
     db: Arc<dyn DbAdapter>,
     storage: Arc<dyn StorageAdapter>,
@@ -557,7 +565,11 @@ pub(crate) async fn l1_cleanup_failure_gc_contract(
     .await
     .context("create cleanup-failure upload")?;
     storage
-        .put(&staging_key, body.clone(), "application/octet-stream")
+        .put(
+            &ObjectLocator::managed(staging_key.clone()).context("managed locator")?,
+            body.clone(),
+            "application/octet-stream",
+        )
         .await
         .context("put cleanup-failure upload")?;
     fs.finalize_upload(upload_id)
@@ -572,7 +584,7 @@ pub(crate) async fn l1_cleanup_failure_gc_contract(
         "{label}: cleanup failure changed committed upload data"
     );
     storage
-        .head(&staging_key)
+        .head(&ObjectLocator::managed(staging_key.clone()).context("managed locator")?)
         .await
         .context("staging cleanup failure did not retain its object")?;
 
@@ -581,7 +593,11 @@ pub(crate) async fn l1_cleanup_failure_gc_contract(
         let orphan_body = format!("cleanup-orphan-{label}-{index}-{}", Uuid::new_v4());
         let key = format!("content/{}", migration_checksum(&orphan_body));
         storage
-            .put(&key, Bytes::from(orphan_body), "application/octet-stream")
+            .put(
+                &ObjectLocator::managed(key.clone()).context("managed locator")?,
+                Bytes::from(orphan_body),
+                "application/octet-stream",
+            )
             .await
             .context("put multi-batch orphan")?;
         orphan_keys.push(key);
@@ -630,7 +646,7 @@ pub(crate) async fn l1_cleanup_failure_gc_contract(
 
 pub(crate) async fn l1_gc_contract(
     fs: &WorkspaceFs,
-    storage: &dyn StorageAdapter,
+    storage: &StorageFixture,
     borrowed_key: &str,
     pending_staging_key: Option<&str>,
     label: &str,
@@ -639,21 +655,23 @@ pub(crate) async fn l1_gc_contract(
     let orphan_key = format!("content/{}", migration_checksum(&orphan_body));
     let unmanaged_key = format!("unmanaged/{}", Uuid::new_v4());
     storage
+        .adapter
         .put(
-            &orphan_key,
+            &ObjectLocator::managed(orphan_key.clone()).context("managed locator")?,
             Bytes::from(orphan_body),
             "application/octet-stream",
         )
         .await
         .context("put L1 orphan object")?;
+    // D-impl-4：managed 命名空间之外的对象同样带外播种（put 只接受 Managed locator）。
     storage
-        .put(
+        .seed_borrowed(
             &unmanaged_key,
             Bytes::from_static(b"outside managed prefixes"),
             "application/octet-stream",
         )
         .await
-        .context("put unmanaged-prefix object")?;
+        .context("seed unmanaged-prefix object out of band")?;
     // 同 l1_cleanup_failure_gc_contract 的时钟粒度防御：1ns grace 要求 put 严格早于
     // GC 采样时刻。
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -670,7 +688,8 @@ pub(crate) async fn l1_gc_contract(
         "{label}: L1 GC deleted an object inside its grace period"
     );
     storage
-        .head(&orphan_key)
+        .adapter
+        .head(&ObjectLocator::managed(orphan_key.clone()).context("managed locator")?)
         .await
         .context("L1 grace check deleted its young orphan")?;
     let dry_run = fs
@@ -686,7 +705,8 @@ pub(crate) async fn l1_gc_contract(
         "{label}: L1 GC dry run missed an orphan"
     );
     storage
-        .head(&orphan_key)
+        .adapter
+        .head(&ObjectLocator::managed(orphan_key.clone()).context("managed locator")?)
         .await
         .context("L1 dry run deleted its orphan")?;
     let report = fs
@@ -703,23 +723,27 @@ pub(crate) async fn l1_gc_contract(
     );
     ensure!(
         storage
-            .head(&orphan_key)
+            .adapter
+            .head(&ObjectLocator::managed(orphan_key.clone()).context("managed locator")?)
             .await
             .is_err_and(|error| error.code == ErrorCode::NotFound),
         "{label}: L1 GC orphan still exists"
     );
     storage
-        .head(borrowed_key)
+        .adapter
+        .head(&ObjectLocator::borrowed(borrowed_key.to_string()).context("borrowed locator")?)
         .await
         .context("L1 GC deleted borrowed content")?;
     if let Some(staging_key) = pending_staging_key {
         storage
-            .head(staging_key)
+            .adapter
+            .head(&ObjectLocator::managed(staging_key.to_string()).context("managed locator")?)
             .await
             .context("L1 GC deleted a pending upload")?;
     }
     storage
-        .head(&unmanaged_key)
+        .adapter
+        .head(&ObjectLocator::borrowed(unmanaged_key.clone()).context("borrowed locator")?)
         .await
         .context("L1 GC deleted an object outside managed prefixes")?;
     fs.read(&path("/p2-atomic/data.bin")?)
@@ -751,7 +775,7 @@ pub(crate) async fn l1_tombstone_gc_restore_contract(
     .await
     .context("write tombstone GC fixture")?;
     storage
-        .head(&key)
+        .head(&ObjectLocator::managed(key.clone()).context("managed locator")?)
         .await
         .context("external fixture object missing after write")?;
     // 时钟粒度防御（同 l1_cleanup_failure_gc_contract）：1ns grace 要求对象
@@ -773,7 +797,7 @@ pub(crate) async fn l1_tombstone_gc_restore_contract(
         "{label}: GC deleted content still referenced by a restorable tombstone"
     );
     storage
-        .head(&key)
+        .head(&ObjectLocator::managed(key.clone()).context("managed locator")?)
         .await
         .context("tombstone content was collected")?;
     fs.restore(&path("/notes/gc-keep.bin")?)
@@ -810,7 +834,7 @@ pub(crate) async fn l1_tombstone_gc_restore_contract(
     .await
     .context("write recursive tombstone fixture")?;
     storage
-        .head(&child_key)
+        .head(&ObjectLocator::managed(child_key.clone()).context("managed locator")?)
         .await
         .context("recursive fixture object missing after write")?;
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -830,7 +854,7 @@ pub(crate) async fn l1_tombstone_gc_restore_contract(
         "{label}: GC deleted content referenced by a recursively restorable tombstone"
     );
     storage
-        .head(&child_key)
+        .head(&ObjectLocator::managed(child_key.clone()).context("managed locator")?)
         .await
         .context("recursively tombstoned content was collected")?;
     fs.restore(&path("/gc-tree")?)
@@ -850,18 +874,19 @@ pub(crate) async fn l1_tombstone_gc_restore_contract(
 pub(crate) async fn l1_p2_contract(
     fs: &WorkspaceFs,
     db: Arc<dyn DbAdapter>,
-    storage: Arc<dyn StorageAdapter>,
+    storage: &StorageFixture,
     label: &str,
 ) -> Result<()> {
     l1_staging_contract(fs, label).await?;
-    let borrowed_key = l1_adopt_contract(fs, &*storage, label).await?;
-    l1_expired_upload_gc_contract(fs, &*db, &*storage, label).await?;
-    let pending_staging_key = l1_upload_contract(fs, db.clone(), storage.clone(), label).await?;
-    l1_cleanup_failure_gc_contract(db, storage.clone(), label).await?;
-    l1_tombstone_gc_restore_contract(fs, &*storage, label).await?;
+    let borrowed_key = l1_adopt_contract(fs, storage, label).await?;
+    l1_expired_upload_gc_contract(fs, &*db, &*storage.adapter, label).await?;
+    let pending_staging_key =
+        l1_upload_contract(fs, db.clone(), storage.adapter.clone(), label).await?;
+    l1_cleanup_failure_gc_contract(db, storage.adapter.clone(), label).await?;
+    l1_tombstone_gc_restore_contract(fs, &*storage.adapter, label).await?;
     l1_gc_contract(
         fs,
-        &*storage,
+        storage,
         &borrowed_key,
         pending_staging_key.as_deref(),
         label,

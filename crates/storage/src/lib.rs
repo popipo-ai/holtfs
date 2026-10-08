@@ -8,12 +8,14 @@
 //! - **memory**：测试用（同上）
 //!
 //! 约束：全异步（无 `block_on`）；presign 无能力的后端返回结构化 `unsupported`。
+//! key 语法与保留前缀判定以 core 为单一事实源（0023 D-impl-3）；§2.4 locator 防线
+//! 由本 crate 的共享助手在每个 adapter 入口复检（不依赖 core 构造器自觉）。
 
 #![forbid(unsafe_code)]
 
 use std::{num::NonZeroU64, ops::Range};
 
-use holtfs_core::{ErrorCode, FsError};
+use holtfs_core::{ErrorCode, FsError, ObjectLocator, is_reserved_object_key, validate_object_key};
 
 pub mod local_fs;
 pub mod memory;
@@ -23,47 +25,71 @@ pub use local_fs::LocalFsAdapter;
 pub use memory::MemoryAdapter;
 pub use s3::S3Adapter;
 
-/// 校验逻辑对象 key。所有后端共享同一语法，避免 local-fs 接受绝对路径而 S3
-/// 静默去掉前导 `/` 等语义漂移。
-fn validate_key(key: &str, allow_empty: bool, allow_trailing_slash: bool) -> Result<(), FsError> {
-    if key.is_empty() {
-        return if allow_empty {
-            Ok(())
-        } else {
-            Err(FsError::new(
-                ErrorCode::InvalidPath,
-                "object key must not be empty",
-            ))
-        };
+/// §2.4 防线共享实现（三 adapter 入口各自调用）。enum 变体字段可被字面量构造绕过
+/// core 的验证型构造器，故每个 adapter 在入口**复检**：Managed 必须落在保留前缀、
+/// Borrowed 禁止保留前缀、key 语法复用 core 单一事实源。
+fn locator_logical_key(locator: &ObjectLocator) -> Result<&str, FsError> {
+    match locator {
+        ObjectLocator::Managed { logical_key } => {
+            validate_object_key(logical_key)?;
+            if !(logical_key.starts_with("content/") || logical_key.starts_with("staging/")) {
+                return Err(FsError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "managed object key must use the reserved content/ or staging/ prefix: \
+                         {logical_key}"
+                    ),
+                )
+                .with_constraint("managed_key_prefix"));
+            }
+            Ok(logical_key)
+        }
+        ObjectLocator::Borrowed { object_key } => {
+            validate_object_key(object_key)?;
+            if is_reserved_object_key(object_key) {
+                return Err(FsError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "borrowed object key cannot use the reserved content/ or staging/ prefix: \
+                         {object_key}"
+                    ),
+                )
+                .with_constraint("borrowed_key_reserved_prefix"));
+            }
+            Ok(object_key)
+        }
     }
-    if key.starts_with('/') || key.contains('\0') {
+}
+
+/// §2.4 写防线：`delete`/`copy` 任一侧/`put`/`presign_put` 对 `Borrowed` 一律
+/// 结构化拒绝——borrowed 对象对 HoltFS 不可变。
+fn reject_borrowed_write(locator: &ObjectLocator, operation: &str) -> Result<(), FsError> {
+    if let ObjectLocator::Borrowed { object_key } = locator {
         return Err(FsError::new(
-            ErrorCode::InvalidPath,
-            format!("invalid object key: {key:?}"),
-        ));
-    }
-    let segments: Vec<_> = key.split('/').collect();
-    let last = segments.len().saturating_sub(1);
-    for (index, segment) in segments.iter().enumerate() {
-        if segment.is_empty() && allow_trailing_slash && index == last {
-            continue;
-        }
-        if segment.is_empty() || matches!(*segment, "." | "..") {
-            return Err(FsError::new(
-                ErrorCode::InvalidPath,
-                format!("invalid object key: {key:?}"),
-            ));
-        }
+            ErrorCode::InvalidInput,
+            format!(
+                "storage {operation} on borrowed object {object_key}: borrowed objects are \
+                 immutable to HoltFS"
+            ),
+        )
+        .with_constraint("borrowed_object_immutable"));
     }
     Ok(())
 }
 
-fn validate_object_key(key: &str) -> Result<(), FsError> {
-    validate_key(key, false, false)
-}
-
-fn validate_prefix(prefix: &str) -> Result<(), FsError> {
-    validate_key(prefix, true, true)
+/// `presign_put` 仅 `staging/` Managed（§2.4）：Borrowed 先命中写防线；
+/// Managed 非 staging 前缀拒绝。presign_get 两态允许，不走本函数。
+fn require_staging_presign_put_key(locator: &ObjectLocator) -> Result<&str, FsError> {
+    reject_borrowed_write(locator, "presign_put")?;
+    let key = locator_logical_key(locator)?;
+    if !key.starts_with("staging/") {
+        return Err(FsError::new(
+            ErrorCode::InvalidInput,
+            format!("presign_put is restricted to managed staging/ object keys: {key}"),
+        )
+        .with_constraint("presign_put_scope"));
+    }
+    Ok(key)
 }
 
 fn validate_mime_type(mime: &str) -> Result<(), FsError> {

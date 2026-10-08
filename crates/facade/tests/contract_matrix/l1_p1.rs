@@ -292,23 +292,23 @@ pub(crate) async fn l1_error_contract(fs: &WorkspaceFs, label: &str) -> Result<(
 
 pub(crate) async fn l1_contract(
     db: Arc<dyn DbAdapter>,
-    storage: Arc<dyn StorageAdapter>,
+    storage: &StorageFixture,
     label: &str,
 ) -> Result<()> {
     let workspace_id = Uuid::new_v4();
     let fs = WorkspaceFs::new(
         db.clone(),
-        storage.clone(),
+        storage.adapter.clone(),
         workspace_id,
         Actor::agent("matrix-session", label)?,
         RuntimeOptions::new(32, Limits::default())?,
-        capabilities_for(&*db, &*storage),
+        capabilities_for(&*db, &*storage.adapter),
     )?;
     let first_revision = l1_inline_contract(&fs, label).await?;
     l1_version_contract(&fs, label, first_revision).await?;
-    l1_external_contract(&fs, &*storage, label).await?;
+    l1_external_contract(&fs, &*storage.adapter, label).await?;
     l1_search_move_and_audit_contract(&fs, label).await?;
     l1_error_contract(&fs, label).await?;
-    l1_limits_contract(db.clone(), storage.clone(), label).await?;
+    l1_limits_contract(db.clone(), storage, label).await?;
     l1_p2_contract(&fs, db, storage, label).await
 }

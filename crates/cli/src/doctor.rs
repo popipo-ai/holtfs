@@ -8,7 +8,7 @@ use std::{
 
 use bytes::Bytes;
 use holtfs::{
-    Actor, DbAdapter as _, Dialect, ErrorCode, FsConfig, FsError, StorageAdapter,
+    Actor, DbAdapter as _, Dialect, ErrorCode, FsConfig, FsError, ObjectLocator, StorageAdapter,
     ValidatedCurrentOnlyFileGraph, ValidatedFileGraph, ValidatedFullFileGraph, ValidatedLayout,
     database_dialect, open, quote_pg_ident,
 };
@@ -1295,9 +1295,11 @@ async fn check_storage(config: &FsConfig, checks: &mut Vec<DoctorCheck>) {
 async fn check_storage_with(storage: &Arc<dyn StorageAdapter>, checks: &mut Vec<DoctorCheck>) {
     let adapter: &dyn StorageAdapter = &**storage;
     let suffix = Uuid::new_v4();
-    let source = format!("doctor/{suffix}/source");
-    let copy = format!("doctor/{suffix}/copy");
-    let presigned = format!("doctor/{suffix}/presigned");
+    // D-impl-5：探针 key 落在 staging/ 命名空间——presign_put 只签 staging/ Managed
+    //（0015 §2.4），异常残留由孤儿 GC 兜底收敛。
+    let source = format!("staging/doctor/{suffix}/source");
+    let copy = format!("staging/doctor/{suffix}/copy");
+    let presigned = format!("staging/doctor/{suffix}/presigned");
     let result = storage_round_trip(adapter, &source, &copy).await;
     match result {
         Ok(()) => checks.push(pass(
@@ -1330,10 +1332,12 @@ async fn storage_round_trip(
     copy: &str,
 ) -> Result<(), FsError> {
     let payload = Bytes::from_static(b"holtfs-doctor-storage-probe-v1");
+    let source_locator = ObjectLocator::managed(source)?;
+    let copy_locator = ObjectLocator::managed(copy)?;
     storage
-        .put(source, payload.clone(), "application/octet-stream")
+        .put(&source_locator, payload.clone(), "application/octet-stream")
         .await?;
-    let head = storage.head(source).await?;
+    let head = storage.head(&source_locator).await?;
     let expected_size = u64::try_from(payload.len())
         .map_err(|_| FsError::new(ErrorCode::Internal, "probe payload size overflow"))?;
     if head.key != source || head.size_bytes != expected_size {
@@ -1341,15 +1345,18 @@ async fn storage_round_trip(
     }
     let limit = NonZeroU64::new(expected_size)
         .ok_or_else(|| FsError::new(ErrorCode::Internal, "probe payload is empty"))?;
-    let read = storage.get(source, None, limit).await?;
+    let read = storage.get(&source_locator, None, limit).await?;
     verify_payload(&payload, &read)?;
-    storage.copy(source, copy).await?;
-    let copied = storage.get(copy, None, limit).await?;
+    storage.copy(&source_locator, &copy_locator).await?;
+    let copied = storage.get(&copy_locator, None, limit).await?;
     verify_payload(&payload, &copied)?;
     let list_limit = NonZeroUsize::new(16)
         .ok_or_else(|| FsError::new(ErrorCode::Internal, "invalid probe list limit"))?;
     let listed = storage
-        .list(&format!("doctor/{}/", parent_id(source)?), list_limit)
+        .list(
+            &format!("staging/doctor/{}/", parent_id(source)?),
+            list_limit,
+        )
         .await?;
     if !listed.iter().any(|key| key == source) || !listed.iter().any(|key| key == copy) {
         return Err(FsError::new(
@@ -1357,9 +1364,9 @@ async fn storage_round_trip(
             "storage listing did not return the probe objects",
         ));
     }
-    storage.delete(copy).await?;
-    storage.delete(source).await?;
-    for deleted in [copy, source] {
+    storage.delete(&copy_locator).await?;
+    storage.delete(&source_locator).await?;
+    for deleted in [&copy_locator, &source_locator] {
         match storage.head(deleted).await {
             Err(error) if error.code == ErrorCode::NotFound => {}
             Ok(_) => {
@@ -1375,7 +1382,7 @@ async fn storage_round_trip(
 }
 
 fn parent_id(key: &str) -> Result<&str, FsError> {
-    key.strip_prefix("doctor/")
+    key.strip_prefix("staging/doctor/")
         .and_then(|value| value.split('/').next())
         .ok_or_else(|| FsError::new(ErrorCode::Internal, "invalid doctor probe key"))
 }
@@ -1383,7 +1390,8 @@ fn parent_id(key: &str) -> Result<&str, FsError> {
 async fn presign_round_trip(storage: &dyn StorageAdapter, key: &str) -> Result<(), FsError> {
     let payload = Bytes::from_static(b"holtfs-doctor-presign-probe-v1");
     let ttl = Duration::from_mins(5);
-    let put_url = storage.presign_put(key, ttl).await?;
+    let locator = ObjectLocator::managed(key)?;
+    let put_url = storage.presign_put(&locator, ttl).await?;
     let response = reqwest::Client::new()
         .put(put_url)
         .body(payload.clone())
@@ -1396,7 +1404,7 @@ async fn presign_round_trip(storage: &dyn StorageAdapter, key: &str) -> Result<(
             "presigned PUT returned a non-success status",
         ));
     }
-    let get_url = storage.presign_get(key, ttl).await?;
+    let get_url = storage.presign_get(&locator, ttl).await?;
     let response = reqwest::Client::new()
         .get(get_url)
         .send()
@@ -1434,7 +1442,9 @@ fn integrity_error() -> FsError {
 
 async fn cleanup<const N: usize>(storage: &Arc<dyn StorageAdapter>, keys: [&str; N]) {
     for key in keys {
-        let _ = storage.delete(key).await;
+        if let Ok(locator) = ObjectLocator::managed(key) {
+            let _ = storage.delete(&locator).await;
+        }
     }
 }
 

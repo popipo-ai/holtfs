@@ -6,8 +6,8 @@ use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
 use clap::Parser as _;
 use holtfs::{
-    ByteStream, DbConfig, Dialect, FsConfig, FsError, ObjectInfo, ObjectInfoStream, S3Config,
-    StorageAdapter, StorageBackend, StorageCaps, StorageConfig,
+    ByteStream, DbConfig, Dialect, FsConfig, FsError, ObjectInfo, ObjectInfoStream, ObjectLocator,
+    S3Config, StorageAdapter, StorageBackend, StorageCaps, StorageConfig,
 };
 use holtfs_cli::{Cli, CommandResult, doctor, execute};
 use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
@@ -283,13 +283,18 @@ impl StorageAdapter for CorruptGetStorage {
         self.inner.capabilities()
     }
 
-    async fn put(&self, key: &str, data: Bytes, mime: &str) -> std::result::Result<(), FsError> {
+    async fn put(
+        &self,
+        key: &ObjectLocator,
+        data: Bytes,
+        mime: &str,
+    ) -> std::result::Result<(), FsError> {
         self.inner.put(key, data, mime).await
     }
 
     async fn get(
         &self,
-        key: &str,
+        key: &ObjectLocator,
         range: Option<Range<u64>>,
         max_bytes: NonZeroU64,
     ) -> std::result::Result<Bytes, FsError> {
@@ -301,11 +306,11 @@ impl StorageAdapter for CorruptGetStorage {
         Ok(Bytes::from(corrupted))
     }
 
-    async fn head(&self, key: &str) -> std::result::Result<ObjectInfo, FsError> {
+    async fn head(&self, key: &ObjectLocator) -> std::result::Result<ObjectInfo, FsError> {
         self.inner.head(key).await
     }
 
-    async fn get_stream(&self, key: &str) -> std::result::Result<ByteStream, FsError> {
+    async fn get_stream(&self, key: &ObjectLocator) -> std::result::Result<ByteStream, FsError> {
         self.inner.get_stream(key).await
     }
 
@@ -313,19 +318,31 @@ impl StorageAdapter for CorruptGetStorage {
         self.inner.list_stream(prefix)
     }
 
-    async fn copy(&self, from: &str, to: &str) -> std::result::Result<(), FsError> {
+    async fn copy(
+        &self,
+        from: &ObjectLocator,
+        to: &ObjectLocator,
+    ) -> std::result::Result<(), FsError> {
         self.inner.copy(from, to).await
     }
 
-    async fn presign_get(&self, key: &str, ttl: Duration) -> std::result::Result<String, FsError> {
+    async fn presign_get(
+        &self,
+        key: &ObjectLocator,
+        ttl: Duration,
+    ) -> std::result::Result<String, FsError> {
         self.inner.presign_get(key, ttl).await
     }
 
-    async fn presign_put(&self, key: &str, ttl: Duration) -> std::result::Result<String, FsError> {
+    async fn presign_put(
+        &self,
+        key: &ObjectLocator,
+        ttl: Duration,
+    ) -> std::result::Result<String, FsError> {
         self.inner.presign_put(key, ttl).await
     }
 
-    async fn delete(&self, key: &str) -> std::result::Result<(), FsError> {
+    async fn delete(&self, key: &ObjectLocator) -> std::result::Result<(), FsError> {
         self.inner.delete(key).await
     }
 }

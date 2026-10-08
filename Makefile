@@ -202,6 +202,7 @@ deny:
 # - db/src/{sqlite,postgres}/adapter.rs、db/src/shared/fingerprint.rs：仅插值 serde_json/TryFrom 转换错误
 # - storage/src/local_fs.rs：仅插值 tokio::fs 的 std::io::Error（纯 OS 错误串，tokio 不附带路径）
 # - cli/src/doctor.rs：只命名 sqlx::Error 用于构造 Decode 包装，从不插值驱动原文
+# - core/src/types/objects.rs：仅插值 serde_json 转换错误（upload result 解码；同 row.rs 先例）
 REDACTION_LINT_ALLOW := \
 	crates/db/src/error.rs \
 	crates/storage/src/s3.rs \
@@ -211,7 +212,8 @@ REDACTION_LINT_ALLOW := \
 	crates/db/src/sqlite/adapter.rs \
 	crates/db/src/postgres/adapter.rs \
 	crates/db/src/shared/fingerprint.rs \
-	crates/storage/src/local_fs.rs
+	crates/storage/src/local_fs.rs \
+	crates/core/src/types/objects.rs
 
 error-redaction-lint:
 	@# 驱动原始错误类型不得出现在归类映射器之外（防止新代码路径直接持有/转述驱动报错）

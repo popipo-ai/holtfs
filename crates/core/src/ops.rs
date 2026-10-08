@@ -23,7 +23,7 @@ use crate::{
     ports::{ByteStream, DbAdapter, StorageAdapter},
     types::{
         Actor, ContentDigest, ContentWriteResult, CurrentContent, DbReadCtx, GrepHit, NewRevision,
-        Node, NodeEntry, NodeKind, ObjectLease, OpCtx, OpEntry, OpFilter, Revision,
+        Node, NodeEntry, NodeKind, ObjectLease, ObjectLocator, OpCtx, OpEntry, OpFilter, Revision,
         RevisionContent, RevisionStatus, SemanticFingerprint,
     },
 };
@@ -288,11 +288,20 @@ pub async fn read_content(
     }
     let current = db.read_current(node.id, read_ctx).await?;
     // 两态（0019 §3.2）：full 档是真实 revision；current_only 档是当前内容快照。
-    let (content, size_bytes, mime_type) = match &current {
-        CurrentContent::Versioned(rev) => (&rev.content, rev.size_bytes, &rev.mime_type),
-        CurrentContent::Unversioned(snapshot) => {
-            (&snapshot.content, snapshot.size_bytes, &snapshot.mime_type)
-        }
+    // ownership 随每次读取返回，locator 重建无需新增查询（0015 §2.1）。
+    let (content, size_bytes, mime_type, ownership) = match &current {
+        CurrentContent::Versioned(rev) => (
+            &rev.content,
+            rev.size_bytes,
+            &rev.mime_type,
+            rev.content_ownership,
+        ),
+        CurrentContent::Unversioned(snapshot) => (
+            &snapshot.content,
+            snapshot.size_bytes,
+            &snapshot.mime_type,
+            snapshot.content_ownership,
+        ),
     };
     match content {
         RevisionContent::Inline { text } => Ok(FileContent {
@@ -313,7 +322,8 @@ pub async fn read_content(
                     "failed to construct a non-zero revision read limit",
                 )
             })?;
-            let data = storage.get(content_key, None, max_bytes).await?;
+            let locator = ObjectLocator::for_revision_content(content_key, ownership)?;
+            let data = storage.get(&locator, None, max_bytes).await?;
             Ok(FileContent {
                 data,
                 mime_type: mime_type.clone(),
@@ -337,11 +347,12 @@ pub async fn read_url(
             format!("{} is a directory", node.name),
         ));
     }
-    // 两态（0019 §3.2）：external 内容引用取当前态（revision 或内容快照）。
+    // 两态（0019 §3.2）：external 内容引用取当前态（revision 或内容快照）——
+    // 两态都携带 content_ownership，locator 重建无需新增查询（0015 §2.1）。
     let current = db.read_current(node.id, read_ctx).await?;
-    let content = match &current {
-        CurrentContent::Versioned(rev) => &rev.content,
-        CurrentContent::Unversioned(snapshot) => &snapshot.content,
+    let (content, ownership) = match &current {
+        CurrentContent::Versioned(rev) => (&rev.content, rev.content_ownership),
+        CurrentContent::Unversioned(snapshot) => (&snapshot.content, snapshot.content_ownership),
     };
     match content {
         RevisionContent::Inline { .. } => Err(FsError::new(
@@ -356,7 +367,8 @@ pub async fn read_url(
                     "current storage backend",
                 ));
             }
-            storage.presign_get(content_key, ttl).await
+            let locator = ObjectLocator::for_revision_content(content_key, ownership)?;
+            storage.presign_get(&locator, ttl).await
         }
     }
 }
@@ -439,9 +451,8 @@ pub async fn write(
         };
         db.acquire_object_lease(lease, lease_context).await?;
         // hash 先行：先写终态 key（对象级原子、重复写幂等），再提交 DB。
-        storage
-            .put(content_key, content, &revision.mime_type)
-            .await?;
+        let locator = ObjectLocator::managed(content_key.clone())?;
+        storage.put(&locator, content, &revision.mime_type).await?;
         Some(lease_id)
     } else {
         None

@@ -34,7 +34,7 @@ use crate::{
     host_tx::host_transaction_contract,
     l1_p1::l1_contract,
     shell::shell_contract,
-    storage::storage_contract,
+    storage::{storage_borrowed_read_contract, storage_contract},
     support::{
         DbKind, MINIO_PORT, POSTGRES_PORT, S3_ACCESS_KEY, S3_SECRET_KEY, StorageKind,
         create_minio_bucket, open_db, open_storage, verify_postgres_v1_upgrade,
@@ -120,10 +120,14 @@ async fn run_case(
     storage_contract(&*storage.adapter, &label)
         .await
         .with_context(|| format!("{label}: storage contract"))?;
+    // D-impl-2：S3 非空 prefix + borrowed 读回（0015 §2.5 修复钉死）。
+    storage_borrowed_read_contract(&storage, &label)
+        .await
+        .with_context(|| format!("{label}: storage borrowed-read regression"))?;
     host_transaction_contract(db_kind, &db, &label)
         .await
         .with_context(|| format!("{label}: host transaction contract"))?;
-    l1_contract(db.adapter.clone(), storage.adapter.clone(), &label)
+    l1_contract(db.adapter.clone(), &storage, &label)
         .await
         .with_context(|| format!("{label}: L1 contract"))?;
     undo_contract(db.adapter.clone(), storage.adapter.clone(), &label)

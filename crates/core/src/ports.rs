@@ -32,8 +32,8 @@ use crate::{
     path::WorkspacePath,
     types::{
         ContentWriteResult, CurrentContent, DbReadCtx, Dialect, GrepHit, NewRevision, NewUpload,
-        Node, NodeEntry, NodeKind, ObjectInfo, ObjectLease, OpEntry, OpFilter, Revision,
-        StagedCommit, StagedOp, StagedOpRecord, StagingSessionInfo, StoredUploadResult,
+        Node, NodeEntry, NodeKind, ObjectInfo, ObjectLease, ObjectLocator, OpEntry, OpFilter,
+        Revision, StagedCommit, StagedOp, StagedOpRecord, StagingSessionInfo, StoredUploadResult,
         UploadRequest,
     },
 };
@@ -367,46 +367,58 @@ impl StorageCaps {
 /// 对象存储 adapter：内容字节的存取端口。
 ///
 /// 实现约束：全异步；**presign 无能力的后端返回结构化 `unsupported` 错误，
-/// 不得返回 `file://` 等伪装 URL**（暴露宿主路径且绕过访问边界）。对象 key 是
-/// 不带前导 `/` 的相对 key，禁止空段、`.`、`..` 与 NUL；`list` 返回去除后端配置
-/// 前缀后的同一逻辑 key，三种后端语义必须一致。
+/// 不得返回 `file://` 等伪装 URL**（暴露宿主路径且绕过访问边界）。
+///
+/// **locator 纪律（0015 §2.1/§2.4）**：读写删除一律按 [`ObjectLocator`] 寻址——
+/// adapter **不得按字符串前缀猜测所有权**：`Managed` 的逻辑 key 由 adapter 叠加
+/// 后端前缀，`Borrowed` 的原始 key 永不叠加、永不 delete（`delete`/`copy` 任一侧/
+/// `put`/`presign_put` 对 `Borrowed` → 结构化 `invalid_input`，
+/// constraint=`borrowed_object_immutable`；`presign_put` 仅 `staging/` Managed）。
+/// 字段公开的 enum 可被字面量构造绕过 core 构造器，故各 adapter 在入口**复检**
+/// 前缀规则与 key 语法（`crate::types::validate_object_key` /
+/// `crate::types::is_reserved_object_key` 单一事实源）。`list`/`list_stream`
+/// 保持逻辑前缀 `&str` 不扩 locator（唯一消费者是孤儿 GC；borrowed 永不被列举）；
+/// `list` 返回去除后端配置前缀后的同一逻辑 key，三种后端语义必须一致。
 #[async_trait]
 pub trait StorageAdapter: Send + Sync {
     /// 后端能力声明。
     fn capabilities(&self) -> StorageCaps;
 
-    /// 写入对象。
-    async fn put(&self, key: &str, data: Bytes, mime: &str) -> Result<(), FsError>;
+    /// 写入对象（`Borrowed` → `invalid_input`）。
+    async fn put(&self, key: &ObjectLocator, data: Bytes, mime: &str) -> Result<(), FsError>;
 
     /// 有界聚合读取对象（可选字节范围）。选中范围超过 `max_bytes` 时返回
     /// `quota_exceeded`，不得先分配或读取超限正文。
     async fn get(
         &self,
-        key: &str,
+        key: &ObjectLocator,
         range: Option<Range<u64>>,
         max_bytes: NonZeroU64,
     ) -> Result<Bytes, FsError>;
 
     /// 读取对象元数据，不下载正文。
-    async fn head(&self, key: &str) -> Result<ObjectInfo, FsError>;
+    async fn head(&self, key: &ObjectLocator) -> Result<ObjectInfo, FsError>;
 
     /// 流式读取完整对象。返回值拥有底层读取状态，不借用 adapter。
-    async fn get_stream(&self, key: &str) -> Result<ByteStream, FsError>;
+    async fn get_stream(&self, key: &ObjectLocator) -> Result<ByteStream, FsError>;
 
     /// 流式列举对象元数据。参数错误和遍历错误作为 stream item 返回。
     fn list_stream(&self, prefix: &str) -> ObjectInfoStream;
 
-    /// 在同一后端内复制对象，目标存在时覆盖；源不存在返回 `not_found`。
-    async fn copy(&self, from: &str, to: &str) -> Result<(), FsError>;
+    /// 在同一后端内复制对象，目标存在时覆盖；源不存在返回 `not_found`
+    /// （任一侧 `Borrowed` → `invalid_input`）。
+    async fn copy(&self, from: &ObjectLocator, to: &ObjectLocator) -> Result<(), FsError>;
 
-    /// 生成 presign GET URL（时限 `ttl`）。
-    async fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
+    /// 生成 presign GET URL（时限 `ttl`；两态 locator 均允许——borrowed 读是
+    /// adopt 的正当路径）。
+    async fn presign_get(&self, key: &ObjectLocator, ttl: Duration) -> Result<String, FsError>;
 
-    /// 生成 presign PUT URL（时限 `ttl`）。
-    async fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, FsError>;
+    /// 生成 presign PUT URL（时限 `ttl`；仅 `staging/` Managed，其余 →
+    /// `invalid_input`）。
+    async fn presign_put(&self, key: &ObjectLocator, ttl: Duration) -> Result<String, FsError>;
 
-    /// 删除对象。
-    async fn delete(&self, key: &str) -> Result<(), FsError>;
+    /// 删除对象（`Borrowed` → `invalid_input`，constraint=`borrowed_object_immutable`）。
+    async fn delete(&self, key: &ObjectLocator) -> Result<(), FsError>;
 
     /// 有界聚合列举逻辑对象 key。孤儿 GC 必须直接消费 [`Self::list_stream`]。
     async fn list(&self, prefix: &str, limit: NonZeroUsize) -> Result<Vec<String>, FsError> {

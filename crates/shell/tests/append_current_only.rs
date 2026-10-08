@@ -401,24 +401,29 @@ impl StorageAdapter for InlineStorage {
         holtfs_core::StorageCaps::local()
     }
 
-    async fn put(&self, _key: &str, _data: Bytes, _mime: &str) -> Result<(), FsError> {
+    async fn put(
+        &self,
+        _key: &holtfs_core::ObjectLocator,
+        _data: Bytes,
+        _mime: &str,
+    ) -> Result<(), FsError> {
         Err(FsError::new(ErrorCode::Internal, "inline-only storage"))
     }
 
     async fn get(
         &self,
-        _key: &str,
+        _key: &holtfs_core::ObjectLocator,
         _range: Option<Range<u64>>,
         _max_bytes: NonZeroU64,
     ) -> Result<Bytes, FsError> {
         Err(FsError::new(ErrorCode::Internal, "inline-only storage"))
     }
 
-    async fn head(&self, _key: &str) -> Result<ObjectInfo, FsError> {
+    async fn head(&self, _key: &holtfs_core::ObjectLocator) -> Result<ObjectInfo, FsError> {
         Err(FsError::new(ErrorCode::Internal, "inline-only storage"))
     }
 
-    async fn get_stream(&self, _key: &str) -> Result<ByteStream, FsError> {
+    async fn get_stream(&self, _key: &holtfs_core::ObjectLocator) -> Result<ByteStream, FsError> {
         Err(FsError::new(ErrorCode::Internal, "inline-only storage"))
     }
 
@@ -426,19 +431,31 @@ impl StorageAdapter for InlineStorage {
         Box::pin(futures::stream::empty())
     }
 
-    async fn copy(&self, _from: &str, _to: &str) -> Result<(), FsError> {
+    async fn copy(
+        &self,
+        _from: &holtfs_core::ObjectLocator,
+        _to: &holtfs_core::ObjectLocator,
+    ) -> Result<(), FsError> {
         Err(FsError::new(ErrorCode::Internal, "inline-only storage"))
     }
 
-    async fn presign_get(&self, _key: &str, _ttl: Duration) -> Result<String, FsError> {
+    async fn presign_get(
+        &self,
+        _key: &holtfs_core::ObjectLocator,
+        _ttl: Duration,
+    ) -> Result<String, FsError> {
         Err(FsError::unsupported("presign_get", "inline-only storage"))
     }
 
-    async fn presign_put(&self, _key: &str, _ttl: Duration) -> Result<String, FsError> {
+    async fn presign_put(
+        &self,
+        _key: &holtfs_core::ObjectLocator,
+        _ttl: Duration,
+    ) -> Result<String, FsError> {
         Err(FsError::unsupported("presign_put", "inline-only storage"))
     }
 
-    async fn delete(&self, _key: &str) -> Result<(), FsError> {
+    async fn delete(&self, _key: &holtfs_core::ObjectLocator) -> Result<(), FsError> {
         Err(FsError::new(ErrorCode::Internal, "inline-only storage"))
     }
 }

@@ -14,12 +14,12 @@ use crate::support::*;
 
 pub(crate) async fn l1_limits_contract(
     db: Arc<dyn DbAdapter>,
-    storage: Arc<dyn StorageAdapter>,
+    storage: &StorageFixture,
     label: &str,
 ) -> Result<()> {
-    l1_file_and_direct_node_limits(db.clone(), storage.clone(), label).await?;
-    l1_staged_node_limit(db.clone(), storage.clone(), label).await?;
-    l1_search_limits(db, storage, label).await
+    l1_file_and_direct_node_limits(db.clone(), storage, label).await?;
+    l1_staged_node_limit(db.clone(), storage.adapter.clone(), label).await?;
+    l1_search_limits(db, storage.adapter.clone(), label).await
 }
 
 pub(crate) async fn l1_concurrent_node_limit_contract(
@@ -66,7 +66,7 @@ pub(crate) async fn l1_concurrent_node_limit_contract(
 
 pub(crate) async fn l1_file_and_direct_node_limits(
     db: Arc<dyn DbAdapter>,
-    storage: Arc<dyn StorageAdapter>,
+    storage: &StorageFixture,
     label: &str,
 ) -> Result<()> {
     let file_limits = Limits::builder()
@@ -75,11 +75,11 @@ pub(crate) async fn l1_file_and_direct_node_limits(
         .build();
     let limited = WorkspaceFs::new(
         db.clone(),
-        storage.clone(),
+        storage.adapter.clone(),
         Uuid::new_v4(),
         Actor::agent("matrix-limits", label)?,
         RuntimeOptions::new(32, file_limits)?,
-        capabilities_for(db.as_ref(), storage.as_ref()),
+        capabilities_for(db.as_ref(), storage.adapter.as_ref()),
     )?;
     let oversized = Bytes::from_static(b"four");
     let error = limited
@@ -125,8 +125,9 @@ pub(crate) async fn l1_file_and_direct_node_limits(
         "{label}: upload request did not enforce max_file_size"
     );
     let borrowed_key = format!("borrowed/limit-{}", Uuid::new_v4());
+    // D-impl-4：borrowed 种子带外播种（`put(Borrowed)` 已被 §2.4 拒绝）。
     storage
-        .put(&borrowed_key, oversized, "application/octet-stream")
+        .seed_borrowed(&borrowed_key, oversized, "application/octet-stream")
         .await?;
     let error = limited
         .adopt(
@@ -153,7 +154,7 @@ pub(crate) async fn l1_file_and_direct_node_limits(
         "{label}: adapter did not enforce max_nodes_per_workspace"
     );
 
-    l1_concurrent_node_limit_contract(db, storage, label).await
+    l1_concurrent_node_limit_contract(db, storage.adapter.clone(), label).await
 }
 
 pub(crate) async fn l1_staged_node_limit(
