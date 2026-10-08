@@ -62,6 +62,80 @@ ALTER DEFAULT PRIVILEGES FOR ROLE holtfs_migrator IN SCHEMA holtfs
 执行读、写、列举和删除；presign GET/PUT 仍受该身份权限约束。SQLite 场景用文件权限隔离数据库和
 local storage root。
 
+## OSS（`kind: "oss"`）的 RAM policy 模板
+
+原生 OSS 后端（OpenDAL `services-oss`，0015 §2.3）的双区模型决定授权形状：**managed
+prefix 全动词，borrowed prefixes 只读**。这与 §2.4 的 adapter locator 防线互证——
+RAM 侧与 adapter 侧任一层失守都不致删除或覆写宿主既有对象：
+
+```jsonc
+{
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "oss:GetObject", "oss:PutObject", "oss:DeleteObject",
+        "oss:CopyObject", "oss:GetObjectMeta", "oss:HeadObject"
+      ],
+      "Resource": [
+        "acs:oss:*:*:<bucket>/<managed_prefix>/*"   // 默认 holtfs/*；HoltFS 独占 mutation authority
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["oss:ListObjects"],
+      "Resource": ["acs:oss:*:*:<bucket>"],        // list 的规范形态是 bucket 级资源 + Prefix 条件
+      "Condition": { "StringLike": { "oss:Prefix": ["<managed_prefix>/*"] } }
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["oss:GetObject", "oss:GetObjectMeta", "oss:HeadObject"],
+      "Resource": [
+        "acs:oss:*:*:<bucket>/<borrowed_prefix>/*"  // 宿主既有对象；**默认无 DELETE/PUT**
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["oss:ListObjects"],
+      "Resource": ["acs:oss:*:*:<bucket>"],
+      "Condition": { "StringLike": { "oss:Prefix": ["<borrowed_prefix>/*"] } }
+    }
+  ]
+}
+```
+
+要点：
+
+- managed prefix（`content/` 与 `staging/` 逻辑命名空间映射后的物理前缀）授予
+  GET/HEAD/PUT/LIST/DELETE/COPY 全动词；borrowed prefixes（adopt 的宿主既有对象）
+  只授予 GET/HEAD/LIST——**不授予 DELETE**（adapter 的 `delete(Borrowed)` 防线与它
+  同向，0023 Phase 1）。bucket 级 ACL 保持私有。
+- presign URL 仍受该身份权限约束：presign PUT 只签 `staging/` managed key（§2.4 防线
+  在 adapter 入口复检），所以 policy 不需要为浏览器直传单独放宽。
+- **STS 优先**：长驻进程推荐 `role_arn` / OIDC 由 OpenDAL 内建刷新临时凭证，不要把
+  即将过期的 `security_token` 固化进配置；长期 AK/SK 只用于开发与契约测试。
+- `holtfs doctor` 的 storage probe 就是这份 policy 的在线验证：managed staging 探针
+  对象即用即删，head/list/presign GET/PUT 双通道按 `StorageCaps` 断言——policy 缺
+  PUT/DELETE 时 `storage_round_trip` FAIL，缺 presign 面时 `storage_presign` FAIL。
+
+### 真实 OSS 凭证 smoke 清单（凭证齐备时按单执行）
+
+以下清单不得以 mock/emulator 替代（0015 §3/D6）；CI 的 contract-matrix 在 secrets
+齐备时对 OSS 列跑同一行为套件（`HOLTFS_REQUIRE_OSS=1` 防凭证静默失效），本清单是其
+部署版核对项：
+
+1. put / get / range / stream / list / copy / delete 全通（矩阵行为套件参数化覆盖）。
+2. internal endpoint 服务端读写 + public endpoint presign GET/PUT 双通道：HTTP 回环
+   验证 URL 可达且内容一致；presign URL host 为 virtual-hosted 形态。
+3. borrowed key 不带 `managed_prefix` 物理前缀、GC 不删（RAM policy 与 adapter 防线
+   双侧验证）；managed 列举返回逻辑 key，不泄漏物理前缀。
+4. 长期 AK/SK 与 STS 两组凭证各跑一遍（`HOLTFS_TEST_OSS_*` 与 `HOLTFS_TEST_OSS_STS_*`
+   组互换重跑 contract matrix）。
+5. 403 / 404 / 签名错误 / 过期 URL / 网络超时 → 稳定 `FsError` 分类（`backend` /
+   `not_found`；错误消息不含 endpoint/bucket/签名 query）。
+6. 无凭证环境：OSS 列显式跳过并打日志（fork PR 路径）；`HOLTFS_REQUIRE_OSS=1` 时
+   凭证不齐即红。
+
 ## Bound layout 的安全模型（`database.layout`，ADR-0011）
 
 `managed`（默认）下 HoltFS 只读写自己的 schema，runtime role 的授权边界如上文所示。

@@ -302,7 +302,7 @@ pub(crate) async fn storage_borrowed_read_contract(
     fixture: &StorageFixture,
     label: &str,
 ) -> Result<()> {
-    let borrowed_key = format!("imports/{}/regression.bin", Uuid::new_v4());
+    let borrowed_key = fixture.borrowed_key(&format!("imports/{}/regression.bin", Uuid::new_v4()));
     fixture
         .seed_borrowed(
             &borrowed_key,

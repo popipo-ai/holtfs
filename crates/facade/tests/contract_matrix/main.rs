@@ -1,9 +1,12 @@
 //! 完整 adapter 契约矩阵。
 //!
 //! 同一套 DB、storage 与 L1 行为断言跑遍
-//! db{sqlite,postgres,postgres-bound,postgres-bound-current-only} × storage{memory,local,s3}
-//! 十二种组合。测试用 testcontainers 启动固定 PostgreSQL 17 与 MinIO 镜像，因此默认
-//! 忽略；CI 与本地 `make test-contract` 显式运行，Docker 不可用时直接失败。
+//! db{sqlite,postgres,postgres-bound,postgres-bound-current-only} ×
+//! storage{memory,local,s3,oss} 十六种组合。测试用 testcontainers 启动固定
+//! PostgreSQL 17 与 MinIO 镜像，因此默认忽略；CI 与本地 `make test-contract`
+//! 显式运行，Docker 不可用时直接失败。OSS 列由 `HOLTFS_TEST_OSS_*` 真实凭证驱动
+//!（0023 D-impl-8）：无凭证环境显式跳过（eprintln 标记，exit 绿）；
+//! `HOLTFS_REQUIRE_OSS=1` 时凭证不齐即 fail-closed 红。
 
 mod current_only;
 mod db_p1;
@@ -36,8 +39,8 @@ use crate::{
     shell::shell_contract,
     storage::{storage_borrowed_read_contract, storage_contract},
     support::{
-        DbKind, MINIO_PORT, POSTGRES_PORT, S3_ACCESS_KEY, S3_SECRET_KEY, StorageKind,
-        create_minio_bucket, open_db, open_storage, verify_postgres_v1_upgrade,
+        DbKind, MINIO_PORT, OssCredentials, POSTGRES_PORT, S3_ACCESS_KEY, S3_SECRET_KEY,
+        StorageKind, create_minio_bucket, open_db, open_storage, verify_postgres_v1_upgrade,
     },
     undo::undo_contract,
 };
@@ -104,12 +107,13 @@ async fn run_case(
     storage_kind: StorageKind,
     postgres_url: &str,
     minio_endpoint: &str,
+    oss: Option<&OssCredentials>,
 ) -> Result<()> {
     let label = format!("{db_kind}+{storage_kind}");
     let db = open_db(db_kind, postgres_url)
         .await
         .with_context(|| format!("{label}: provision database"))?;
-    let storage = open_storage(storage_kind, minio_endpoint, Uuid::new_v4())
+    let storage = open_storage(storage_kind, minio_endpoint, Uuid::new_v4(), oss)
         .with_context(|| format!("{label}: provision storage"))?;
     db_contract(&*db.adapter)
         .await
@@ -148,7 +152,7 @@ async fn run_case(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker; run `make test-contract`"]
-async fn all_twelve_adapter_combinations() -> Result<()> {
+async fn all_sixteen_adapter_combinations() -> Result<()> {
     let postgres = Postgres::default()
         .with_tag("17.6-alpine")
         .start()
@@ -183,6 +187,9 @@ async fn all_twelve_adapter_combinations() -> Result<()> {
     let minio_endpoint = format!("http://{minio_host}:{minio_port}");
     create_minio_bucket(&minio_endpoint).await?;
 
+    // OSS 列一次性解析（D-impl-8）：无凭证 → 每 db 臂显式跳过并打日志；
+    // HOLTFS_REQUIRE_OSS=1 → 无凭证在这里直接红。
+    let oss = OssCredentials::require_or_skip()?;
     for db_kind in [
         DbKind::Sqlite,
         DbKind::Postgres,
@@ -190,7 +197,23 @@ async fn all_twelve_adapter_combinations() -> Result<()> {
         DbKind::PostgresBoundCurrentOnly,
     ] {
         for storage_kind in [StorageKind::Memory, StorageKind::Local, StorageKind::S3] {
-            run_case(db_kind, storage_kind, &postgres_url, &minio_endpoint).await?;
+            run_case(db_kind, storage_kind, &postgres_url, &minio_endpoint, None).await?;
+        }
+        match &oss {
+            Some(credentials) => {
+                run_case(
+                    db_kind,
+                    StorageKind::Oss,
+                    &postgres_url,
+                    &minio_endpoint,
+                    Some(credentials),
+                )
+                .await?;
+            }
+            None => eprintln!(
+                "contract matrix: {db_kind}+oss skipped — HOLTFS_TEST_OSS_* credentials not set \
+                 (set HOLTFS_REQUIRE_OSS=1 to fail instead)"
+            ),
         }
     }
     Ok(())

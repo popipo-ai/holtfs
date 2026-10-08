@@ -1,8 +1,9 @@
 //! holtfs-storage — 对象存储 adapter。
 //!
-//! 职责（设计文档 §7）：`holtfs_core::ports::StorageAdapter` 的三个实现：
-//! - **s3**：基于 `object_store` 包装（AWS/R2/MinIO/OSS/Supabase Storage 全覆盖， S3 兼容端点一律
+//! 职责（设计文档 §7）：`holtfs_core::ports::StorageAdapter` 的实现：
+//! - **s3**：基于 `object_store` 包装（AWS/R2/MinIO/Supabase Storage；S3 兼容端点一律
 //!   path-style，见 spike-object-store-presign）
+//! - **oss**：阿里云 OSS 原生（OpenDAL `services-oss`，0015 §2.3）
 //! - **local-fs**：开发用（`file://` 根目录直读直写；presign 返回结构化 `unsupported`，不伪装
 //!   URL——评审修订，防暴露宿主路径）
 //! - **memory**：测试用（同上）

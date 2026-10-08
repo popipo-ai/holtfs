@@ -1,7 +1,8 @@
 //! S3 兼容后端（基于 `object_store` 0.14 包装）。
 //!
-//! 覆盖 AWS S3 / R2 / MinIO / OSS / Supabase Storage——S3 兼容端点一律
-//! path-style（spike-object-store-presign 实测）。
+//! 覆盖 AWS S3 / R2 / MinIO / Supabase Storage——S3 兼容端点一律
+//! path-style（spike-object-store-presign 实测）。阿里云 OSS 请用 `OssAdapter`
+//!（`kind: "oss"`，0015 §2.3/§2.5）；S3 兼容层接 OSS 的既有配置继续工作。
 
 use std::{num::NonZeroU64, ops::Range, time::Duration};
 

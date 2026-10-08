@@ -26,7 +26,7 @@ use holtfs_core::{
     WorkspacePath,
 };
 use holtfs_db::{PostgresAdapter, SqliteAdapter};
-use holtfs_storage::{LocalFsAdapter, MemoryAdapter, S3Adapter};
+use holtfs_storage::{LocalFsAdapter, MemoryAdapter, OssAdapter, S3Adapter};
 use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
 use sha2::{Digest as _, Sha256};
 use sqlx::{ConnectOptions as _, Executor as _, Row as _};
@@ -66,6 +66,7 @@ pub(crate) enum StorageKind {
     Memory,
     Local,
     S3,
+    Oss,
 }
 
 impl fmt::Display for StorageKind {
@@ -74,13 +75,106 @@ impl fmt::Display for StorageKind {
             Self::Memory => f.write_str("memory"),
             Self::Local => f.write_str("local"),
             Self::S3 => f.write_str("s3"),
+            Self::Oss => f.write_str("oss"),
         }
+    }
+}
+
+/// OSS 臂的 env 凭证（0023 D-impl-8）：长期 AK/SK 组 + STS 组（齐备时优先——CI
+/// 推荐临时凭证）。存在性判断只看不空；任何日志/错误不回显值。
+pub(crate) struct OssCredentials {
+    endpoint: String,
+    presign_endpoint: Option<String>,
+    bucket: String,
+    access_key_id: String,
+    access_key_secret: String,
+    security_token: Option<String>,
+    borrowed_prefix: String,
+}
+
+impl OssCredentials {
+    const REQUIRED_HINT: &'static str = concat!(
+        "HOLTFS_TEST_OSS_ENDPOINT / HOLTFS_TEST_OSS_BUCKET / HOLTFS_TEST_OSS_ACCESS_KEY_ID / ",
+        "HOLTFS_TEST_OSS_ACCESS_KEY_SECRET（或齐备的 HOLTFS_TEST_OSS_STS_* 三件套）"
+    );
+
+    /// 从 env 解析；endpoint/bucket 或凭证组不齐返回 `None`（调用方按
+    /// `HOLTFS_REQUIRE_OSS` 决定显式跳过或 fail-closed）。
+    pub(crate) fn from_env() -> Option<Self> {
+        fn var(name: &str) -> Option<String> {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        }
+        let (Some(endpoint), Some(bucket)) = (
+            var("HOLTFS_TEST_OSS_ENDPOINT"),
+            var("HOLTFS_TEST_OSS_BUCKET"),
+        ) else {
+            return None;
+        };
+        // STS 组齐备优先（CI 推荐临时凭证）；否则回落长期 AK/SK 组。
+        let sts = (
+            var("HOLTFS_TEST_OSS_STS_ACCESS_KEY_ID"),
+            var("HOLTFS_TEST_OSS_STS_ACCESS_KEY_SECRET"),
+            var("HOLTFS_TEST_OSS_STS_SECURITY_TOKEN"),
+        );
+        let (access_key_id, access_key_secret, security_token) = match sts {
+            (Some(id), Some(secret), Some(token)) => (id, secret, Some(token)),
+            _ => match (
+                var("HOLTFS_TEST_OSS_ACCESS_KEY_ID"),
+                var("HOLTFS_TEST_OSS_ACCESS_KEY_SECRET"),
+            ) {
+                (Some(id), Some(secret)) => (id, secret, None),
+                _ => return None,
+            },
+        };
+        Some(Self {
+            endpoint,
+            presign_endpoint: var("HOLTFS_TEST_OSS_PRESIGN_ENDPOINT"),
+            bucket,
+            access_key_id,
+            access_key_secret,
+            security_token,
+            borrowed_prefix: var("HOLTFS_TEST_OSS_BORROWED_PREFIX")
+                .unwrap_or_else(|| "holtfs-matrix-borrowed".to_string()),
+        })
+    }
+
+    /// D-impl-8 收口：`HOLTFS_REQUIRE_OSS=1` 且无凭证 → fail-closed 红（防 secret
+    /// 被删/过期后矩阵静默降级）；否则显式跳过（exit 绿 + 调用方打日志）。
+    pub(crate) fn require_or_skip() -> Result<Option<Self>> {
+        let require = std::env::var("HOLTFS_REQUIRE_OSS").is_ok_and(|value| value == "1");
+        match (Self::from_env(), require) {
+            (Some(credentials), _) => Ok(Some(credentials)),
+            (None, true) => bail!(
+                "HOLTFS_REQUIRE_OSS=1 but the OSS credentials are incomplete; set {}",
+                Self::REQUIRED_HINT
+            ),
+            (None, false) => Ok(None),
+        }
+    }
+
+    /// 每案独立的 OSS 配置（managed_prefix 走 `matrix/{case_id}`，同 S3 臂形状）。
+    fn config(&self, case_id: Uuid) -> holtfs_core::OssConfig {
+        let mut config = holtfs_core::OssConfig::builder()
+            .endpoint(self.endpoint.clone())
+            .bucket(self.bucket.clone())
+            .access_key_id(self.access_key_id.clone())
+            .access_key_secret(self.access_key_secret.clone())
+            .managed_prefix(format!("matrix/{case_id}"))
+            .build();
+        config.presign_endpoint.clone_from(&self.presign_endpoint);
+        config.security_token.clone_from(&self.security_token);
+        config
     }
 }
 
 pub(crate) struct StorageFixture {
     pub(crate) adapter: Arc<dyn StorageAdapter>,
     seeder: BorrowedSeeder,
+    /// borrowed 对象的 key 前缀（OSS 臂 = 凭证的 borrowed_prefix + `/`；其余臂空串）。
+    /// borrowed RAM policy 按前缀授予只读，fixture 的 borrowed key 必须落在该前缀下。
+    borrowed_prefix: String,
     _local_root: Option<TempDir>,
 }
 
@@ -90,6 +184,7 @@ enum BorrowedSeeder {
     Memory(MemoryAdapter),
     LocalFs(std::path::PathBuf),
     S3(Arc<S3Adapter>),
+    Oss(Arc<OssAdapter>),
 }
 
 impl StorageFixture {
@@ -115,7 +210,16 @@ impl StorageFixture {
                 .seed_object(key, data, mime)
                 .await
                 .context("seed s3 borrowed"),
+            BorrowedSeeder::Oss(adapter) => adapter
+                .seed_object(key, data, mime)
+                .await
+                .context("seed oss borrowed"),
         }
+    }
+
+    /// borrowed fixture 的完整 key（本臂 borrowed 前缀 + 相对 key；其余臂空串即原样）。
+    pub(crate) fn borrowed_key(&self, key: &str) -> String {
+        format!("{}{key}", self.borrowed_prefix)
     }
 }
 
@@ -719,6 +823,7 @@ pub(crate) fn open_storage(
     kind: StorageKind,
     minio_endpoint: &str,
     case_id: Uuid,
+    oss: Option<&OssCredentials>,
 ) -> Result<StorageFixture> {
     match kind {
         StorageKind::Memory => {
@@ -726,6 +831,7 @@ pub(crate) fn open_storage(
             Ok(StorageFixture {
                 adapter: Arc::new(adapter.clone()),
                 seeder: BorrowedSeeder::Memory(adapter),
+                borrowed_prefix: String::new(),
                 _local_root: None,
             })
         }
@@ -735,6 +841,7 @@ pub(crate) fn open_storage(
             Ok(StorageFixture {
                 adapter: Arc::new(adapter),
                 seeder: BorrowedSeeder::LocalFs(root.path().to_path_buf()),
+                borrowed_prefix: String::new(),
                 _local_root: Some(root),
             })
         }
@@ -751,6 +858,21 @@ pub(crate) fn open_storage(
             Ok(StorageFixture {
                 adapter: adapter.clone(),
                 seeder: BorrowedSeeder::S3(adapter),
+                borrowed_prefix: String::new(),
+                _local_root: None,
+            })
+        }
+        StorageKind::Oss => {
+            let credentials = oss.context("OSS storage kind requires resolved credentials")?;
+            let adapter = Arc::new(
+                OssAdapter::new(&credentials.config(case_id))
+                    .context("build OSS contract adapter")?,
+            );
+            let borrowed_prefix = format!("{}/", credentials.borrowed_prefix.trim_matches('/'));
+            Ok(StorageFixture {
+                adapter: adapter.clone(),
+                seeder: BorrowedSeeder::Oss(adapter),
+                borrowed_prefix,
                 _local_root: None,
             })
         }

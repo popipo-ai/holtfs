@@ -240,7 +240,7 @@ pub(crate) async fn l1_adopt_contract(
     storage: &StorageFixture,
     label: &str,
 ) -> Result<String> {
-    let borrowed_key = format!("imports/{}/existing.bin", Uuid::new_v4());
+    let borrowed_key = storage.borrowed_key(&format!("imports/{}/existing.bin", Uuid::new_v4()));
     let body = Bytes::from_static(b"matrix borrowed bytes");
     // D-impl-4：borrowed 种子带外播种（`put(Borrowed)` 已被 §2.4 拒绝）——同时把
     //「borrowed 位于 managed prefix 之外」从隐式约定升级为显式结构（D-impl-2 前提）。
@@ -653,7 +653,7 @@ pub(crate) async fn l1_gc_contract(
 ) -> Result<()> {
     let orphan_body = format!("orphan-{label}-{}", Uuid::new_v4());
     let orphan_key = format!("content/{}", migration_checksum(&orphan_body));
-    let unmanaged_key = format!("unmanaged/{}", Uuid::new_v4());
+    let unmanaged_key = storage.borrowed_key(&format!("unmanaged/{}", Uuid::new_v4()));
     storage
         .adapter
         .put(

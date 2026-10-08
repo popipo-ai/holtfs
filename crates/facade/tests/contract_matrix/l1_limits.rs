@@ -124,7 +124,7 @@ pub(crate) async fn l1_file_and_direct_node_limits(
         error.code == ErrorCode::QuotaExceeded,
         "{label}: upload request did not enforce max_file_size"
     );
-    let borrowed_key = format!("borrowed/limit-{}", Uuid::new_v4());
+    let borrowed_key = storage.borrowed_key(&format!("borrowed/limit-{}", Uuid::new_v4()));
     // D-impl-4：borrowed 种子带外播种（`put(Borrowed)` 已被 §2.4 拒绝）。
     storage
         .seed_borrowed(&borrowed_key, oversized, "application/octet-stream")

@@ -50,15 +50,34 @@ jobs:
       - run: make test
 
   contract-matrix:
-    name: contract matrix (db{sqlite,pg} × storage{memory,local,s3})
+    name: contract matrix (db{sqlite,pg} × storage{memory,local,s3,oss})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # OSS 列凭证（0023 D-impl-8；secrets 由仓库设置提供——fork PR 读不到 secrets，
+      # 插值为空串，矩阵对该列显式跳过并保持绿）。
+      HOLTFS_TEST_OSS_ENDPOINT: ${{ secrets.HOLTFS_TEST_OSS_ENDPOINT }}
+      HOLTFS_TEST_OSS_PRESIGN_ENDPOINT: ${{ secrets.HOLTFS_TEST_OSS_PRESIGN_ENDPOINT }}
+      HOLTFS_TEST_OSS_BUCKET: ${{ secrets.HOLTFS_TEST_OSS_BUCKET }}
+      HOLTFS_TEST_OSS_ACCESS_KEY_ID: ${{ secrets.HOLTFS_TEST_OSS_ACCESS_KEY_ID }}
+      HOLTFS_TEST_OSS_ACCESS_KEY_SECRET: ${{ secrets.HOLTFS_TEST_OSS_ACCESS_KEY_SECRET }}
+      HOLTFS_TEST_OSS_STS_ACCESS_KEY_ID: ${{ secrets.HOLTFS_TEST_OSS_STS_ACCESS_KEY_ID }}
+      HOLTFS_TEST_OSS_STS_ACCESS_KEY_SECRET: ${{ secrets.HOLTFS_TEST_OSS_STS_ACCESS_KEY_SECRET }}
+      HOLTFS_TEST_OSS_STS_SECURITY_TOKEN: ${{ secrets.HOLTFS_TEST_OSS_STS_SECURITY_TOKEN }}
+      HOLTFS_TEST_OSS_BORROWED_PREFIX: ${{ secrets.HOLTFS_TEST_OSS_BORROWED_PREFIX }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      # 有 secrets（push(main) 与仓库内 PR）→ fail-closed 要求 OSS 列实跑；
+      # 无 secrets（fork PR）→ 不置位，矩阵显式跳过。只探测存在性，不回显值。
+      - name: require the OSS column when credentials exist
+        run: |
+          if [ -n "$HOLTFS_TEST_OSS_ACCESS_KEY_ID" ] || [ -n "$HOLTFS_TEST_OSS_STS_ACCESS_KEY_ID" ]; then
+            echo "HOLTFS_REQUIRE_OSS=1" >> "$GITHUB_ENV"
+          fi
       - run: make test-contract
 
   deny:
