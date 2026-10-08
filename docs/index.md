@@ -2,7 +2,7 @@
 
 项目文档索引。spec（设计契约）在 [`../specs`](../specs/README.md)；本目录放 ADR、调研 memo 与其他文档。
 
-当前 P7 草案及评审修订： [0019 能力档位](../specs/feat/0019-bound-capability-profiles-design.md)、[0021 接管流程](../specs/feat/0021-adoption-scan-and-skill-design.md)、[0022 实施计划与 R1–R10 验收](../specs/feat/0022-p7-current-only-impl-plan.md)；逻辑字段与结果载荷以 [current_only layout v2 契约](../specs/schema/0005-current-only-layout-contract.md) 为准。均为 Draft，尚未实现。
+P7 已落地： [0019 能力档位](../specs/feat/0019-bound-capability-profiles-design.md)（Implemented）、[0021 接管流程](../specs/feat/0021-adoption-scan-and-skill-design.md)（Implemented；operator 侧 skill 见 [`../skills/holtfs-adoption/`](../skills/holtfs-adoption/SKILL.md)）、[0022 实施计划与 R1–R10 验收](../specs/feat/0022-p7-current-only-impl-plan.md)；逻辑字段与结果载荷以 [current_only layout v2 契约](../specs/schema/0005-current-only-layout-contract.md) 为准。
 
 ## Guides
 

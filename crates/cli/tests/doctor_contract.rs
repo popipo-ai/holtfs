@@ -495,6 +495,8 @@ async fn provision_bound_case(connection: &mut sqlx::AnyConnection) -> Result<Bo
     for statement in [
         format!("GRANT USAGE ON SCHEMA {managed_schema} TO {role}"),
         format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {role}"),
+        // 0021 最小权限模板：control 对 runtime 只读（写 control = claim 权威）。
+        format!("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON {managed_schema}.control FROM {role}"),
         format!("GRANT USAGE ON SCHEMA {host_schema} TO {role}"),
     ] {
         connection.execute(statement.as_str()).await?;
@@ -766,6 +768,8 @@ async fn provision_current_only_doctor_case(
     for statement in [
         format!("GRANT USAGE ON SCHEMA {managed_schema} TO {role}"),
         format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {role}"),
+        // 0021 最小权限模板：control 对 runtime 只读（写 control = claim 权威）。
+        format!("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON {managed_schema}.control FROM {role}"),
         format!("GRANT USAGE ON SCHEMA {host_schema} TO {role}"),
     ] {
         connection.execute(statement.as_str()).await?;

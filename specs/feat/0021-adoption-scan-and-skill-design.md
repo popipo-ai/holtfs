@@ -1,7 +1,7 @@
 # 0021 — LLM 辅助 bound 接管：adopt scan/verify 命令与 adoption skill（设计）
 
-> 状态：Draft
-> 最近修订：2026-09-29（R5/R7/R8 方案与验收补充，尚未实施）
+> 状态：Implemented
+> 最近修订：2026-10-08（T1–T5 落地：scan/verify 命令、`skills/holtfs-adoption/`、legacy-adoption 双场景 dogfood）
 > 上游：[0014-db-layout-design](./0014-db-layout-design.md)（bound 布局 SSOT）、[0019-bound-capability-profiles-design](./0019-bound-capability-profiles-design.md)（`current_only` 档位）
 > 决策依据：[ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)（fail-closed 门禁）、[ADR-0012](../../docs/adr/0012-capability-profiles-not-migration-tools.md)（能力档位、无迁移工具）、2026-09-29 路线评审（宿主集成驱动；推荐策略 current_only-first；扫描面用新命令族而非 doctor 扩展）
 > 证据底稿：[study-legacy-workspace-native-oss-integration](../../docs/research/study-legacy-workspace-native-oss-integration.md)、[examples/legacy-adoption](../../examples/legacy-adoption/README.md)（手工流程的现有形态）
@@ -17,7 +17,7 @@
 
 ## 1. 背景与问题
 
-0018 交付后，bound 接入仍依赖人工读 0014 §2.1 决策树、对照 catalog 写 layout YAML、写 additive conformance SQL 与 per-column GRANT。现有 `examples/legacy-adoption/` 先运行 migrate 创建 managed 表并 claim，再做 conformance/授权与 doctor 验收；本 spec 将 provision 与 claim 分成两个显式阶段，让提议先经过 verify，再 claim。其中「对着任意形状的既有 schema 判断能不能绑、缺哪些列、补什么约束」是接入摩擦的主要来源（0017 §4 估算的 4–8 engineer-weeks 不含这一层宿主侧工程）。
+0018 交付后，bound 接入仍依赖人工读 0014 §2.1 决策树、对照 catalog 写 layout YAML、写 additive conformance SQL 与 per-column GRANT。0021 之前的 `examples/legacy-adoption/` 先运行 migrate 创建 managed 表并 claim，再做 conformance/授权与 doctor 验收；本 spec 将 provision 与 claim 分成两个显式阶段，让提议先经过 verify，再 claim（示例已重构为该顺序）。其中「对着任意形状的既有 schema 判断能不能绑、缺哪些列、补什么约束」是接入摩擦的主要来源（0017 §4 估算的 4–8 engineer-weeks 不含这一层宿主侧工程）。
 
 两个事实使这一步可以被产品化：
 
@@ -209,6 +209,6 @@ LLM 在 skill 引导下按序决策，空间收敛为四结局（0017：bound �
 - ← [ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md) / [ADR-0012](../../docs/adr/0012-capability-profiles-not-migration-tools.md)
 - ← [schema/0004-layout-control-contract](../schema/0004-layout-control-contract.md)（fingerprint claim 归 migrate，verify 只读）
 - ← [schema/0005-current-only-layout-contract](../schema/0005-current-only-layout-contract.md)（current_only 必需形状与显式 layout v2；full 仍为 v1）
-- → [examples/legacy-adoption](../../examples/legacy-adoption/README.md)（手工流程现状；dogfood 场景随实施扩展）
+- → [examples/legacy-adoption](../../examples/legacy-adoption/README.md)（已重构并扩展为 §2.1 全流程的 full + current_only 双场景 dogfood）
 - → `skills/holtfs-adoption/`（本 spec 落地时新建）
 - 后续：0022（0019 impl-plan）、0023（0015 OSS impl-plan）

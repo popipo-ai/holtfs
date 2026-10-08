@@ -37,7 +37,7 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | [feat/0018-p6-db-layout-impl-plan](./feat/0018-p6-db-layout-impl-plan.md) | Impl-plan | Implemented | P6 实施计划：contract descriptor → layout 模型 → compiled SQL plan/PG 重构 → bound 三门禁 → 九组合矩阵 → doctor 分支 → legacy-adoption 验收，含退出判据 |
 | [feat/0019-bound-capability-profiles-design](./feat/0019-bound-capability-profiles-design.md) | Design | Implemented | bound 能力档位：单表 current_only、目录/文件内容形状、真实两态结果与幂等回执、tombstone GC 保护、full v1 指纹兼容与显式 layout v2；安全门禁不降档（ADR-0012） |
 | [feat/0020-p6-db-layout-review](./feat/0020-p6-db-layout-review.md) | Review | Implemented | P6 bound 实现评审：已验证成立的安全性质取证、9 项缺陷与处置、`ORDER BY` 别名解析的否决结论、CI 缺失的过程要求 |
-| [feat/0021-adoption-scan-and-skill-design](./feat/0021-adoption-scan-and-skill-design.md) | Design | Draft | P7：LLM 辅助 bound 接管——结构化 catalog 输出与字面量泄漏防护、provision/授权/verify/claim 顺序、按完整合约推荐 current_only、独立 adoption skill；含 R5/R7/R8 修订与验收 |
+| [feat/0021-adoption-scan-and-skill-design](./feat/0021-adoption-scan-and-skill-design.md) | Design | Implemented | P7：LLM 辅助 bound 接管——结构化 catalog 输出与字面量泄漏防护、provision/授权/verify/claim 顺序、按完整合约推荐 current_only、独立 adoption skill；含 R5/R7/R8 修订与验收 |
 | [feat/0022-p7-current-only-impl-plan](./feat/0022-p7-current-only-impl-plan.md) | Impl-plan | Implemented | P7 实施计划：R1–R10 发现/解决/验收总表、两态内容与稳定回执、旧 full 升级兼容、查列 fail-fast、12 组合与 SDK parity、D-004/D-006/D-007 关闭条件 |
 | [feat/0023-p8-native-oss-impl-plan](./feat/0023-p8-native-oss-impl-plan.md) | Impl-plan | Draft | P8 实施计划：`ObjectLocator` 进 storage port（含 S3 borrowed prefix 修复）→ OssAdapter（OpenDAL services-oss）→ 配置贯穿四端与 parity → 16 组合矩阵 + 真实凭证 smoke + RAM policy → 文档收口 |
 

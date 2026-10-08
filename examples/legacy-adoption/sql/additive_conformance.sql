@@ -79,6 +79,9 @@ GRANT CONNECT ON DATABASE postgres TO holtfs_runtime;
 -- managed 协调表由 HoltFS 拥有（holtfs migrate 创建在 holtfs schema）。
 GRANT USAGE ON SCHEMA holtfs TO holtfs_runtime;
 GRANT ALL ON ALL TABLES IN SCHEMA holtfs TO holtfs_runtime;
+-- control 只读收紧（0021 §2.1/§2.4）：GRANT ALL 覆盖了 control 的写权限，而写 control
+-- 等于 claim 权威——runtime 只需 SELECT（fingerprint 比对），写权限必须归零。
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON holtfs.control FROM holtfs_runtime;
 
 -- file_graph：per-column manifest。identity/创建事实不可 UPDATE；
 -- immutable revision 与 append-only provenance 只 SELECT + INSERT。

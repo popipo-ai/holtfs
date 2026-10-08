@@ -99,7 +99,8 @@ local storage root。
 
 宿主业务表可以对 bound 的 node/revision 物理表建 FK（含 `(workspace_id, id)` 复合 FK，
 需在 bound 表上加可引用的唯一键）；HoltFS 不感知这些 FK，也不依赖它们做授权。
-完整接入示例（baseline → doctor 投票 → conformance → claim → 验收）见
+完整接入示例（baseline → scan/投票 → managed provision → conformance + 两侧授权 →
+verify → claim → doctor 验收；full 与 current_only 双场景）见
 `examples/legacy-adoption/`。
 
 ## 事务能力

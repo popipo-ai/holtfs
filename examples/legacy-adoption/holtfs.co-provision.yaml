@@ -1,0 +1,17 @@
+# holtfs.co-provision.yaml —— 场景二（current_only）provision 配置：
+# managed 模式的 migrate up 只创建 managed 协调表，不 claim；
+# 独立的 managed schema（holtfs_co）与 runtime 角色（holtfs_runtime_co），
+# 与场景一的 claim 互不干扰。
+
+db:
+  url: postgres://postgres:postgres@127.0.0.1:55432/postgres
+  schema: holtfs_co
+  pool_size: 2
+  layout:
+    mode: managed
+
+storage:
+  backend:
+    kind: memory
+
+inline_threshold: 4096

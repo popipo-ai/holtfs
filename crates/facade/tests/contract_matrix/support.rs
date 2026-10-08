@@ -638,6 +638,8 @@ async fn open_bound_db(
         format!("CREATE ROLE {role} LOGIN PASSWORD 'holtfs-bound'"),
         format!("GRANT USAGE ON SCHEMA {managed_schema} TO {role}"),
         format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {role}"),
+        // 0021 最小权限模板：control 对 runtime 只读（写 control = claim 权威）。
+        format!("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON {managed_schema}.control FROM {role}"),
         format!("GRANT USAGE ON SCHEMA {} TO {role}", fixture.host_schema),
     ] {
         connection.execute(statement.as_str()).await?;

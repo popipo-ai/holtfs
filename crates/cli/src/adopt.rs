@@ -678,3 +678,73 @@ fn render_verify_human(report: &VerifyReport) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    const SKILL: &str = include_str!("../../../skills/holtfs-adoption/SKILL.md");
+    const REFERENCE: &str = include_str!("../../../skills/holtfs-adoption/reference.md");
+
+    fn adopt_subcommand(name: &str) -> clap::Command {
+        crate::Cli::command()
+            .find_subcommand("adopt")
+            .and_then(|adopt| adopt.find_subcommand(name))
+            .unwrap_or_else(|| panic!("adopt {name} is not registered"))
+            .clone()
+    }
+
+    fn defined_flags(name: &str) -> Vec<String> {
+        adopt_subcommand(name)
+            .get_arguments()
+            .filter_map(|arg| arg.get_long().map(|long| format!("--{long}")))
+            .collect()
+    }
+
+    /// AGENTS.md「Skill 同步」：adopt 命令面（子命令/flag 拼写）与
+    /// `skills/holtfs-adoption/` 互相钉死——任一侧漂移即红。
+    #[test]
+    fn skill_documents_the_adopt_command_surface() {
+        for subcommand in ["scan", "verify"] {
+            let usage = format!("adopt {subcommand}");
+            assert!(SKILL.contains(&usage), "SKILL.md is missing `{usage}`");
+            for flag in defined_flags(subcommand) {
+                if flag == "--help" {
+                    continue;
+                }
+                assert!(
+                    SKILL.contains(&flag) || REFERENCE.contains(&flag),
+                    "skills/holtfs-adoption does not document `{flag}`"
+                );
+            }
+        }
+        // 反向：流程图引用的每个 flag 必须是真实定义（防文档写了不存在的 flag）。
+        for flag in [
+            "--operator-db",
+            "--host-schema",
+            "--managed-schema",
+            "--runtime-role",
+            "--layout",
+        ] {
+            let real = ["scan", "verify"]
+                .iter()
+                .any(|name| defined_flags(name).iter().any(|defined| defined == flag));
+            assert!(real, "{flag} is not a real adopt flag");
+            assert!(
+                SKILL.contains(flag),
+                "SKILL.md must reference {flag} in the flow"
+            );
+        }
+        // scan 输出契约版本与 reference 同步。
+        assert!(
+            REFERENCE.contains(&format!(
+                "currently `{}`",
+                holtfs_schema::catalog_scan::SCAN_CONTRACT_VERSION
+            )),
+            "reference.md scan_contract_version drifted from the code"
+        );
+        // 契约关键措辞：PENDING 语义与「探测失败≠违反」。
+        assert!(REFERENCE.contains("PENDING is not a failure"));
+        assert!(REFERENCE.contains("conformance is not proven"));
+    }
+}

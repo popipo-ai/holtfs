@@ -1,0 +1,16 @@
+# holtfs.provision.yaml —— 场景一 provision 配置（0021 §2.1 第一步）：
+# managed 模式的 migrate up 只创建 managed 协调表，**不 claim fingerprint**；
+# claim 由 holtfs.migrate.yaml（bound 模式）在 verify 通过后执行。
+
+db:
+  url: postgres://postgres:postgres@127.0.0.1:55432/postgres
+  schema: holtfs
+  pool_size: 2
+  layout:
+    mode: managed
+
+storage:
+  backend:
+    kind: memory
+
+inline_threshold: 4096

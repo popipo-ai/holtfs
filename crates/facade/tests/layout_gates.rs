@@ -80,6 +80,11 @@ async fn provision_with_fixture(
     for statement in [
         format!("GRANT USAGE ON SCHEMA {managed_schema} TO {LIMITED_ROLE}"),
         format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {LIMITED_ROLE}"),
+        // 0021 最小权限模板：control 对 runtime 只读（写 control = claim 权威）。
+        format!(
+            "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON {managed_schema}.control FROM \
+             {LIMITED_ROLE}"
+        ),
         format!(
             "GRANT USAGE ON SCHEMA {} TO {LIMITED_ROLE}",
             fixture.host_schema
@@ -426,6 +431,16 @@ async fn layout_gates_accept_and_reject() -> Result<()> {
                 .as_str(),
         )
         .await?;
+    // 0021 最小权限模板：control 对 runtime 只读（写 control = claim 权威）。
+    super_conn
+        .execute(
+            format!(
+                "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON {managed_schema}.control FROM \
+                 {LIMITED_ROLE}"
+            )
+            .as_str(),
+        )
+        .await?;
     let unclaimed = GateCase {
         managed_schema,
         layout: case.layout.clone(),
@@ -756,6 +771,11 @@ async fn legacy_full_v1_claim_opens_directly() -> Result<()> {
     for statement in [
         format!("GRANT USAGE ON SCHEMA {managed_schema} TO {LIMITED_ROLE}"),
         format!("GRANT ALL ON ALL TABLES IN SCHEMA {managed_schema} TO {LIMITED_ROLE}"),
+        // 0021 最小权限模板：control 对 runtime 只读（写 control = claim 权威）。
+        format!(
+            "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON {managed_schema}.control FROM \
+             {LIMITED_ROLE}"
+        ),
         format!("GRANT USAGE ON SCHEMA {host_schema} TO {LIMITED_ROLE}"),
     ] {
         super_conn.execute(statement.as_str()).await?;

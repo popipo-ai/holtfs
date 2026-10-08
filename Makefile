@@ -40,9 +40,14 @@ test-contract:
 	@cargo test -p holtfs-cli --test doctor_contract --all-features --locked -- --ignored --nocapture
 	@cargo test -p holtfs-cli --test adopt_contract --all-features --locked -- --ignored --nocapture
 
-# legacy-adoption 示例的端到端回归（0018 Phase 7；与 README 步骤等价，逐项断言）。
-# 覆盖：baseline → doctor 投票 FAIL → migrate claim → 原地合约化 → doctor PASS →
-# bound 只读既有行 + 写入/移动/审计代表流程。
+# legacy-adoption 示例的端到端回归（0018 Phase 7 + 0021 §2.1 全流程；逐项断言）。
+# 场景一（full 档三表闭包）与场景二（current_only 单表）共用一条 §2.1 流水线：
+# 裸 baseline → scan → doctor 投票 → managed provision（不 claim）→ conformance +
+# 两侧授权（含 control 只读收紧）→ verify（PENDING）→ bound claim → doctor → 代表读写。
+# R7：起步无 managed schema/授权；provision 后 control 存在但无 fingerprint 行。
+# R8：已合规单表零 DDL（catalog 先 PASS）；缺列/约束先 FAIL、合约化后通过；
+#     宿主拒绝变更（frozen）持续 FAIL = 不可接管。
+# 断言纪律：每个 grep 用 && 串联——任一断言失败即终止（;; 串联会让中间断言失效）。
 example-legacy-adoption:
 	-docker rm -f holtfs-legacy-example 2>/dev/null
 	docker run --rm -d --name holtfs-legacy-example \
@@ -54,25 +59,116 @@ example-legacy-adoption:
 	echo "PostgreSQL did not become ready" >&2; exit 1
 	docker exec -i holtfs-legacy-example psql -U postgres -v ON_ERROR_STOP=1 \
 		< examples/legacy-adoption/sql/legacy_baseline.sql >/dev/null
-	@out=$$(cargo run -q -p holtfs-cli -- doctor --config examples/legacy-adoption/holtfs.yaml 2>&1 || true); \
-	echo "$$out"; \
-	echo "$$out" | grep -q "FAIL] layout_catalog"; \
+	docker exec -i holtfs-legacy-example psql -U postgres -v ON_ERROR_STOP=1 \
+		< examples/legacy-adoption/sql/current_only_baseline.sql >/dev/null
+	@test=$$(docker exec holtfs-legacy-example psql -U postgres -tAc \
+		"SELECT count(*) FROM pg_namespace WHERE nspname IN ('holtfs','holtfs_co')"); \
+	[ "$$test" = "0" ] || { echo "R7: baseline must start without any managed schema" >&2; exit 1; }
+	@out=$$(cargo run -q -p holtfs-cli -- --json adopt scan \
+		--operator-db postgres://postgres:postgres@127.0.0.1:55432/postgres \
+		--host-schema legacy --host-schema legacy_co 2>&1) && \
+	echo "$$out" | python3 -m json.tool | head -40 && \
+	echo "$$out" | grep -q '"command":"adopt_scan"' && \
+	echo "$$out" | grep -q '"scan_contract_version":1' && \
+	echo "$$out" | grep -q '"name":"legacy.files"' && \
+	echo "$$out" | grep -q '"has_parent_link":"present"' && \
+	echo "$$out" | grep -q '"name":"legacy_co.documents_compliant"' && \
+	echo "$$out" | grep -q '"result":"conforms","rule":"content_shape"' && \
+	echo "$$out" | grep -q '"sibling_unique_like":"present"'
+	@out=$$(cargo run -q -p holtfs-cli -- doctor --config examples/legacy-adoption/holtfs.yaml 2>&1 || true) && \
+	echo "$$out" && \
+	echo "$$out" | grep -q "FAIL] layout_catalog" && \
 	echo "$$out" | grep -q "FAIL] layout_fingerprint"
-	cargo run -q -p holtfs-cli -- migrate up --config examples/legacy-adoption/holtfs.migrate.yaml
+	cargo run -q -p holtfs-cli -- migrate up --config examples/legacy-adoption/holtfs.provision.yaml
+	cargo run -q -p holtfs-cli -- migrate up --config examples/legacy-adoption/holtfs.co-provision.yaml
+	@test=$$(docker exec holtfs-legacy-example psql -U postgres -tAc \
+		"SELECT (SELECT count(*) FROM holtfs.control) + (SELECT count(*) FROM holtfs_co.control)"); \
+	[ "$$test" = "0" ] || { echo "R7: managed provision must not claim a fingerprint" >&2; exit 1; }
+	@out=$$(cargo run -q -p holtfs-cli -- adopt verify \
+		--operator-db postgres://postgres:postgres@127.0.0.1:55432/postgres \
+		--layout examples/legacy-adoption/layouts/co-compliant.bound.yaml \
+		--runtime-role holtfs_runtime_co --managed-schema holtfs_co 2>&1 || true) && \
+	echo "$$out" && \
+	echo "$$out" | grep -q "PASS] catalog" && \
+	echo "$$out" | grep -q "FAIL] privileges"
+	@out=$$(cargo run -q -p holtfs-cli -- adopt verify \
+		--operator-db postgres://postgres:postgres@127.0.0.1:55432/postgres \
+		--layout examples/legacy-adoption/layouts/co-deficient.bound.yaml \
+		--runtime-role holtfs_runtime_co --managed-schema holtfs_co 2>&1 || true) && \
+	echo "$$out" && \
+	echo "$$out" | grep -q "FAIL] catalog"
 	docker exec -i holtfs-legacy-example psql -U postgres -v ON_ERROR_STOP=1 \
 		< examples/legacy-adoption/sql/additive_conformance.sql >/dev/null
-	@out=$$(cargo run -q -p holtfs-cli -- doctor --config examples/legacy-adoption/holtfs.yaml 2>&1); \
-	echo "$$out"; \
-	echo "$$out" | grep -q "PASS] layout_catalog"; \
-	echo "$$out" | grep -q "PASS] layout_constraints"; \
-	echo "$$out" | grep -q "PASS] layout_privileges"; \
+	docker exec -i holtfs-legacy-example psql -U postgres -v ON_ERROR_STOP=1 \
+		< examples/legacy-adoption/sql/current_only_conformance.sql >/dev/null
+	@out=$$(cargo run -q -p holtfs-cli -- adopt verify \
+		--operator-db postgres://postgres:postgres@127.0.0.1:55432/postgres \
+		--layout examples/legacy-adoption/layouts/full.bound.yaml \
+		--runtime-role holtfs_runtime --managed-schema holtfs 2>&1) && \
+	echo "$$out" && \
+	echo "$$out" | grep -q "PENDING] fingerprint" && \
+	echo "$$out" | grep -q "PASS] catalog" && \
+	echo "$$out" | grep -q "PASS] privileges" && \
+	echo "$$out" | grep -q "PASS] managed_privileges" && \
+	echo "$$out" | grep -q "GRANT draft"
+	@out=$$(cargo run -q -p holtfs-cli -- adopt verify \
+		--operator-db postgres://postgres:postgres@127.0.0.1:55432/postgres \
+		--layout examples/legacy-adoption/layouts/co-compliant.bound.yaml \
+		--runtime-role holtfs_runtime_co --managed-schema holtfs_co 2>&1) && \
+	echo "$$out" && \
+	echo "$$out" | grep -q "PENDING] fingerprint"
+	@out=$$(cargo run -q -p holtfs-cli -- adopt verify \
+		--operator-db postgres://postgres:postgres@127.0.0.1:55432/postgres \
+		--layout examples/legacy-adoption/layouts/co-deficient.bound.yaml \
+		--runtime-role holtfs_runtime_co --managed-schema holtfs_co 2>&1) && \
+	echo "$$out" && \
+	echo "$$out" | grep -q "PENDING] fingerprint" && \
+	echo "$$out" | grep -q "PASS] catalog"
+	cargo run -q -p holtfs-cli -- migrate up --config examples/legacy-adoption/holtfs.migrate.yaml | grep "fingerprint claimed"
+	cargo run -q -p holtfs-cli -- migrate up --config examples/legacy-adoption/holtfs.co-migrate.yaml | grep "fingerprint claimed"
+	@out=$$(cargo run -q -p holtfs-cli -- adopt verify \
+		--operator-db postgres://postgres:postgres@127.0.0.1:55432/postgres \
+		--layout examples/legacy-adoption/layouts/full.bound.yaml \
+		--runtime-role holtfs_runtime --managed-schema holtfs 2>&1) && \
+	echo "$$out" | grep -q "PASS] fingerprint"
+	@out=$$(cargo run -q -p holtfs-cli -- adopt verify \
+		--operator-db postgres://postgres:postgres@127.0.0.1:55432/postgres \
+		--layout examples/legacy-adoption/layouts/co-compliant.bound.yaml \
+		--runtime-role holtfs_runtime_co --managed-schema holtfs_co 2>&1) && \
+	echo "$$out" | grep -q "PASS] fingerprint"
+	@out=$$(cargo run -q -p holtfs-cli -- adopt verify \
+		--operator-db postgres://postgres:postgres@127.0.0.1:55432/postgres \
+		--layout examples/legacy-adoption/layouts/co-frozen.bound.yaml \
+		--runtime-role holtfs_runtime_co --managed-schema holtfs_co 2>&1 || true) && \
+	echo "$$out" && \
+	echo "$$out" | grep -q "FAIL] catalog"
+	@out=$$(cargo run -q -p holtfs-cli -- doctor --config examples/legacy-adoption/holtfs.yaml 2>&1) && \
+	echo "$$out" && \
+	echo "$$out" | grep -q "PASS] layout_catalog" && \
+	echo "$$out" | grep -q "PASS] layout_constraints" && \
+	echo "$$out" | grep -q "PASS] layout_privileges" && \
+	echo "$$out" | grep -q "PASS] layout_data_invariants" && \
+	echo "$$out" | grep -q "PASS] layout_write_probes"
+	@out=$$(cargo run -q -p holtfs-cli -- doctor --config examples/legacy-adoption/holtfs.co.yaml 2>&1) && \
+	echo "$$out" && \
+	echo "$$out" | grep -q "PASS] layout_catalog" && \
+	echo "$$out" | grep -q "PASS] layout_constraints" && \
+	echo "$$out" | grep -q "PASS] layout_privileges" && \
+	echo "$$out" | grep -q "PASS] layout_data_invariants" && \
 	echo "$$out" | grep -q "PASS] layout_write_probes"
 	@out=$$(cargo run -q -p holtfs-cli -- sh --config examples/legacy-adoption/holtfs.yaml \
 		--workspace aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa \
-		-c "ls -- / && mkdir -p -- /docs && echo adopted > /docs/a.md && mv -- /docs/a.md /docs/b.md && cat -- /docs/b.md && log --last 3" 2>&1); \
-	echo "$$out"; \
-	echo "$$out" | grep -q "cover.png"; \
+		-c "ls -- / && mkdir -p -- /docs && echo adopted > /docs/a.md && mv -- /docs/a.md /docs/b.md && cat -- /docs/b.md && log --last 3" 2>&1) && \
+	echo "$$out" && \
+	echo "$$out" | grep -q "cover.png" && \
 	echo "$$out" | grep -q "adopted"
+	@out=$$(cargo run -q -p holtfs-cli -- sh --config examples/legacy-adoption/holtfs.co.yaml \
+		--workspace bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb \
+		-c "ls -- / && cat -- /handbook/readme.md && mkdir -p -- /drafts && echo co-adopted > /drafts/note.md && mv -- /drafts/note.md /drafts/note-2.md && cat -- /drafts/note-2.md && log --last 3" 2>&1) && \
+	echo "$$out" && \
+	echo "$$out" | grep -q "handbook" && \
+	echo "$$out" | grep -q "Handbook" && \
+	echo "$$out" | grep -q "co-adopted"
 	docker rm -f holtfs-legacy-example >/dev/null
 	@echo "example-legacy-adoption: OK"
 
