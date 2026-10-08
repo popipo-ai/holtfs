@@ -177,7 +177,31 @@ class S3Storage:
         )
 
 
-StorageConfig = MemoryStorage | LocalStorage | S3Storage
+@dataclass(frozen=True, slots=True, repr=False)
+class OssStorage:
+    endpoint: str
+    bucket: str
+    access_key_id: str
+    access_key_secret: str
+    presign_endpoint: str | None = None
+    security_token: str | None = None
+    managed_prefix: str = "holtfs"
+    addressing_style: str = "virtual"
+    presign_addressing_style: str | None = None
+    kind: str = field(default="oss", init=False)
+
+    def __repr__(self) -> str:
+        return (
+            "OssStorage("
+            f"endpoint={self.endpoint!r}, bucket={self.bucket!r}, "
+            "access_key_id=<redacted>, access_key_secret=<redacted>, "
+            f"presign_endpoint={self.presign_endpoint!r}, security_token=<redacted>, "
+            f"managed_prefix={self.managed_prefix!r}, addressing_style={self.addressing_style!r}, "
+            f"presign_addressing_style={self.presign_addressing_style!r})"
+        )
+
+
+StorageConfig = MemoryStorage | LocalStorage | S3Storage | OssStorage
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +263,15 @@ def encode_config(config: object) -> tuple[str, int]:
         "s3SecretAccessKey": None,
         "s3PathStyle": True,
         "s3Prefix": "",
+        "ossEndpoint": None,
+        "ossPresignEndpoint": None,
+        "ossBucket": None,
+        "ossAccessKeyId": None,
+        "ossAccessKeySecret": None,
+        "ossSecurityToken": None,
+        "ossManagedPrefix": "holtfs",
+        "ossAddressingStyle": "virtual",
+        "ossPresignAddressingStyle": None,
         "inlineThreshold": _positive_int(config.inline_threshold, "inline_threshold"),
         "maxFileSize": _positive_int(limits.max_file_size, "max_file_size"),
         "maxNodesPerWorkspace": _positive_int(limits.max_nodes_per_workspace, "max_nodes_per_workspace"),
@@ -281,6 +314,39 @@ def encode_config(config: object) -> tuple[str, int]:
                 "s3SecretAccessKey": validated["s3_secret_access_key"],
                 "s3PathStyle": _boolean(storage.path_style, "s3_path_style"),
                 "s3Prefix": _string(storage.prefix, "s3_prefix"),
+            }
+        )
+    elif isinstance(storage, OssStorage):
+        required = {
+            "oss_endpoint": storage.endpoint,
+            "oss_bucket": storage.bucket,
+            "oss_access_key_id": storage.access_key_id,
+            "oss_access_key_secret": storage.access_key_secret,
+        }
+        validated = {
+            constraint: _nonempty_string(value, constraint, "required OSS configuration is empty")
+            for constraint, value in required.items()
+        }
+        addressing_style = _nonempty_string(
+            storage.addressing_style, "oss_addressing_style", "addressing style must not be empty"
+        )
+        payload.update(
+            {
+                "ossEndpoint": validated["oss_endpoint"],
+                "ossPresignEndpoint": _optional_string(
+                    storage.presign_endpoint, "oss_presign_endpoint"
+                ),
+                "ossBucket": validated["oss_bucket"],
+                "ossAccessKeyId": validated["oss_access_key_id"],
+                "ossAccessKeySecret": validated["oss_access_key_secret"],
+                "ossSecurityToken": _optional_string(storage.security_token, "oss_security_token"),
+                "ossManagedPrefix": _nonempty_string(
+                    storage.managed_prefix, "oss_managed_prefix", "managed prefix must not be empty"
+                ),
+                "ossAddressingStyle": addressing_style,
+                "ossPresignAddressingStyle": _optional_string(
+                    storage.presign_addressing_style, "oss_presign_addressing_style"
+                ),
             }
         )
     return json.dumps(payload, separators=(",", ":")), limits.max_file_size
@@ -467,7 +533,7 @@ def _database_config(value: object) -> DatabaseConfig:
 
 
 def _storage_config(value: object) -> StorageConfig:
-    if not isinstance(value, (MemoryStorage, LocalStorage, S3Storage)):
+    if not isinstance(value, (MemoryStorage, LocalStorage, S3Storage, OssStorage)):
         raise invalid_input("storage configuration type is unsupported", "storage")
     return value
 
@@ -489,6 +555,12 @@ def _nonempty_string(value: object, constraint: str, message: str) -> str:
     if not text.strip():
         raise invalid_input(message, constraint)
     return text
+
+
+def _optional_string(value: object, constraint: str) -> str | None:
+    if value is None:
+        return None
+    return _string(value, constraint)
 
 
 def _boolean(value: object, constraint: str) -> bool:

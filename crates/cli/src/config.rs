@@ -49,6 +49,9 @@ pub struct StorageArgs {
     /// S3-compatible backend overrides.
     #[command(flatten)]
     pub s3: S3Args,
+    /// Native OSS backend overrides.
+    #[command(flatten)]
+    pub oss: OssArgs,
 }
 
 /// S3-compatible storage flags.
@@ -69,6 +72,38 @@ pub struct S3Args {
     /// S3 request-shape options.
     #[command(flatten)]
     pub options: S3OptionArgs,
+}
+
+/// OSS backend flags (native OpenDAL services-oss; 0015 §2.3).
+#[derive(Clone, Debug, Default, Args)]
+pub struct OssArgs {
+    /// OSS endpoint for server-side requests.
+    #[arg(long = "oss-endpoint", global = true)]
+    pub oss_endpoint: Option<String>,
+    /// OSS endpoint used to mint presigned URLs; falls back to --oss-endpoint.
+    #[arg(long = "oss-presign-endpoint", global = true)]
+    pub oss_presign_endpoint: Option<String>,
+    /// OSS bucket.
+    #[arg(long = "oss-bucket", global = true)]
+    pub oss_bucket: Option<String>,
+    /// OSS access-key ID.
+    #[arg(long = "oss-access-key-id", global = true)]
+    pub oss_access_key_id: Option<String>,
+    /// OSS access-key secret.
+    #[arg(long = "oss-access-key-secret", global = true)]
+    pub oss_access_key_secret: Option<String>,
+    /// Optional STS security token.
+    #[arg(long = "oss-security-token", global = true)]
+    pub security_token: Option<String>,
+    /// Physical prefix for managed objects (default `holtfs`).
+    #[arg(long = "oss-managed-prefix", global = true)]
+    pub managed_prefix: Option<String>,
+    /// Addressing style: virtual, path, or cname.
+    #[arg(long = "oss-addressing-style", global = true)]
+    pub addressing_style: Option<String>,
+    /// Presign addressing style; falls back to --oss-addressing-style.
+    #[arg(long = "oss-presign-addressing-style", global = true)]
+    pub presign_addressing_style: Option<String>,
 }
 
 /// S3 credential flags.
@@ -184,6 +219,8 @@ pub enum StorageKindArg {
     LocalFs,
     /// S3-compatible object storage.
     S3,
+    /// Native OSS backend (OpenDAL services-oss).
+    Oss,
 }
 
 impl StorageKindArg {
@@ -192,6 +229,7 @@ impl StorageKindArg {
             Self::Memory => "memory",
             Self::LocalFs => "local_fs",
             Self::S3 => "s3",
+            Self::Oss => "oss",
         }
     }
 }
@@ -337,6 +375,7 @@ fn apply_overrides(
         "storage.backend.prefix",
         values.storage.s3.options.prefix.clone()
     );
+    builder = apply_oss_overrides(builder, &values.storage.oss)?;
     apply!("inline_threshold", values.limits.files.inline_threshold);
     apply!("limits.max_file_size", values.limits.files.max_file_size);
     apply!(
@@ -406,6 +445,17 @@ fn environment_args(get: &impl Fn(&str) -> Option<String>) -> Result<ConfigArgs,
                     prefix: get("HOLTFS_S3_PREFIX"),
                 },
             },
+            oss: OssArgs {
+                oss_endpoint: get("HOLTFS_OSS_ENDPOINT"),
+                oss_presign_endpoint: get("HOLTFS_OSS_PRESIGN_ENDPOINT"),
+                oss_bucket: get("HOLTFS_OSS_BUCKET"),
+                oss_access_key_id: get("HOLTFS_OSS_ACCESS_KEY_ID"),
+                oss_access_key_secret: get("HOLTFS_OSS_ACCESS_KEY_SECRET"),
+                security_token: get("HOLTFS_OSS_SECURITY_TOKEN"),
+                managed_prefix: get("HOLTFS_OSS_MANAGED_PREFIX"),
+                addressing_style: get("HOLTFS_OSS_ADDRESSING_STYLE"),
+                presign_addressing_style: get("HOLTFS_OSS_PRESIGN_ADDRESSING_STYLE"),
+            },
         },
         limits: LimitArgs {
             files: FileLimitArgs {
@@ -435,6 +485,53 @@ fn environment_args(get: &impl Fn(&str) -> Option<String>) -> Result<ConfigArgs,
     })
 }
 
+/// OSS 后端覆盖键（拆出保持 apply_overrides 可读；同一宏形状）。
+fn apply_oss_overrides(
+    mut builder: ConfigBuilder<DefaultState>,
+    values: &OssArgs,
+) -> Result<ConfigBuilder<DefaultState>, FsError> {
+    macro_rules! apply {
+        ($key:literal, $value:expr) => {
+            if let Some(value) = $value {
+                builder = builder.set_override($key, value).map_err(|_| {
+                    invalid_configuration("failed to apply a configuration override")
+                })?;
+            }
+        };
+    }
+    apply!("storage.backend.endpoint", values.oss_endpoint.clone());
+    apply!(
+        "storage.backend.presign_endpoint",
+        values.oss_presign_endpoint.clone()
+    );
+    apply!("storage.backend.bucket", values.oss_bucket.clone());
+    apply!(
+        "storage.backend.access_key_id",
+        values.oss_access_key_id.clone()
+    );
+    apply!(
+        "storage.backend.access_key_secret",
+        values.oss_access_key_secret.clone()
+    );
+    apply!(
+        "storage.backend.security_token",
+        values.security_token.clone()
+    );
+    apply!(
+        "storage.backend.managed_prefix",
+        values.managed_prefix.clone()
+    );
+    apply!(
+        "storage.backend.addressing_style",
+        values.addressing_style.clone()
+    );
+    apply!(
+        "storage.backend.presign_addressing_style",
+        values.presign_addressing_style.clone()
+    );
+    Ok(builder)
+}
+
 fn parse_environment<T>(
     get: &impl Fn(&str) -> Option<String>,
     name: &'static str,
@@ -461,7 +558,7 @@ fn parse_storage_kind(value: Option<String>) -> Result<Option<StorageKindArg>, F
             StorageKindArg::from_str(&value, true).map_err(|_| {
                 FsError::new(
                     ErrorCode::InvalidInput,
-                    "HOLTFS_STORAGE_KIND must be memory, local-fs, or s3",
+                    "HOLTFS_STORAGE_KIND must be memory, local-fs, s3, or oss",
                 )
                 .with_constraint("HOLTFS_STORAGE_KIND")
             })
@@ -688,6 +785,110 @@ file_graph:
                 error.message
             );
         }
+    }
+
+    /// kind: oss 的 YAML 端到端解码（storage.backend 标签枚举 + 全字段 + 缺省回落）。
+    #[test]
+    fn oss_yaml_config_decodes_end_to_end() {
+        let mut file = tempfile::NamedTempFile::new().expect("temporary OSS YAML config");
+        write!(
+            file,
+            r"db:
+  url: sqlite://oss.db
+  schema: holtfs
+storage:
+  backend:
+    kind: oss
+    endpoint: https://oss-cn-example.aliyuncs.com
+    presign_endpoint: https://public.example.com
+    bucket: fixture-bucket
+    access_key_id: akid
+    access_key_secret: secret
+    security_token: sts-token
+    managed_prefix: tenant-a
+    addressing_style: path
+    presign_addressing_style: cname
+inline_threshold: 4096
+"
+        )
+        .expect("write OSS YAML config");
+        file.flush().expect("flush OSS YAML config");
+        // 未经脱敏包装直接解码，定位真实错误（生产路径的包装在 config::load）。
+        let resolved = Config::builder()
+            .set_default("db.schema", "holtfs")
+            .and_then(|value| value.set_default("db.pool_size", 10_u32))
+            .and_then(|value| value.set_default("storage.backend.kind", "memory"))
+            .and_then(|value| value.set_default("storage.backend.path_style", true))
+            .and_then(|value| value.set_default("storage.backend.prefix", ""))
+            .and_then(|value| value.set_default("inline_threshold", 64_u64 * 1024))
+            .and_then(|value| value.set_default("limits.max_file_size", 256_u64 * 1024 * 1024))
+            .and_then(|value| value.set_default("limits.max_nodes_per_workspace", 1_000_000_u64))
+            .and_then(|value| value.set_default("limits.grep_timeout", 30_u64))
+            .and_then(|value| value.set_default("limits.max_find_results", 10_000_u64))
+            .and_then(|value| value.set_default("limits.max_grep_results", 10_000_u64))
+            .and_then(|value| value.set_default("limits.max_output_bytes", 16_u64 * 1024 * 1024))
+            .and_then(|value| value.set_default("limits.max_source_bytes", 64_u64 * 1024))
+            .and_then(|value| value.set_default("limits.max_pipe_stages", 16_u64))
+            .and_then(|value| value.set_default("limits.max_command_count", 64_u64))
+            .and_then(|value| value.set_default("limits.operation_timeout", 30_u64))
+            .and_then(|value| value.set_default("limits.staging_ttl", 3_600_u64))
+            .and_then(|value| value.set_default("limits.upload_ttl", 900_u64))
+            .and_then(|value| value.set_default("limits.orphan_grace", 3_600_u64))
+            .and_then(|value| value.set_default("limits.gc_batch_size", 256_u64))
+            .expect("defaults")
+            .add_source(
+                File::from(file.path().to_path_buf())
+                    .format(FileFormat::Yaml)
+                    .required(true),
+            )
+            .build()
+            .expect("build")
+            .try_deserialize::<holtfs::FsConfig>()
+            .expect("oss YAML must deserialize");
+        let holtfs::StorageBackend::Oss(oss) = &resolved.storage.backend else {
+            panic!("kind oss did not select the Oss backend");
+        };
+        assert_eq!(oss.endpoint, "https://oss-cn-example.aliyuncs.com");
+        assert_eq!(
+            oss.presign_endpoint_or_default(),
+            "https://public.example.com"
+        );
+        assert_eq!(oss.bucket, "fixture-bucket");
+        assert_eq!(oss.access_key_id, "akid");
+        assert_eq!(oss.access_key_secret, "secret");
+        assert_eq!(oss.security_token.as_deref(), Some("sts-token"));
+        assert_eq!(oss.managed_prefix, "tenant-a");
+        assert_eq!(oss.addressing_style, holtfs::OssAddressingStyle::Path);
+        assert_eq!(
+            oss.presign_addressing_style_or_default(),
+            holtfs::OssAddressingStyle::Cname
+        );
+        // 走生产加载路径（含 flag/env 覆盖）。
+        let loaded = load_with_environment(
+            &ConfigArgs {
+                config: Some(file.path().to_path_buf()),
+                ..ConfigArgs::default()
+            },
+            |_| None,
+        )
+        .expect("config::load must accept the oss YAML");
+        let holtfs::StorageBackend::Oss(oss) = &loaded.storage.backend else {
+            panic!("kind oss did not select the Oss backend via config::load");
+        };
+        assert_eq!(oss.managed_prefix, "tenant-a");
+
+        // 与二进制同路径的 `sqlite::memory:` URL + config::load（此前在二进制复现失败）。
+        let loaded = load_with_environment(
+            &ConfigArgs {
+                config: Some(file.path().to_path_buf()),
+                ..ConfigArgs::default()
+            },
+            |name| std::env::var(name).ok(),
+        )
+        .expect("config::load must accept the oss YAML with real environment lookup");
+        let holtfs::StorageBackend::Oss(_) = &loaded.storage.backend else {
+            panic!("kind oss did not select the Oss backend via config::load");
+        };
     }
 
     #[test]

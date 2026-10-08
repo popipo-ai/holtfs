@@ -48,6 +48,23 @@ type sdkContractFixture struct {
 	UndoRevertedCount int      `json:"undo_reverted_count"`
 	// CapabilitiesRevisionChain 是 open 期合成的档位期望（0022 D-impl-8：四端同 fixture 断言）。
 	CapabilitiesRevisionChain string `json:"capabilities_revision_chain"`
+	// OssConfig 是 OSS 配置变体（0023 D-impl-9：公开字段占位值，四端同 PR 解码）。
+	OssConfig sdkFixtureOssConfig `json:"oss_config"`
+	// OssFfiProjection 是 oss_config 期望的 FFI 传输投影（四端编码结果逐键相等）。
+	OssFfiProjection map[string]string `json:"oss_ffi_projection"`
+}
+
+// sdkFixtureOssConfig 是 fixture 的 OSS 配置块（DTO 公开字段；secret 也是占位值）。
+type sdkFixtureOssConfig struct {
+	Endpoint               string `json:"endpoint"`
+	PresignEndpoint        string `json:"presign_endpoint"`
+	Bucket                 string `json:"bucket"`
+	AccessKeyID            string `json:"access_key_id"`
+	AccessKeySecret        string `json:"access_key_secret"`
+	SecurityToken          string `json:"security_token"`
+	ManagedPrefix          string `json:"managed_prefix"`
+	AddressingStyle        string `json:"addressing_style"`
+	PresignAddressingStyle string `json:"presign_addressing_style"`
 }
 
 func TestVerticalFacade(t *testing.T) {
@@ -464,4 +481,100 @@ func loadSDKContractFixture(t *testing.T) sdkContractFixture {
 		t.Fatalf("SDK contract fixture version = %d, want 1", fixture.Version)
 	}
 	return fixture
+}
+
+// 0023 D-impl-9：oss 配置变体的 Go 编码（StorageConfig → bindings.FfiConfig）必须
+// 落在 fixture 期望的逐键 FFI 投影上。
+func TestOssConfigEncodingMatchesSharedFixture(t *testing.T) {
+	fixture := loadSDKContractFixture(t)
+	projection := fixture.OssFfiProjection
+	if projection["storageKind"] != "oss" {
+		t.Fatalf("fixture projection storageKind = %q, want oss", projection["storageKind"])
+	}
+	oss := fixture.OssConfig
+	config := Config{
+		Database: DatabaseConfig{URL: "sqlite::memory:"},
+		Storage: StorageConfig{
+			Kind: StorageOss,
+			Oss: &OssConfig{
+				Endpoint:               oss.Endpoint,
+				PresignEndpoint:        oss.PresignEndpoint,
+				Bucket:                 oss.Bucket,
+				AccessKeyID:            oss.AccessKeyID,
+				AccessKeySecret:        oss.AccessKeySecret,
+				SecurityToken:          oss.SecurityToken,
+				ManagedPrefix:          oss.ManagedPrefix,
+				AddressingStyle:        oss.AddressingStyle,
+				PresignAddressingStyle: oss.PresignAddressingStyle,
+			},
+		},
+	}
+	ffiConfig, err := config.bindingConfig()
+	if err != nil {
+		t.Fatalf("bindingConfig: %v", err)
+	}
+	assertPointerEqual := func(name string, got *string, want string) {
+		t.Helper()
+		if got == nil || *got != want {
+			t.Fatalf("%s = %v, want %q", name, got, want)
+		}
+	}
+	assertEqual := func(name, got, want string) {
+		t.Helper()
+		if got != want {
+			t.Fatalf("%s = %q, want %q", name, got, want)
+		}
+	}
+	assertEqual("StorageKind", ffiConfig.StorageKind, projection["storageKind"])
+	assertPointerEqual("OssEndpoint", ffiConfig.OssEndpoint, projection["ossEndpoint"])
+	assertPointerEqual("OssPresignEndpoint", ffiConfig.OssPresignEndpoint, projection["ossPresignEndpoint"])
+	assertPointerEqual("OssBucket", ffiConfig.OssBucket, projection["ossBucket"])
+	assertPointerEqual("OssAccessKeyId", ffiConfig.OssAccessKeyId, projection["ossAccessKeyId"])
+	assertPointerEqual("OssAccessKeySecret", ffiConfig.OssAccessKeySecret, projection["ossAccessKeySecret"])
+	assertPointerEqual("OssSecurityToken", ffiConfig.OssSecurityToken, projection["ossSecurityToken"])
+	assertEqual("OssManagedPrefix", ffiConfig.OssManagedPrefix, projection["ossManagedPrefix"])
+	assertEqual("OssAddressingStyle", ffiConfig.OssAddressingStyle, projection["ossAddressingStyle"])
+	assertPointerEqual("OssPresignAddressingStyle", ffiConfig.OssPresignAddressingStyle, projection["ossPresignAddressingStyle"])
+}
+
+// P2 评审：省略 ManagedPrefix/AddressingStyle 时 Go 编码必须与显式默认逐键一致
+// （零值不得直传 FFI——managed_prefix 空串会静默偏离文档默认 holtfs）。
+func TestOssConfigDefaultFieldsFallBackToDocumentedDefaults(t *testing.T) {
+	oss := OssConfig{
+		Endpoint:        "https://oss-cn-fixture.aliyuncs.com",
+		Bucket:          "fixture-bucket",
+		AccessKeyID:     "fixture-access-key-id",
+		AccessKeySecret: "fixture-access-key-secret",
+	}
+	withDefaults := Config{
+		Database: DatabaseConfig{URL: "sqlite::memory:"},
+		Storage:  StorageConfig{Kind: StorageOss, Oss: &oss},
+	}
+	explicit := withDefaults
+	explicit.Storage.Oss.ManagedPrefix = defaultOssManagedPrefix
+	explicit.Storage.Oss.AddressingStyle = defaultOssAddressingStyle
+
+	omittedEncoded, err := withDefaults.bindingConfig()
+	if err != nil {
+		t.Fatalf("bindingConfig with omitted defaults: %v", err)
+	}
+	explicitEncoded, err := explicit.bindingConfig()
+	if err != nil {
+		t.Fatalf("bindingConfig with explicit defaults: %v", err)
+	}
+	if omittedEncoded.OssManagedPrefix != explicitEncoded.OssManagedPrefix ||
+		omittedEncoded.OssAddressingStyle != explicitEncoded.OssAddressingStyle {
+		t.Fatalf(
+			"omitted defaults encode differently: prefix %q vs %q, style %q vs %q",
+			omittedEncoded.OssManagedPrefix, explicitEncoded.OssManagedPrefix,
+			omittedEncoded.OssAddressingStyle, explicitEncoded.OssAddressingStyle,
+		)
+	}
+	if omittedEncoded.OssManagedPrefix != defaultOssManagedPrefix ||
+		omittedEncoded.OssAddressingStyle != defaultOssAddressingStyle {
+		t.Fatalf(
+			"defaults did not fall back: prefix %q, style %q",
+			omittedEncoded.OssManagedPrefix, omittedEncoded.OssAddressingStyle,
+		)
+	}
 }

@@ -1,7 +1,15 @@
 """HoltFS async Python SDK."""
 
 from .client import Client, StagingSession
-from .config import Config, DatabaseConfig, Limits, LocalStorage, MemoryStorage, S3Storage
+from .config import (
+    Config,
+    DatabaseConfig,
+    Limits,
+    LocalStorage,
+    MemoryStorage,
+    OssStorage,
+    S3Storage,
+)
 from .errors import ClientClosedError, HoltFsError
 from .types import (
     DeclareAdopt,
@@ -26,6 +34,7 @@ __all__ = [
     "Limits",
     "LocalStorage",
     "MemoryStorage",
+    "OssStorage",
     "S3Storage",
     "ShellResult",
     "StagingSession",

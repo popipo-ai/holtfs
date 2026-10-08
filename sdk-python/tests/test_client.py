@@ -19,6 +19,7 @@ from holtfs import (
     Limits,
     LocalStorage,
     MemoryStorage,
+    OssStorage,
     UndoOptions,
     UploadOptions,
     VerifyAdopt,
@@ -55,12 +56,42 @@ class ContractFixture(TypedDict):
     undo_replacement_bytes: list[int]
     undo_reverted_count: int
     capabilities_revision_chain: str
+    oss_config: dict[str, str]
+    oss_ffi_projection: dict[str, str]
 
 
 CONTRACT_FIXTURE = cast(
     ContractFixture,
     json.loads(Path(__file__).parents[2].joinpath("sdk-contract/fixture-v1.json").read_text()),
 )
+
+
+class OssConfigParityTests(unittest.TestCase):
+    def test_oss_config_encodes_to_the_shared_ffi_projection(self) -> None:
+        """0023 D-impl-9：oss 配置变体的 Python 编码与 fixture 的 FFI 投影逐键一致。"""
+        from holtfs.config import encode_config
+
+        oss = CONTRACT_FIXTURE["oss_config"]
+        projection = CONTRACT_FIXTURE["oss_ffi_projection"]
+        payload, _ = encode_config(
+            Config(
+                database=DatabaseConfig(url="sqlite::memory:"),
+                storage=OssStorage(
+                    endpoint=oss["endpoint"],
+                    presign_endpoint=oss["presign_endpoint"],
+                    bucket=oss["bucket"],
+                    access_key_id=oss["access_key_id"],
+                    access_key_secret=oss["access_key_secret"],
+                    security_token=oss["security_token"],
+                    managed_prefix=oss["managed_prefix"],
+                    addressing_style=oss["addressing_style"],
+                    presign_addressing_style=oss["presign_addressing_style"],
+                ),
+            )
+        )
+        encoded = json.loads(payload)
+        observed = {key: encoded[key] for key in projection}
+        self.assertEqual(observed, projection)
 
 
 class ClientTests(unittest.IsolatedAsyncioTestCase):

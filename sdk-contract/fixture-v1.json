@@ -26,5 +26,28 @@
   "undo_content_bytes": [115, 101, 115, 115, 105, 111, 110],
   "undo_replacement_bytes": [118, 50],
   "undo_reverted_count": 2,
-  "capabilities_revision_chain": "full"
+  "capabilities_revision_chain": "full",
+  "oss_config": {
+    "endpoint": "https://oss-cn-fixture.aliyuncs.com",
+    "presign_endpoint": "https://public-fixture.example.com",
+    "bucket": "fixture-bucket",
+    "access_key_id": "fixture-access-key-id",
+    "access_key_secret": "fixture-access-key-secret",
+    "security_token": "fixture-security-token",
+    "managed_prefix": "fixture-prefix",
+    "addressing_style": "path",
+    "presign_addressing_style": "cname"
+  },
+  "oss_ffi_projection": {
+    "storageKind": "oss",
+    "ossEndpoint": "https://oss-cn-fixture.aliyuncs.com",
+    "ossPresignEndpoint": "https://public-fixture.example.com",
+    "ossBucket": "fixture-bucket",
+    "ossAccessKeyId": "fixture-access-key-id",
+    "ossAccessKeySecret": "fixture-access-key-secret",
+    "ossSecurityToken": "fixture-security-token",
+    "ossManagedPrefix": "fixture-prefix",
+    "ossAddressingStyle": "path",
+    "ossPresignAddressingStyle": "cname"
+  }
 }

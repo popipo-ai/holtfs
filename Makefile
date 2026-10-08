@@ -9,10 +9,13 @@ SDK_GO_BINDGEN_RELEASE := tools-uniffi-bindgen-go-0b7fb4c
 SDK_GO_BINDGEN_SHA256 := ad8fea85e22b40f830fde6cb29c502ff76092d6e6af5181b69bc719a8339e8bb
 SDK_CARGO_ZIGBUILD_ROOT := $(CURDIR)/target/sdk-tools/cargo-zigbuild/$(CARGO_ZIGBUILD_VERSION)
 SDK_CARGO_ZIGBUILD := $(SDK_CARGO_ZIGBUILD_ROOT)/bin/cargo-zigbuild
-SDK_GO_LIBRARY := $(CURDIR)/target/debug/libholtfs_sdk_ffi.a
+# ?=：跨容器生成时随 CARGO_TARGET_DIR 覆盖（否则拷进的是宿主机平台的归档）。
+SDK_GO_LIBRARY ?= $(CURDIR)/target/debug/libholtfs_sdk_ffi.a
 SDK_GO_RELEASE_LIBRARY := $(CURDIR)/target/release/libholtfs_sdk_ffi.a
 SDK_GO_NATIVE_GLIBC := $(CURDIR)/sdk-golang/internal/native/linux_amd64_glibc/libholtfs_sdk_ffi.a
 SDK_GO_BINDING_OUT ?= sdk-golang/internal
+# sdk-ffi 的 cdylib 路径（bindgen 的输入）；跨容器生成时按 CARGO_TARGET_DIR 覆盖。
+SDK_GO_FFI_SHARED ?= target/debug/libholtfs_sdk_ffi.so
 SDK_PACKAGE_OUT := $(CURDIR)/target/sdk-packages
 SDK_CLI_RELEASE := $(CURDIR)/target/release/holtfs
 SDK_VERSION := 0.2.0
@@ -290,7 +293,7 @@ $(SDK_GO_BINDGEN):
 sdk-go-generate: $(SDK_GO_BINDGEN)
 	@cargo build -p holtfs-sdk-ffi --locked
 	@mkdir -p "$(SDK_GO_BINDING_OUT)"
-	@"$(SDK_GO_BINDGEN)" target/debug/libholtfs_sdk_ffi.so \
+	@"$(SDK_GO_BINDGEN)" "$(SDK_GO_FFI_SHARED)" \
 		--crate holtfs_sdk_ffi \
 		--config crates/sdk-ffi/uniffi.toml \
 		--out-dir "$(SDK_GO_BINDING_OUT)"
@@ -324,7 +327,11 @@ sdk-check-generated: sdk-go-check-generated
 sdk-go-native-dev:
 	@cargo build -p holtfs-sdk-ffi --locked
 	@mkdir -p "$(@D)" "$(dir $(SDK_GO_NATIVE_GLIBC))"
-	@cp "$(SDK_GO_LIBRARY)" "$(SDK_GO_NATIVE_GLIBC)"
+	@# virtiofs 挂载 + 大归档（600MB+）下裸 cp 实测会截断（链接报 archive has no
+	@# index）——dd 写并 cmp 校验，宁可慢不可坏。
+	@rm -f "$(SDK_GO_NATIVE_GLIBC)"
+	@dd if="$(SDK_GO_LIBRARY)" of="$(SDK_GO_NATIVE_GLIBC)" bs=4M status=none
+	@cmp "$(SDK_GO_LIBRARY)" "$(SDK_GO_NATIVE_GLIBC)"
 
 test-sdk-go: sdk-go-generate sdk-go-native-dev
 	@cd sdk-golang && go vet ./...

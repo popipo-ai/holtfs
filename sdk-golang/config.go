@@ -11,17 +11,21 @@ import (
 )
 
 const (
-	defaultSchema          = "holtfs"
-	defaultDatabasePool    = uint32(10)
-	defaultInlineThreshold = uint64(64 * 1024)
-	defaultMaxFileSize     = uint64(256 * 1024 * 1024)
-	defaultMaxNodes        = uint64(1_000_000)
-	defaultSearchResults   = uint64(10_000)
-	defaultMaxOutputBytes  = uint64(16 * 1024 * 1024)
-	defaultMaxSourceBytes  = uint64(64 * 1024)
-	defaultMaxPipeStages   = uint64(16)
-	defaultMaxCommands     = uint64(64)
-	defaultGCBatchSize     = uint64(256)
+	defaultSchema = "holtfs"
+	// OSS 文档默认（core OssConfig 的 TypedBuilder/serde default 同值）：
+	// 用户省略时 Go 侧回落，不把零值 "" 直传 FFI（P2 评审）。
+	defaultOssManagedPrefix   = "holtfs"
+	defaultOssAddressingStyle = "virtual"
+	defaultDatabasePool       = uint32(10)
+	defaultInlineThreshold    = uint64(64 * 1024)
+	defaultMaxFileSize        = uint64(256 * 1024 * 1024)
+	defaultMaxNodes           = uint64(1_000_000)
+	defaultSearchResults      = uint64(10_000)
+	defaultMaxOutputBytes     = uint64(16 * 1024 * 1024)
+	defaultMaxSourceBytes     = uint64(64 * 1024)
+	defaultMaxPipeStages      = uint64(16)
+	defaultMaxCommands        = uint64(64)
+	defaultGCBatchSize        = uint64(256)
 )
 
 const (
@@ -41,6 +45,8 @@ const (
 	StorageLocal StorageKind = "local"
 	// StorageS3 stores external bytes in an S3-compatible bucket.
 	StorageS3 StorageKind = "s3"
+	// StorageOss stores external bytes in a native OSS bucket (OpenDAL services-oss).
+	StorageOss StorageKind = "oss"
 )
 
 // DatabaseConfig configures the SDK-owned database pool.
@@ -89,11 +95,44 @@ func (config S3Config) GoString() string {
 	return config.String()
 }
 
+// OssConfig configures the native OSS storage adapter (0015 §2.3).
+// PresignEndpoint and PresignAddressingStyle fall back to Endpoint and
+// AddressingStyle respectively when empty.
+type OssConfig struct {
+	Endpoint               string
+	PresignEndpoint        string
+	Bucket                 string
+	AccessKeyID            string
+	AccessKeySecret        string
+	SecurityToken          string
+	ManagedPrefix          string
+	AddressingStyle        string
+	PresignAddressingStyle string
+}
+
+func (config OssConfig) String() string {
+	return fmt.Sprintf(
+		"OssConfig{Endpoint:%q, PresignEndpoint:%q, Bucket:%q, AccessKeyID:<redacted>, AccessKeySecret:<redacted>, SecurityToken:<redacted>, ManagedPrefix:%q, AddressingStyle:%q, PresignAddressingStyle:%q}",
+		config.Endpoint,
+		config.PresignEndpoint,
+		config.Bucket,
+		config.ManagedPrefix,
+		config.AddressingStyle,
+		config.PresignAddressingStyle,
+	)
+}
+
+// GoString prevents %#v diagnostics from exposing storage credentials.
+func (config OssConfig) GoString() string {
+	return config.String()
+}
+
 // StorageConfig selects and configures one storage backend.
 type StorageConfig struct {
 	Kind      StorageKind
 	LocalRoot string
 	S3        *S3Config
+	Oss       *OssConfig
 }
 
 // Limits configures bounded filesystem, search, shell, and lifecycle work.
@@ -235,8 +274,50 @@ func (config Config) bindingConfig() (bindings.FfiConfig, error) {
 		ffiConfig.S3SecretAccessKey = stringPointer(s3.SecretAccessKey)
 		ffiConfig.S3PathStyle = s3.PathStyle
 		ffiConfig.S3Prefix = s3.Prefix
+	case StorageOss:
+		if config.Storage.Oss == nil {
+			return bindings.FfiConfig{}, configError("OSS configuration is required", "oss")
+		}
+		oss := config.Storage.Oss
+		required := []struct {
+			constraint string
+			value      string
+		}{
+			{constraint: "oss_endpoint", value: oss.Endpoint},
+			{constraint: "oss_bucket", value: oss.Bucket},
+			{constraint: "oss_access_key_id", value: oss.AccessKeyID},
+			{constraint: "oss_access_key_secret", value: oss.AccessKeySecret},
+		}
+		for _, field := range required {
+			if field.value == "" {
+				return bindings.FfiConfig{}, configError("required OSS configuration is empty", field.constraint)
+			}
+		}
+		ffiConfig.OssEndpoint = stringPointer(oss.Endpoint)
+		ffiConfig.OssBucket = stringPointer(oss.Bucket)
+		ffiConfig.OssAccessKeyId = stringPointer(oss.AccessKeyID)
+		ffiConfig.OssAccessKeySecret = stringPointer(oss.AccessKeySecret)
+		managedPrefix := oss.ManagedPrefix
+		if managedPrefix == "" {
+			managedPrefix = defaultOssManagedPrefix
+		}
+		addressingStyle := oss.AddressingStyle
+		if addressingStyle == "" {
+			addressingStyle = defaultOssAddressingStyle
+		}
+		ffiConfig.OssManagedPrefix = managedPrefix
+		ffiConfig.OssAddressingStyle = addressingStyle
+		if oss.PresignEndpoint != "" {
+			ffiConfig.OssPresignEndpoint = stringPointer(oss.PresignEndpoint)
+		}
+		if oss.SecurityToken != "" {
+			ffiConfig.OssSecurityToken = stringPointer(oss.SecurityToken)
+		}
+		if oss.PresignAddressingStyle != "" {
+			ffiConfig.OssPresignAddressingStyle = stringPointer(oss.PresignAddressingStyle)
+		}
 	default:
-		return bindings.FfiConfig{}, configError("storage kind must be memory, local, or s3", "storage_kind")
+		return bindings.FfiConfig{}, configError("storage kind must be memory, local, s3, or oss", "storage_kind")
 	}
 	return ffiConfig, nil
 }

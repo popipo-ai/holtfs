@@ -4,8 +4,8 @@ use std::{num::NonZeroUsize, time::Duration};
 
 use bytes::Bytes;
 use holtfs::{
-    Actor, AdoptMode, DbConfig, ErrorCode, FsConfig, GcOptions, Shell, StorageBackend,
-    StorageConfig, UndoOpts, WorkspacePath, WriteOpts, open_with_migration,
+    Actor, AdoptMode, DbConfig, ErrorCode, FsConfig, GcOptions, OssAddressingStyle, Shell,
+    StorageBackend, StorageConfig, UndoOpts, WorkspacePath, WriteOpts, open_with_migration,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -42,6 +42,25 @@ struct ContractFixture {
     undo_reverted_count: usize,
     /// open 期合成的 capabilities 期望档位（D-impl-8：四端同 fixture 断言）。
     capabilities_revision_chain: String,
+    /// OSS 配置变体（0023 D-impl-9：公开字段占位值，四端同 PR 解码）。
+    oss_config: FixtureOssConfig,
+    /// `oss_config` 期望的 FFI 传输投影（camelCase 键；四端各自编码结果必须逐键相等）。
+    oss_ffi_projection: std::collections::BTreeMap<String, String>,
+}
+
+/// fixture 的 OSS 配置块（DTO 公开字段；secret 也是占位值）。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureOssConfig {
+    endpoint: String,
+    presign_endpoint: String,
+    bucket: String,
+    access_key_id: String,
+    access_key_secret: String,
+    security_token: String,
+    managed_prefix: String,
+    addressing_style: String,
+    presign_addressing_style: String,
 }
 
 fn fixture() -> ContractFixture {
@@ -351,4 +370,61 @@ async fn write_object_fixture(root: &std::path::Path, key: &str, content: &[u8])
     tokio::fs::write(object_path, content)
         .await
         .expect("write fixture object");
+}
+
+/// 0023 D-impl-9：fixture 的 oss 配置块经 Rust 配置面解码（`kind: "oss"` 标签
+/// 枚举 + `OssConfig` 字段 + `build_storage` 装配）与 fixture 期望的 FFI 投影一致。
+#[test]
+fn oss_config_decodes_from_the_shared_fixture() {
+    let fixture = fixture();
+    let expected = &fixture.oss_ffi_projection;
+    let oss = &fixture.oss_config;
+    assert_eq!(expected["storageKind"], "oss");
+    // serde 标签形状：`kind: "oss"` + snake_case 字段（与 YAML 配置同一 schema）。
+    let backend: StorageBackend = serde_json::from_value(serde_json::json!({
+        "kind": expected["storageKind"],
+        "endpoint": oss.endpoint,
+        "presign_endpoint": oss.presign_endpoint,
+        "bucket": oss.bucket,
+        "access_key_id": oss.access_key_id,
+        "access_key_secret": oss.access_key_secret,
+        "security_token": oss.security_token,
+        "managed_prefix": oss.managed_prefix,
+        "addressing_style": oss.addressing_style,
+        "presign_addressing_style": oss.presign_addressing_style,
+    }))
+    .expect("oss backend decodes from the tagged serde shape");
+    let StorageBackend::Oss(backend) = &backend else {
+        panic!("kind oss did not select the Oss backend");
+    };
+    assert_eq!(backend.endpoint, expected["ossEndpoint"]);
+    assert_eq!(
+        backend.presign_endpoint_or_default(),
+        expected["ossPresignEndpoint"]
+    );
+    assert_eq!(backend.bucket, expected["ossBucket"]);
+    assert_eq!(backend.access_key_id, expected["ossAccessKeyId"]);
+    assert_eq!(backend.access_key_secret, expected["ossAccessKeySecret"]);
+    assert_eq!(
+        backend.security_token.as_deref(),
+        Some(expected["ossSecurityToken"].as_str())
+    );
+    assert_eq!(backend.managed_prefix, expected["ossManagedPrefix"]);
+    assert_eq!(backend.addressing_style, OssAddressingStyle::Path);
+    assert_eq!(
+        backend.presign_addressing_style_or_default(),
+        OssAddressingStyle::Cname
+    );
+    // 装配面：构造不联网，`capabilities()` 为全能力（真实探测属 Phase 4）。
+    let config = FsConfig::builder()
+        .db(DbConfig::builder().url("sqlite::memory:").build())
+        .storage(
+            StorageConfig::builder()
+                .backend(StorageBackend::Oss(backend.clone()))
+                .build(),
+        )
+        .build();
+    config.validate().expect("oss FsConfig validates");
+    let storage = holtfs::build_storage(&config.storage).expect("build oss adapter");
+    assert!(storage.capabilities().presign_get && storage.capabilities().presign_put);
 }

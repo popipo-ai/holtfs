@@ -165,8 +165,10 @@ pub struct StorageConfig {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum StorageBackend {
-    /// S3 兼容（AWS/R2/MinIO/OSS/Supabase Storage）。
+    /// S3 兼容（AWS/R2/MinIO/Supabase Storage；OSS 请用 `Oss` 变体，0015 §2.5）。
     S3(S3Config),
+    /// 原生 OSS（OpenDAL `services-oss`，0015 §2.3）。
+    Oss(OssConfig),
     /// 宿主本地文件系统（开发用；presign 返回结构化 unsupported）。
     LocalFs {
         /// 根目录。
@@ -242,6 +244,25 @@ impl OssAddressingStyle {
     }
 }
 
+impl std::str::FromStr for OssAddressingStyle {
+    type Err = FsError;
+
+    /// 边界校验（reject, don't sanitize）：非法值即 `invalid_input`，调用方补 constraint。
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "virtual" => Ok(Self::Virtual),
+            "path" => Ok(Self::Path),
+            "cname" => Ok(Self::Cname),
+            other => Err(FsError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "invalid oss addressing style: {other:?} (expected virtual, path, or cname)"
+                ),
+            )),
+        }
+    }
+}
+
 /// OSS 配置（原生 OpenDAL `services-oss`；0015 §2.3，与 `S3Config` 同形）。
 #[derive(Clone, Serialize, Deserialize, TypedBuilder)]
 #[non_exhaustive]
@@ -293,6 +314,8 @@ impl OssConfig {
 
 impl std::fmt::Debug for OssConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 口径（S3Config 既有政策）：access_key_id 视为非秘密标识符明文展示；
+        // access_key_secret 与 security_token 恒脱敏。
         f.debug_struct("OssConfig")
             .field("endpoint", &self.endpoint)
             .field("presign_endpoint", &self.presign_endpoint)

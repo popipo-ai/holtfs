@@ -2318,6 +2318,24 @@ type FfiConfig struct {
 	S3PathStyle bool
 	// Prefix applied to managed object keys.
 	S3Prefix string
+	// OSS endpoint for server-side requests (required when `storage_kind` is `oss`).
+	OssEndpoint *string
+	// OSS endpoint used to mint presigned URLs; falls back to `oss_endpoint`.
+	OssPresignEndpoint *string
+	// OSS bucket (required when `storage_kind` is `oss`).
+	OssBucket *string
+	// OSS access key id (required when `storage_kind` is `oss`).
+	OssAccessKeyId *string
+	// OSS access key secret (required when `storage_kind` is `oss`; Debug 脱敏).
+	OssAccessKeySecret *string
+	// Optional STS security token (Debug 脱敏).
+	OssSecurityToken *string
+	// Physical prefix for managed objects (default `holtfs`).
+	OssManagedPrefix string
+	// Addressing style: `virtual` (default), `path`, or `cname`.
+	OssAddressingStyle string
+	// Presign addressing style; falls back to `oss_addressing_style`.
+	OssPresignAddressingStyle *string
 	// Inline content threshold in bytes.
 	InlineThreshold uint64
 	// Maximum whole-file size.
@@ -2366,6 +2384,15 @@ func (r *FfiConfig) Destroy() {
 	FfiDestroyerOptionalString{}.Destroy(r.S3SecretAccessKey)
 	FfiDestroyerBool{}.Destroy(r.S3PathStyle)
 	FfiDestroyerString{}.Destroy(r.S3Prefix)
+	FfiDestroyerOptionalString{}.Destroy(r.OssEndpoint)
+	FfiDestroyerOptionalString{}.Destroy(r.OssPresignEndpoint)
+	FfiDestroyerOptionalString{}.Destroy(r.OssBucket)
+	FfiDestroyerOptionalString{}.Destroy(r.OssAccessKeyId)
+	FfiDestroyerOptionalString{}.Destroy(r.OssAccessKeySecret)
+	FfiDestroyerOptionalString{}.Destroy(r.OssSecurityToken)
+	FfiDestroyerString{}.Destroy(r.OssManagedPrefix)
+	FfiDestroyerString{}.Destroy(r.OssAddressingStyle)
+	FfiDestroyerOptionalString{}.Destroy(r.OssPresignAddressingStyle)
 	FfiDestroyerUint64{}.Destroy(r.InlineThreshold)
 	FfiDestroyerUint64{}.Destroy(r.MaxFileSize)
 	FfiDestroyerUint64{}.Destroy(r.MaxNodesPerWorkspace)
@@ -2407,6 +2434,15 @@ func (c FfiConverterFfiConfig) Read(reader io.Reader) FfiConfig {
 		FfiConverterOptionalStringINSTANCE.Read(reader),
 		FfiConverterBoolINSTANCE.Read(reader),
 		FfiConverterStringINSTANCE.Read(reader),
+		FfiConverterOptionalStringINSTANCE.Read(reader),
+		FfiConverterOptionalStringINSTANCE.Read(reader),
+		FfiConverterOptionalStringINSTANCE.Read(reader),
+		FfiConverterOptionalStringINSTANCE.Read(reader),
+		FfiConverterOptionalStringINSTANCE.Read(reader),
+		FfiConverterOptionalStringINSTANCE.Read(reader),
+		FfiConverterStringINSTANCE.Read(reader),
+		FfiConverterStringINSTANCE.Read(reader),
+		FfiConverterOptionalStringINSTANCE.Read(reader),
 		FfiConverterUint64INSTANCE.Read(reader),
 		FfiConverterUint64INSTANCE.Read(reader),
 		FfiConverterUint64INSTANCE.Read(reader),
@@ -2448,6 +2484,15 @@ func (c FfiConverterFfiConfig) Write(writer io.Writer, value FfiConfig) {
 	FfiConverterOptionalStringINSTANCE.Write(writer, value.S3SecretAccessKey)
 	FfiConverterBoolINSTANCE.Write(writer, value.S3PathStyle)
 	FfiConverterStringINSTANCE.Write(writer, value.S3Prefix)
+	FfiConverterOptionalStringINSTANCE.Write(writer, value.OssEndpoint)
+	FfiConverterOptionalStringINSTANCE.Write(writer, value.OssPresignEndpoint)
+	FfiConverterOptionalStringINSTANCE.Write(writer, value.OssBucket)
+	FfiConverterOptionalStringINSTANCE.Write(writer, value.OssAccessKeyId)
+	FfiConverterOptionalStringINSTANCE.Write(writer, value.OssAccessKeySecret)
+	FfiConverterOptionalStringINSTANCE.Write(writer, value.OssSecurityToken)
+	FfiConverterStringINSTANCE.Write(writer, value.OssManagedPrefix)
+	FfiConverterStringINSTANCE.Write(writer, value.OssAddressingStyle)
+	FfiConverterOptionalStringINSTANCE.Write(writer, value.OssPresignAddressingStyle)
 	FfiConverterUint64INSTANCE.Write(writer, value.InlineThreshold)
 	FfiConverterUint64INSTANCE.Write(writer, value.MaxFileSize)
 	FfiConverterUint64INSTANCE.Write(writer, value.MaxNodesPerWorkspace)
