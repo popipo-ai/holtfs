@@ -28,8 +28,8 @@ mod undo;
 
 pub use capabilities::{Capabilities, PresignSupport, RevisionChain};
 pub use config::{
-    DbConfig, FsConfig, Limits, RuntimeOptions, S3Config, StorageBackend, StorageConfig,
-    database_dialect, validate_schema_name,
+    DbConfig, FsConfig, Limits, OssAddressingStyle, OssConfig, RuntimeOptions, S3Config,
+    StorageBackend, StorageConfig, database_dialect, validate_schema_name,
 };
 pub use contract::{
     Bindability, CURRENT_ONLY_LAYOUT_CONTRACT_VERSION, ColumnUse, LAYOUT_CONTRACT_VERSION,

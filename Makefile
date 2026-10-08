@@ -201,11 +201,14 @@ deny:
 # - db/src/{sqlite,postgres}/row.rs：仅插值 uuid/chrono/serde 转换错误（类型描述串，无秘密）
 # - db/src/{sqlite,postgres}/adapter.rs、db/src/shared/fingerprint.rs：仅插值 serde_json/TryFrom 转换错误
 # - storage/src/local_fs.rs：仅插值 tokio::fs 的 std::io::Error（纯 OS 错误串，tokio 不附带路径）
+# - storage/src/oss.rs：OpenDAL 错误归类映射器本体（opendal::Error 的 Display 可能携带
+#   endpoint/bucket/签名 query，只允许在本文件内转述为固定分类短语）
 # - cli/src/doctor.rs：只命名 sqlx::Error 用于构造 Decode 包装，从不插值驱动原文
 # - core/src/types/objects.rs：仅插值 serde_json 转换错误（upload result 解码；同 row.rs 先例）
 REDACTION_LINT_ALLOW := \
 	crates/db/src/error.rs \
 	crates/storage/src/s3.rs \
+	crates/storage/src/oss.rs \
 	crates/schema/src/lib.rs \
 	crates/db/src/sqlite/row.rs \
 	crates/db/src/postgres/row.rs \
@@ -217,10 +220,10 @@ REDACTION_LINT_ALLOW := \
 
 error-redaction-lint:
 	@# 驱动原始错误类型不得出现在归类映射器之外（防止新代码路径直接持有/转述驱动报错）
-	@bad=$$(grep -rlnE 'sqlx::Error|object_store::Error|reqwest::Error' \
+	@bad=$$(grep -rlnE 'sqlx::Error|object_store::Error|reqwest::Error|opendal::Error' \
 		crates/*/src --include='*.rs' \
 		| grep -vF -e crates/db/src/error.rs -e crates/storage/src/s3.rs \
-			-e crates/schema/src/lib.rs -e crates/cli/src/doctor.rs || true); \
+			-e crates/storage/src/oss.rs -e crates/schema/src/lib.rs -e crates/cli/src/doctor.rs || true); \
 	if [ -n "$$bad" ]; then \
 		echo 'raw driver error types outside mapper modules:' >&2; echo "$$bad" >&2; exit 1; \
 	fi

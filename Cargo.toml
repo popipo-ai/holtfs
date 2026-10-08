@@ -65,6 +65,9 @@ testcontainers-modules = { version = "0.15", features = ["minio", "postgres"] }
 
 # Object storage (P2)
 object_store = { version = "0.14.1", features = ["aws", "fs"] }
+# 0023 D-impl-6：OpenDAL 按语义负载依赖惯例 exact pin（签名与错误语义深入 adapter
+# 行为；升级 = 显式 bump + 契约矩阵 + 真实凭证 smoke）。
+opendal = { version = "=0.58.2", default-features = false, features = ["services-oss"] }
 
 # CLI (P2)
 clap = { version = "4.6.6", features = ["derive", "env"] }

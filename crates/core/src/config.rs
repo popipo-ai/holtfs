@@ -217,6 +217,99 @@ impl std::fmt::Debug for S3Config {
     }
 }
 
+/// OSS 寻址方式（0015 §2.3；OpenDAL `services-oss` 的 `addressing_style` 形参）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OssAddressingStyle {
+    /// virtual-hosted（默认，OSS 原生要求）。
+    #[default]
+    Virtual,
+    /// path-style。
+    Path,
+    /// CNAME 自定义域。
+    Cname,
+}
+
+impl OssAddressingStyle {
+    /// OpenDAL builder 接受的字符串值。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Virtual => "virtual",
+            Self::Path => "path",
+            Self::Cname => "cname",
+        }
+    }
+}
+
+/// OSS 配置（原生 OpenDAL `services-oss`；0015 §2.3，与 `S3Config` 同形）。
+#[derive(Clone, Serialize, Deserialize, TypedBuilder)]
+#[non_exhaustive]
+pub struct OssConfig {
+    /// 服务端请求 endpoint（宿主 BFF 在内网时给 internal endpoint）。
+    #[builder(setter(into))]
+    pub endpoint: String,
+    /// 生成 presign URL 的 endpoint（浏览器可达公网）；缺省回落 `endpoint`。
+    #[builder(default, setter(into, strip_option))]
+    pub presign_endpoint: Option<String>,
+    /// bucket 名。
+    #[builder(setter(into))]
+    pub bucket: String,
+    /// access key id。
+    #[builder(setter(into))]
+    pub access_key_id: String,
+    /// access key secret（Debug 输出脱敏）。
+    #[builder(setter(into))]
+    pub access_key_secret: String,
+    /// 可选 STS 临时 token（Debug 输出脱敏）。长驻进程推荐改用环境变量 / `role_arn` /
+    /// OIDC 由 OpenDAL 内建刷新——不要把即将过期的 token 固化进 client 生命周期。
+    #[builder(default, setter(into, strip_option))]
+    pub security_token: Option<String>,
+    /// managed 对象的物理前缀（默认 `holtfs`；borrowed 对象永不叠加）。
+    #[builder(default = "holtfs".to_string(), setter(into))]
+    pub managed_prefix: String,
+    /// 寻址方式（virtual 默认 / path / cname）。
+    #[builder(default)]
+    pub addressing_style: OssAddressingStyle,
+    /// presign 寻址方式（缺省回落 `addressing_style`）。
+    #[builder(default, setter(strip_option))]
+    pub presign_addressing_style: Option<OssAddressingStyle>,
+}
+
+impl OssConfig {
+    /// presign endpoint（缺省回落 `endpoint`）。
+    #[must_use]
+    pub fn presign_endpoint_or_default(&self) -> &str {
+        self.presign_endpoint.as_deref().unwrap_or(&self.endpoint)
+    }
+
+    /// presign 寻址方式（缺省回落 `addressing_style`）。
+    #[must_use]
+    pub fn presign_addressing_style_or_default(&self) -> OssAddressingStyle {
+        self.presign_addressing_style
+            .unwrap_or(self.addressing_style)
+    }
+}
+
+impl std::fmt::Debug for OssConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OssConfig")
+            .field("endpoint", &self.endpoint)
+            .field("presign_endpoint", &self.presign_endpoint)
+            .field("bucket", &self.bucket)
+            .field("access_key_id", &self.access_key_id)
+            .field("access_key_secret", &"<redacted>")
+            .field(
+                "security_token",
+                &self.security_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("managed_prefix", &self.managed_prefix)
+            .field("addressing_style", &self.addressing_style)
+            .field("presign_addressing_style", &self.presign_addressing_style)
+            .finish()
+    }
+}
+
 /// Centralized runtime limits.
 #[derive(Clone, Debug, Serialize, Deserialize, TypedBuilder)]
 #[non_exhaustive]

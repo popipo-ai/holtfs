@@ -19,10 +19,12 @@ use holtfs_core::{ErrorCode, FsError, ObjectLocator, is_reserved_object_key, val
 
 pub mod local_fs;
 pub mod memory;
+pub mod oss;
 pub mod s3;
 
 pub use local_fs::LocalFsAdapter;
 pub use memory::MemoryAdapter;
+pub use oss::OssAdapter;
 pub use s3::S3Adapter;
 
 /// §2.4 防线共享实现（三 adapter 入口各自调用）。enum 变体字段可被字面量构造绕过
