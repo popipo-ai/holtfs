@@ -58,6 +58,27 @@ ALTER DEFAULT PRIVILEGES FOR ROLE holtfs_migrator IN SCHEMA holtfs
   GRANT USAGE, SELECT ON SEQUENCES TO holtfs_runtime;
 ```
 
+### 原生 OSS（`kind: "oss"`）最小配置
+
+```yaml
+storage:
+  backend:
+    kind: oss
+    endpoint: https://oss-cn-<region>.aliyuncs.com   # 服务端请求（内网 endpoint 亦可）
+    # presign_endpoint: https://public.example.com  # 生成 presign URL 的公网 endpoint；缺省回落 endpoint
+    bucket: app-bucket
+    access_key_id: ${OSS_ACCESS_KEY_ID}
+    access_key_secret: ${OSS_ACCESS_KEY_SECRET}
+    # security_token: ${OSS_STS_TOKEN}              # 可选 STS；长驻进程推荐 role_arn/OIDC 刷新
+    # managed_prefix: holtfs                        # managed 对象物理前缀，默认 holtfs
+    # addressing_style: virtual                     # virtual(默认)/path/cname
+    # presign_addressing_style:                     # 缺省回落 addressing_style
+```
+
+对应的 RAM 授权形状（managed prefix 全动词、borrowed prefixes 只读默认无 DELETE）见下一节
+「OSS（`kind: "oss"`）的 RAM policy 模板」；CLI flag/env 为 `--oss-*` / `HOLTFS_OSS_*`
+九键（与 YAML 字段同名）。
+
 不要给 runtime role 其他业务 schema 的权限。S3-compatible 凭证同样应只允许配置的 bucket/prefix
 执行读、写、列举和删除；presign GET/PUT 仍受该身份权限约束。SQLite 场景用文件权限隔离数据库和
 local storage root。

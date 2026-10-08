@@ -11,11 +11,19 @@ All notable changes to this project will be documented in this file. See [conven
 - [**breaking**] `DbLayout` 两态化：`revision_chain` 档位（`full` 缺省 / `current_only` 单表 + 显式 `contract_version: 2`），full 的 fingerprint 字节不变
 - [**breaking**] 公开 DTO nullability：current_only 档位的 `Node.current_revision_id` / `NodeStat.current_revision_id` / `StagedOpResult.revision_id` 为 null；SDK 四端同步
 - [**breaking**] sdk-node ABI：`operation_id` u32→i64、`remove()` 返回 i64（D-004），TS `#allocateOperationId` 放宽至 `Number.MAX_SAFE_INTEGER` 内回绕
+- [**breaking**] `StorageAdapter` port 改收 typed `ObjectLocator`（`Managed{logical_key} | Borrowed{object_key}`，0015 D1）：`put/get/head/get_stream/copy/presign_get/presign_put/delete` 七方法签名；`list`/`list_stream` 保持逻辑前缀 `&str`；三既有 adapter、测试 double 与全部调用方同 PR 收敛，§2.4 防线（Borrowed 写类操作、`presign_put` 非 staging 拒绝）在四 adapter 入口各自复检
+- [**breaking**] `FfiConfig` 平铺新增 `oss_*` 九字段（`serde(default)` 兼容旧 payload；Go typed Record 绑定同 PR 再生成）
 
 ### Features
 
 - 能力发现 `capabilities()`：core → facade → FFI → Go/Node/Python 四端
 - bound `current_only` 能力档位：门禁收窄、fixture、12 组合契约矩阵、doctor 分支、真实 PG 的 SDK 契约验收
+- 原生 OSS adapter（OpenDAL `services-oss`，pin `=0.58.2`）：`kind: "oss"` 配置贯穿 facade/CLI YAML/FFI/Go/Node/Python + 四端 parity fixture、双 endpoint presign（internal/public）与 STS、RAM policy 文档（managed 全动词 / borrowed 只读）
+- 契约矩阵 storage 维加 `oss` → 16 组合（db 四臂 × storage 四后端）；`HOLTFS_TEST_OSS_*` 凭证 env 驱动、无凭证显式跳过、`HOLTFS_REQUIRE_OSS=1` fail-closed；CI secrets 接线与真实凭证 smoke 清单成文
+
+### Bug Fixes
+
+- S3 adapter 对 borrowed key 也叠加配置 prefix：borrowed adopt + 非空 prefix 的读取必然错位（§2.5 修复——随 typed `ObjectLocator` 落地，`Managed` 叠 prefix / `Borrowed` 永不叠加；此前唯一 workaround 是 S3 prefix 置空，升级后非空 prefix 配置可直接使用）
 
 ---
 

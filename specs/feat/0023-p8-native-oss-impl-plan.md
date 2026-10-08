@@ -1,6 +1,6 @@
 # 0023-p8-native-oss-impl-plan —— 原生 OSS adapter 与 typed `ObjectLocator` 实施计划
 
-Status: Draft · Owner: holtfs 团队 · Created: 2026-09-30 · Reviewed: 未评审
+Status: Implemented · Owner: holtfs 团队 · Created: 2026-09-30 · Implemented: 2026-10（Phase 1 locator + S3 修复 → Phase 2 OssAdapter → Phase 3 配置贯穿四端 + parity → Phase 4 16 组合矩阵 + CI 凭证接线 + doctor/RAM policy → Phase 5 文档收口；Phase 1–4 判据已验收——本地 16 组合 = 12 实跑 + 4 显式跳过、`HOLTFS_REQUIRE_OSS` fail-closed 两态实测；真实凭证 smoke 与 CI 首跑随仓库 `HOLTFS_TEST_OSS_*` secrets 配置后收口）
 Depends on: [0015-native-oss-design](./0015-native-oss-design.md)（设计 SSOT——本计划只排期与定工程纪律，不重新设计）、[0022-p7-current-only-impl-plan](./0022-p7-current-only-impl-plan.md)（端口两态、capabilities、parity additive 与矩阵第四臂的先例）
 
 ## 1. 范围与顺序

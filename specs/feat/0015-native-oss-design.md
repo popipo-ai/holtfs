@@ -1,6 +1,6 @@
 # 0015 — 原生 OSS adapter 与 typed ObjectLocator（设计）
 
-> 状态：Draft
+> 状态：Implemented（按 [0023-p8-native-oss-impl-plan](./0023-p8-native-oss-impl-plan.md) 五阶段于 2026-10 落地：locator 进 port + S3 borrowed-prefix 修复 → OssAdapter → 配置贯穿四端 + parity → 16 组合矩阵 + CI 凭证接线 + RAM policy → 文档收口）
 > 上游：[0001-holtfs-design](./0001-holtfs-design.md) §12 P6（「原生 OSS adapter 与 typed object locator」）
 > 依据调研：[docs/research/study-legacy-workspace-native-oss-integration.md](../../docs/research/study-legacy-workspace-native-oss-integration.md) §8（本 spec 把其中的建议固化为决策；下文简称 study）
 > 同族决策：[ADR-0010](../../docs/adr/0010-logical-contract-physical-layout.md) / [ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)——0014 绑定的是 DB 侧物理命名，本 spec 绑定的是对象存储侧物理命名。
@@ -125,7 +125,7 @@ core 已经只做正确的事（GC 只列 managed、finalize 只 copy managed、
 
 - locator 构造/校验单测：保留前缀边界、非法字符、`Borrowed` 拒绝 delete/copy/put/presign_put（四 adapter 参数化）。
 - 各 adapter 物理映射单测：prefix 空/非空 × Managed/Borrowed 全组合；`list` 逻辑 key 剥离。
-- **契约矩阵**（红线 5）：storage 维加 `oss` → `db{sqlite, pg(+bound)} × storage{memory, local, s3, oss}` 行为套件参数化全跑。OSS 列在无凭证环境显式跳过（log 说明），CI 以 secret 注入真实 OSS：internal + public endpoint 双通道、permanent AK/SK 与 STS 两组凭证各跑一遍。
+- **契约矩阵**（红线 5）：storage 维加 `oss` → `db{sqlite, pg(+bound)} × storage{memory, local, s3, oss}` 行为套件参数化全跑。OSS 列在无凭证环境显式跳过（log 说明），CI 以 secret 注入真实 OSS：internal + public endpoint 双通道、permanent AK/SK 与 STS 两组凭证各跑一遍。（现状注记：0022 后 db 维为四臂——`sqlite / pg / pg-bound / pg-bound-current-only`，故当前为 **16 组合**（4 × 4），无凭证时 12 实跑 + 4 显式跳过；本行仅为落地口径说明，不改变上表决策。）
 - 新增回归用例（不依赖 OSS 凭证）：S3 prefix 非空 + borrowed adopt 读回（§2.5 修复钉死）。
 - 真实 OSS smoke（凭证化清单）：put/get/range/stream/list/copy/delete；presign GET/PUT 经公网 endpoint 可达；borrowed key 不加 managed prefix 且 GC 不删；managed 列举不泄漏物理前缀；403/404/签名错误/过期 URL/超时 → 稳定 `FsError`。
 - SDK parity：oss config 序列化往返四语言一致。

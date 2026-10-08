@@ -1,6 +1,6 @@
 # HoltFS — 设计文档
 
-> 状态：Implemented（P0–P4 于 2026-08-21 完成并通过各阶段验证矩阵；P5 savepoint/会话 undo（0013）、P6 `DbLayout` managed/bound（0018 实施、0020 评审）已实现；能力档位 `revision_chain: full | current_only`（0019 设计 + 0022 实施）已实现——契约矩阵 12 组合、四语言 SDK parity 与 current_only 跨语言验收全绿；宿主接管工具链（0021）与原生 OSS（0015/0023）设计就绪待实施；0016 integration APIs 未启动，P5 回访项进行中，见 §12）
+> 状态：Implemented（P0–P4 于 2026-08-21 完成并通过各阶段验证矩阵；P5 savepoint/会话 undo（0013）、P6 `DbLayout` managed/bound（0018 实施、0020 评审）已实现；能力档位 `revision_chain: full | current_only`（0019 设计 + 0022 实施）已实现——契约矩阵 12 组合、四语言 SDK parity 与 current_only 跨语言验收全绿；宿主接管工具链（0021）已实现；原生 OSS adapter 与 typed `ObjectLocator`（0015 设计 + 0023 实施）已实现——`kind: "oss"` 配置贯穿四端、契约矩阵 16 组合；0016 integration APIs 未启动，P5 回访项进行中，见 §12）
 > 仓库：git@github.com:popipo-ai/holtfs.git
 > 命名：holt（古英语「小树林」）+ fs —— 每个 workspace 是一片小树林。
 
@@ -365,9 +365,9 @@ pub trait StorageAdapter: Send + Sync {
 }
 ```
 
-后端：s3（endpoint/region/path-style 可配 → AWS/R2/MinIO/OSS/Supabase Storage 全覆盖）、local-fs、memory。object_store 不覆盖的厂商特殊语义时允许自实现 trait。**presign 是 s3 系后端独有能力**：memory/local-fs 的 `capabilities()` 返回 `presign_* = false` 且对应方法返回结构化 `unsupported`——**不得返回 `file://` 伪装的 presign URL**（会暴露宿主文件系统路径并绕过内容访问边界）。
+后端：s3（endpoint/region/path-style 可配 → AWS/R2/MinIO/Supabase Storage）、oss（阿里云原生，OpenDAL `services-oss`，0015）、local-fs、memory。厂商特殊语义超出后端能力时允许自实现 trait。**presign 是远端后端（s3/oss）独有能力**：memory/local-fs 的 `capabilities()` 返回 `presign_* = false` 且对应方法返回结构化 `unsupported`——**不得返回 `file://` 伪装的 presign URL**（会暴露宿主文件系统路径并绕过内容访问边界）。
 
-三后端共享同一逻辑 key 契约：key 是无前导 `/` 的相对路径，拒绝空段、`.`、`..`、NUL；`list(prefix)` 返回去除 S3 配置前缀后的逻辑 key。local-fs 还必须拒绝沿符号链接逃出内容根目录，不得把宿主绝对路径泄露到返回值。
+四后端共享同一逻辑 key 契约（0015 起经 typed `ObjectLocator` 表达 Managed/Borrowed 所有权）：key 是无前导 `/` 的相对路径，拒绝空段、`.`、`..`、NUL；`list(prefix)` 返回去除后端配置前缀后的逻辑 key。local-fs 还必须拒绝沿符号链接逃出内容根目录，不得把宿主绝对路径泄露到返回值。
 
 `ByteStream` / `ObjectInfoStream` 是 `Send + 'static` 的 owned stream；调用方不需要在消费期间借用 adapter。`get` / `list` 只是显式携带上限的 convenience 聚合 API，超过上限返回 `quota_exceeded`。孤儿 GC 必须直接消费 `list_stream` 并分批查询引用，禁止调用 `list` 收集整个 bucket。
 
@@ -492,7 +492,7 @@ facade 的稳定装配入口为 `open(config, workspace, actor) -> WorkspaceFs`�
 | P3 ✅ | shell L2（含命令注册表）+ 错误 JSON + `holtfs sh` + shell demo 场景 | shell 可用 |
 | P4 ✅ | sdk-node + sdk-python + **sdk-golang（§4.1：先竖切 gate，再扩全 API）** + 可验证发布制品 + SDK/安全文档；实施/验证 SSOT 为 0007/0008 | OSS 首发 |
 | P5 | agent 宿主参考集成（宿主仓库侧）、savepoint/会话 undo ✅（0013）、SKILL.md、安全策略体系（附录 A）、HTTP server 评估 ✅（spike 已决，见 docs/research） | v1.1 |
-| P6 | `DbLayout`（managed/bound，ADR-0011 + 0014）✅、能力档位 `revision_chain: full \| current_only` ✅（ADR-0012；0019 设计 + 0022 实施）、宿主接管工具链（0021 设计就绪待实施）、原生 OSS adapter 与 typed object locator（0015 设计就绪，0023 实施计划）、integration APIs（ID 反查/历史与递归分页/mutation receipt/结构 op CAS 前置/staging session view） | v1.2 |
+| P6 | `DbLayout`（managed/bound，ADR-0011 + 0014）✅、能力档位 `revision_chain: full \| current_only` ✅（ADR-0012；0019 设计 + 0022 实施）、宿主接管工具链（0021）✅、原生 OSS adapter 与 typed object locator ✅（0015 设计 + 0023 实施；真实凭证 smoke 随 CI secrets 首跑收口）、integration APIs（ID 反查/历史与递归分页/mutation receipt/结构 op CAS 前置/staging session view） | v1.2 |
 
 ## 13. 验证方式
 
