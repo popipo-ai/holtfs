@@ -687,8 +687,8 @@ async fn check_layout_constraints(
     if problems.is_empty() {
         checks.push(pass(
             "layout_constraints",
-            "primary keys, sibling uniqueness, foreign keys, and contract CHECKs all hold by \
-             definition",
+            "primary keys, sibling uniqueness, foreign keys, and contract CHECK constraints all \
+             hold by definition",
         ));
     } else {
         checks.push(DoctorCheck {
@@ -767,7 +767,7 @@ async fn check_current_only_layout_constraints(
         checks.push(pass(
             "layout_constraints",
             "primary key, sibling uniqueness, parent foreign key, and the conditional content \
-             CHECKs all hold by definition",
+             CHECK constraints all hold by definition",
         ));
     } else {
         checks.push(DoctorCheck {

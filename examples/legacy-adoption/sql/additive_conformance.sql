@@ -81,7 +81,19 @@ GRANT USAGE ON SCHEMA holtfs TO holtfs_runtime;
 GRANT ALL ON ALL TABLES IN SCHEMA holtfs TO holtfs_runtime;
 -- control 只读收紧（0021 §2.1/§2.4）：GRANT ALL 覆盖了 control 的写权限，而写 control
 -- 等于 claim 权威——runtime 只需 SELECT（fingerprint 比对），写权限必须归零。
-REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON holtfs.control FROM holtfs_runtime;
+-- managed 表由 `holtfs migrate` 创建，可能晚于本脚本首跑（如契约测试 lane）；脚本幂等
+-- 可重入，表尚不存在时跳过，migrate 之后重跑本文件即完成收紧。
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'holtfs' AND c.relname = 'control'
+    ) THEN
+        REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON holtfs.control FROM holtfs_runtime;
+    END IF;
+END $$;
 
 -- file_graph：per-column manifest。identity/创建事实不可 UPDATE；
 -- immutable revision 与 append-only provenance 只 SELECT + INSERT。

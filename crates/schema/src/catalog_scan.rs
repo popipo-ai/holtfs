@@ -659,8 +659,8 @@ fn split_array_body(body: &str) -> Vec<&str> {
     let mut start = 0;
     let mut in_quote = false;
     let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
             b'\'' if in_quote && bytes.get(i + 1) == Some(&b'\'') => i += 1,
             b'\'' => in_quote = !in_quote,
             b',' if !in_quote => {

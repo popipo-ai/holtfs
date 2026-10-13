@@ -44,7 +44,7 @@ Top level (**four** keys — the CLI wraps the report body in an envelope; do no
 | field | meaning |
 |---|---|
 | `kind` | `primary_key` / `foreign_key` / `unique` / `check` / `other` (e.g. exclude). |
-| `columns` | This table's columns covered by the constraint (expression-only CHECKs: empty). |
+| `columns` | This table's columns covered by the constraint (expression-only CHECK constraints: empty). |
 | `references` | FK target only: `{ "table", "columns", "on_delete" }`. `on_delete`: `no_action`/`restrict`/`cascade`/`set_null`/`set_default`/`other`. Empty `columns` = target outside the scan scope (never expanded into). |
 | `checks` | CHECK only: rule verdicts (see §4). Absent when nothing matched. Raw definitions and literals are **never** exported — verdicts are computed inside the probe and only the rule id + three-state result leaves the process. |
 

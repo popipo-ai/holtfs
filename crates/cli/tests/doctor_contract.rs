@@ -943,7 +943,7 @@ async fn doctor_current_only_constraint_invariant_and_probe_negatives() -> Resul
     let report = doctor::diagnose(&current_only_doctor_config(&database_url, &case)).await;
     ensure!(
         check_status(&report, "layout_constraints") == Some(holtfs_cli::doctor::CheckStatus::Fail),
-        "dropped conditional CHECKs must fail layout_constraints: {report:?}"
+        "dropped conditional CHECK constraints must fail layout_constraints: {report:?}"
     );
     let message = check_message(&report, "layout_constraints");
     ensure!(
