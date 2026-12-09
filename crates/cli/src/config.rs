@@ -30,8 +30,21 @@ pub struct DatabaseArgs {
     #[arg(long = "database-url", visible_alias = "db", global = true)]
     pub url: Option<String>,
     /// PostgreSQL schema namespace.
-    #[arg(long = "database-schema", visible_alias = "schema", global = true)]
+    #[arg(
+        long = "database-schema",
+        visible_aliases = ["schema", "db-schema"],
+        global = true
+    )]
     pub schema: Option<String>,
+    /// Layout YAML file (mode + file_graph); overrides `db.layout`.
+    /// `HOLTFS_DATABASE_LAYOUT` is used when this flag is absent.
+    #[arg(
+        long = "database-layout",
+        visible_alias = "db-layout",
+        value_name = "PATH",
+        global = true
+    )]
+    pub layout: Option<PathBuf>,
     /// Adapter connection-pool size.
     #[arg(long = "database-pool-size", global = true)]
     pub pool_size: Option<u32>,
@@ -299,11 +312,16 @@ fn load_with_environment(
                 "configuration is incomplete or invalid; check the YAML, environment, and flags",
             )
         })?;
-    // layout 文件覆盖（`HOLTFS_DATABASE_LAYOUT` = layout YAML 文件路径；0014 §10）：
+    // layout 文件覆盖（`--database-layout` 优先，其次 `HOLTFS_DATABASE_LAYOUT`）：
     // 嵌套文档不走超长 inline env；文件只含 layout 自身（非整份 holtfs 配置）。
     let mut resolved = resolved;
-    if let Some(layout_path) = get("HOLTFS_DATABASE_LAYOUT") {
-        resolved.db.layout = load_layout_file(std::path::Path::new(&layout_path))?;
+    let layout_path = flags
+        .database
+        .layout
+        .clone()
+        .or_else(|| get("HOLTFS_DATABASE_LAYOUT").map(PathBuf::from));
+    if let Some(layout_path) = layout_path {
+        resolved.db.layout = load_layout_file(&layout_path)?;
     }
     resolved.validate()?;
     Ok(resolved)
@@ -427,6 +445,7 @@ fn environment_args(get: &impl Fn(&str) -> Option<String>) -> Result<ConfigArgs,
         database: DatabaseArgs {
             url: get("HOLTFS_DATABASE_URL"),
             schema: get("HOLTFS_DATABASE_SCHEMA"),
+            layout: None,
             pool_size: parse_environment(get, "HOLTFS_DATABASE_POOL_SIZE")?,
         },
         storage: StorageArgs {

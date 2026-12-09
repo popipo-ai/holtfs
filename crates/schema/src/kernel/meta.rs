@@ -1,6 +1,6 @@
 //! 内核自省函数（`capabilities()`）与最小权限函数授权生成（0024 §3.1 & §6.1）。
 
-use holtfs_core::layout::quote_pg_ident;
+use holtfs_core::{FsError, layout::quote_pg_ident};
 
 use super::{
     EmitCtx, EmittedFunction, KERNEL_CONTRACT_VERSION, KernelEmitConfig, sql_string_literal,
@@ -8,7 +8,10 @@ use super::{
 use crate::SCHEMA_VERSION;
 
 /// 发射 `capabilities()` 只读自省函数。
-pub(crate) fn emit_capabilities(ctx: &mut EmitCtx<'_>, config: &KernelEmitConfig) {
+pub(crate) fn emit_capabilities(
+    ctx: &mut EmitCtx<'_>,
+    config: &KernelEmitConfig,
+) -> Result<(), FsError> {
     let layout_mode = sql_string_literal(config.layout.mode().as_str());
     let revision_chain = sql_string_literal(config.layout.revision_chain().as_str());
     let kernel_version = sql_string_literal(&config.kernel_version);
@@ -39,7 +42,8 @@ $holtfs$;
 "#
     );
 
-    ctx.push("capabilities", r#""capabilities"()"#, true, sql);
+    ctx.push("capabilities", r#""capabilities"()"#, true, sql)?;
+    Ok(())
 }
 
 /// 生成 `runtime_role` 对已发射函数的最小 `EXECUTE` 授权（含 `USAGE ON SCHEMA`）。

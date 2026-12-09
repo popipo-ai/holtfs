@@ -165,7 +165,7 @@ $holtfs$;
 "#
     );
 
-    ctx.push("op_read_current", r#""op_read_current"(uuid)"#, true, sql);
+    ctx.push("op_read_current", r#""op_read_current"(uuid)"#, true, sql)?;
     Ok(())
 }
 
@@ -199,7 +199,7 @@ $holtfs$;
 "#
     );
 
-    ctx.push("op_read_revision", r#""op_read_revision"(uuid)"#, true, sql);
+    ctx.push("op_read_revision", r#""op_read_revision"(uuid)"#, true, sql)?;
     Ok(())
 }
 
@@ -289,7 +289,7 @@ $holtfs$;
 "#
     );
 
-    ctx.push("op_query_ops", r#""op_query_ops"(uuid, jsonb)"#, true, sql);
+    ctx.push("op_query_ops", r#""op_query_ops"(uuid, jsonb)"#, true, sql)?;
     Ok(())
 }
 
@@ -385,7 +385,7 @@ $holtfs$;
         r#""op_log_operation"(uuid, jsonb, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -463,7 +463,7 @@ $holtfs$;
         r#""op_lookup_write_result"(uuid, text, text)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -720,7 +720,7 @@ $holtfs$;
         r#""op_undo_node"(uuid, uuid, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1006,6 +1006,6 @@ $holtfs$;
         r#""op_undo_to"(uuid, uuid, text, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }

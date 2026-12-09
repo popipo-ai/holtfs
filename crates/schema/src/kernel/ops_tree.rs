@@ -75,7 +75,7 @@ $holtfs$;
         r#""op_resolve_path"(uuid, text, boolean)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -176,7 +176,7 @@ $holtfs$;
         r#""op_get_node"(uuid, uuid, boolean)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -232,7 +232,7 @@ $holtfs$;
         r#""op_list_children"(uuid, uuid)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -355,7 +355,7 @@ $holtfs$;
         r#""op_find"(uuid, uuid, text, bigint)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -575,7 +575,7 @@ $holtfs$;
         r#""op_grep"(uuid, uuid, text, boolean, bigint, bigint)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 

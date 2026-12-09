@@ -14,7 +14,7 @@ use super::EmitCtx;
 
 /// 发射全部写/树变更公开函数（含内部 revision 校验/读取 helper）。
 pub(crate) fn emit(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
-    emit_validate_revision(ctx);
+    emit_validate_revision(ctx)?;
     if ctx.refs.profile() == RevisionChain::Full {
         emit_revision_by_id(ctx)?;
     }
@@ -27,7 +27,7 @@ pub(crate) fn emit(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     Ok(())
 }
 
-fn emit_validate_revision(ctx: &mut EmitCtx<'_>) {
+fn emit_validate_revision(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     let schema_q = ctx.schema_q;
     let invalid = ErrorCode::InvalidInput.pg_sqlstate();
     let invalid_path = ErrorCode::InvalidPath.pg_sqlstate();
@@ -207,7 +207,8 @@ $holtfs$;
         r#""_validate_revision"(jsonb)"#,
         false,
         sql,
-    );
+    )?;
+    Ok(())
 }
 
 fn emit_revision_by_id(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
@@ -283,7 +284,7 @@ $holtfs$;
 "#
     );
 
-    ctx.push("_revision_by_id", r#""_revision_by_id"(uuid)"#, false, sql);
+    ctx.push("_revision_by_id", r#""_revision_by_id"(uuid)"#, false, sql)?;
     Ok(())
 }
 
@@ -671,7 +672,7 @@ $holtfs$;
         r#""op_create_node"(uuid, uuid, text, text, jsonb, jsonb, bigint)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1018,7 +1019,7 @@ $holtfs$;
         r#""op_write_content"(uuid, jsonb, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1457,7 +1458,7 @@ $holtfs$;
         r#""op_edit_text"(uuid, text, text, uuid, jsonb, bigint)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1669,7 +1670,7 @@ $holtfs$;
         r#""op_move_node"(uuid, uuid, text, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1833,7 +1834,7 @@ $holtfs$;
         r#""op_soft_delete"(uuid, boolean, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1965,7 +1966,7 @@ $holtfs$;
 "#
     );
 
-    ctx.push("op_restore", r#""op_restore"(uuid, jsonb)"#, true, sql);
+    ctx.push("op_restore", r#""op_restore"(uuid, jsonb)"#, true, sql)?;
     Ok(())
 }
 

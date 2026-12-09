@@ -85,7 +85,7 @@ example-legacy-adoption:
 	cargo run -q -p holtfs-cli -- migrate up --config examples/legacy-adoption/holtfs.provision.yaml
 	cargo run -q -p holtfs-cli -- migrate up --config examples/legacy-adoption/holtfs.co-provision.yaml
 	@test=$$(docker exec holtfs-legacy-example psql -U postgres -tAc \
-		"SELECT (SELECT count(*) FROM holtfs.control) + (SELECT count(*) FROM holtfs_co.control)"); \
+		"SELECT (SELECT count(*) FROM holtfs.control WHERE key = 'layout_fingerprint') + (SELECT count(*) FROM holtfs_co.control WHERE key = 'layout_fingerprint')"); \
 	[ "$$test" = "0" ] || { echo "R7: managed provision must not claim a fingerprint" >&2; exit 1; }
 	@out=$$(cargo run -q -p holtfs-cli -- adopt verify \
 		--operator-db postgres://postgres:postgres@127.0.0.1:55432/postgres \
@@ -151,14 +151,16 @@ example-legacy-adoption:
 	echo "$$out" | grep -q "PASS] layout_constraints" && \
 	echo "$$out" | grep -q "PASS] layout_privileges" && \
 	echo "$$out" | grep -q "PASS] layout_data_invariants" && \
-	echo "$$out" | grep -q "PASS] layout_write_probes"
+	echo "$$out" | grep -q "PASS] layout_write_probes" && \
+	echo "$$out" | grep -q "PASS] pg_kernel"
 	@out=$$(cargo run -q -p holtfs-cli -- doctor --config examples/legacy-adoption/holtfs.co.yaml 2>&1) && \
 	echo "$$out" && \
 	echo "$$out" | grep -q "PASS] layout_catalog" && \
 	echo "$$out" | grep -q "PASS] layout_constraints" && \
 	echo "$$out" | grep -q "PASS] layout_privileges" && \
 	echo "$$out" | grep -q "PASS] layout_data_invariants" && \
-	echo "$$out" | grep -q "PASS] layout_write_probes"
+	echo "$$out" | grep -q "PASS] layout_write_probes" && \
+	echo "$$out" | grep -q "PASS] pg_kernel"
 	@out=$$(cargo run -q -p holtfs-cli -- sh --config examples/legacy-adoption/holtfs.yaml \
 		--workspace aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa \
 		-c "ls -- / && mkdir -p -- /docs && echo adopted > /docs/a.md && mv -- /docs/a.md /docs/b.md && cat -- /docs/b.md && log --last 3" 2>&1) && \

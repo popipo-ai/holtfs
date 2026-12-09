@@ -3,13 +3,21 @@
 use std::fmt::Write as _;
 
 use holtfs::{Dialect, ErrorCode, FsConfig, FsError, database_dialect};
+use holtfs_schema::kernel::{
+    KernelEmitConfig,
+    install::{KernelInstallReport, install_pg_kernel},
+};
 use serde_json::{Value, json};
 use sqlx::Connection as _;
 
 use crate::CommandResult;
 
 /// Execute `migrate up` or its pure dry run.
-pub async fn up(config: &FsConfig, dry_run: bool) -> Result<CommandResult, FsError> {
+pub async fn up(
+    config: &FsConfig,
+    dry_run: bool,
+    no_kernel: bool,
+) -> Result<CommandResult, FsError> {
     let dialect = database_dialect(&config.db.url)?;
     if dry_run {
         return render_plan("up", dialect, &config.db.schema);
@@ -33,6 +41,14 @@ pub async fn up(config: &FsConfig, dry_run: bool) -> Result<CommandResult, FsErr
             None
         }
     };
+    // PG 函数内核：在 managed 表迁移与 bound fingerprint claim 之后安装/刷新，
+    // 并原子 upsert `holtfs.control['pg_kernel']`（0024 §7）。SQLite 无 PL/pgSQL，
+    // 保持零内核动作。
+    let kernel = if dialect == Dialect::Postgres && !no_kernel {
+        Some(install_kernel(config).await?)
+    } else {
+        None
+    };
     let status = holtfs_schema::status(&mut connection, dialect, &config.db.schema).await?;
     let human = if applied.is_empty() {
         format!("schema is current at version {}", status.current_version())
@@ -53,6 +69,16 @@ pub async fn up(config: &FsConfig, dry_run: bool) -> Result<CommandResult, FsErr
         ),
         None => human,
     };
+    let human = match (&kernel, dialect) {
+        (Some(report), _) => format!(
+            "{human}\npostgres function kernel installed: v{} ({} functions, {} public)",
+            report.kernel_version, report.function_count, report.public_function_count
+        ),
+        (None, Dialect::Postgres) if no_kernel => {
+            format!("{human}\npostgres function kernel install skipped (--no-kernel)")
+        }
+        (None, _) => human,
+    };
     Ok(CommandResult::success(
         human,
         json!({
@@ -61,8 +87,27 @@ pub async fn up(config: &FsConfig, dry_run: bool) -> Result<CommandResult, FsErr
             "current_version": status.current_version(),
             "pending": status.pending,
             "layout_fingerprint_claimed": claimed_fingerprint,
+            "kernel_installed": kernel.is_some(),
+            "kernel_version": kernel.as_ref().map(|report| report.kernel_version.clone()),
+            "kernel_sql_sha256": kernel.as_ref().map(|report| report.kernel_sql_sha256.clone()),
+            "kernel_function_count": kernel.as_ref().map(|report| report.function_count),
         }),
     ))
+}
+
+/// 以同一运行时 DSN 建立独立 `PgConnection` 并安装函数内核。
+async fn install_kernel(config: &FsConfig) -> Result<KernelInstallReport, FsError> {
+    let emit = KernelEmitConfig::from_layout(&config.db.schema, &config.db.layout)?;
+    let mut connection = sqlx::postgres::PgConnection::connect(&config.db.url)
+        .await
+        .map_err(|_| {
+            FsError::new(
+                ErrorCode::Backend,
+                "failed to connect for the PostgreSQL kernel install",
+            )
+            .with_retryable(true)
+        })?;
+    install_pg_kernel(&mut connection, &emit).await
 }
 
 /// Execute `migrate status` or its pure dry run.
