@@ -40,6 +40,7 @@ P0 架构决策已冻结；P1–P4 已实现。PostgreSQL 17 + MinIO testcontain
 
 | Memo | Date | Topic |
 |------|------|-------|
+| [spike-pg-kernel-emitter](./research/spike-pg-kernel-emitter.md) | 2026-12-04 | GO-with-amendments：`DbLayout` 可编译为静态 PL/pgSQL 内核（managed / bound-full / bound-current-only），6 道门禁在真实 PG 17.12 通过；单 RTT 写入 P50 0.60ms vs 现有 adapter 2.86ms；pg_tle 1.4.0 与 trusted SQL 扩展均由非 superuser 安装成功；需补 pg_tle 授权打包、savepoint 客户端约定与 staged move/delete/restore |
 | [spike-http-server-evaluation](./research/spike-http-server-evaluation.md) | 2026-09-29 | DECIDED/DEFER：HTTP server 形态结构性拿不到同事务域、偏离库定位、需求证据不足；GO 重新评估触发条件成文（决策补写落盘，闭合 THREAT_MODEL 与 0012 的引用） |
 | [study-legacy-workspace-native-oss-integration](./research/study-legacy-workspace-native-oss-integration.md) | 2026-08-23 | 既有 workspace 产品接入 HoltFS 的完整调研：logical contract/physical `DbLayout`、原地 DB 接管、原生 OSS、Asset 文件语义与 no-copy 迁移 |
 | [study-tigerfs-just-bash-agentfs](./research/2026-08-15-tigerfs-just-bash-agentfs-research.md) | 2026-08-15 | 三个参考项目的深度调研：TigerFS / just-bash / AgentFS 的设计借鉴与回避 |
