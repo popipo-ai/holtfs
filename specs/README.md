@@ -41,6 +41,7 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | [feat/0022-p7-current-only-impl-plan](./feat/0022-p7-current-only-impl-plan.md) | Impl-plan | Implemented | P7 实施计划：R1–R10 发现/解决/验收总表、两态内容与稳定回执、旧 full 升级兼容、查列 fail-fast、12 组合与 SDK parity、D-004/D-006/D-007 关闭条件 |
 | [feat/0023-p8-native-oss-impl-plan](./feat/0023-p8-native-oss-impl-plan.md) | Impl-plan | Implemented | P8 实施计划：`ObjectLocator` 进 storage port（含 S3 borrowed prefix 修复）→ OssAdapter（OpenDAL services-oss）→ 配置贯穿四端与 parity → 16 组合矩阵 + 真实凭证 smoke + RAM policy → 文档收口 |
 | [feat/0024-pg-kernel-emitter-design](./feat/0024-pg-kernel-emitter-design.md) | Design | Draft | PG 静态函数内核编译器（`PgKernelEmitter`）与零 FFI 薄客户端契约：三臂静态 PL/pgSQL 生成、`SECURITY INVOKER` 列级隔离、混部锁/指纹/SQLSTATE SSOT、`pg_tle`/Pigsty 打包与端到端虚拟 Bash 接缝（ADR-0013） |
+| [feat/0025-pg-kernel-emitter-impl-plan](./feat/0025-pg-kernel-emitter-impl-plan.md) | Impl-plan | Draft | 0024 六阶段实施计划：SSOT/静态门禁 → 全量 28 函数发射器 → 控制面接线 → `PgRpcAdapter` 复跑契约矩阵与混部并发 → `pg_tle`/Pigsty 打包 → TypeScript 零 FFI 标杆与端到端虚拟 Bash |
 
 ### schema/
 
@@ -80,3 +81,4 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 24. `schema/0005-current-only-layout-contract.md` — 0019/0022 的 bound layout v2 与结果 JSON 契约（Draft，无 managed DDL 变更）
 25. `feat/0023-p8-native-oss-impl-plan.md` — 0015 的实施计划（locator 迁移次序与防线复检、OSS 凭证 CI 接线、16 组合矩阵与真实凭证 smoke）
 26. `feat/0024-pg-kernel-emitter-design.md` — PG 静态函数内核编译器与零 FFI 薄客户端设计（先读 `docs/adr/0013` 与 `docs/research/spike-pg-kernel-emitter.md`）
+27. `feat/0025-pg-kernel-emitter-impl-plan.md` — 0024 的六阶段实施计划（含 D-impl-1..7 与各阶段退出判据）
