@@ -13,6 +13,7 @@ pub mod bound;
 pub mod catalog_scan;
 #[doc(hidden)]
 pub mod fixture;
+pub mod kernel;
 
 use std::collections::{BTreeMap, BTreeSet};
 
