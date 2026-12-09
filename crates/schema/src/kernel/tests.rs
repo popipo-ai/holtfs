@@ -1,0 +1,289 @@
+//! Phase 1 静态安全门禁、查列 fail-fast 与跨实现一致性测试（0025 §2）。
+
+use holtfs_core::{
+    Dialect, ErrorCode, capabilities::RevisionChain, contract::UseContext, layout::DbLayout,
+};
+
+use super::{
+    EmittedKernelBundle, KERNEL_CONTRACT_VERSION, KernelEmitConfig, PgKernelEmitter, TableRefs,
+};
+use crate::fixture::{emit_current_only_fixture, emit_file_graph_fixture};
+
+/// 剥离 SQL 注释与单引号字符串字面量，便于做零动态 SQL 静态扫描。
+fn strip_sql_comments_and_strings(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        // 单行注释 `-- ... \n`
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes.get(i) != Some(&b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        // 块注释 `/* ... */`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len()
+                && !(bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/'))
+            {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        // 单引号字符串字面量（含 E'...'）
+        if b == b'\'' {
+            let escaped = i > 0 && matches!(bytes.get(i - 1), Some(b'E' | b'e'));
+            i += 1;
+            while i < bytes.len() {
+                match bytes.get(i) {
+                    Some(b'\\') if escaped => {
+                        i = (i + 2).min(bytes.len());
+                    }
+                    Some(b'\'') => {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            out.push_str("''");
+            continue;
+        }
+        out.push(char::from(b));
+        i += 1;
+    }
+    out
+}
+
+fn assert_static_security_gates(bundle: &EmittedKernelBundle, schema: &str) {
+    let stripped = strip_sql_comments_and_strings(&bundle.kernel_sql);
+    let upper = stripped.to_uppercase();
+
+    // 门禁 1：零动态 SQL、零 SELECT * / RETURNING *
+    assert!(
+        !upper.contains("EXECUTE "),
+        "dynamic SQL EXECUTE found in emitted kernel"
+    );
+    assert!(
+        !upper.contains("FORMAT("),
+        "format() call found in emitted kernel"
+    );
+    assert!(
+        !upper.contains("SELECT *"),
+        "SELECT * found in emitted kernel"
+    );
+    assert!(
+        !upper.contains("RETURNING *"),
+        "RETURNING * found in emitted kernel"
+    );
+
+    // 全部函数均为 SECURITY INVOKER + 空 search_path，严禁 SECURITY DEFINER
+    assert!(
+        !upper.contains("SECURITY DEFINER"),
+        "SECURITY DEFINER is forbidden (Red Line 7)"
+    );
+    let fn_count = upper.matches("CREATE OR REPLACE FUNCTION").count();
+    assert_eq!(fn_count, bundle.functions.len());
+    assert_eq!(
+        upper.matches("SECURITY INVOKER").count(),
+        fn_count,
+        "every function must declare SECURITY INVOKER"
+    );
+    assert_eq!(
+        upper.matches("SET SEARCH_PATH = ''").count(),
+        fn_count,
+        "every function must set empty search_path"
+    );
+
+    // 所有自定义 schema 限定引用均应加双引号（不能出现裸 `{schema}.`）
+    let unquoted_schema_prefix = format!("{schema}.");
+    assert!(
+        !stripped.contains(&unquoted_schema_prefix),
+        "unquoted schema prefix `{unquoted_schema_prefix}` found in kernel SQL"
+    );
+}
+
+fn three_arm_configs(schema: &str, role: Option<&str>) -> Vec<(&'static str, KernelEmitConfig)> {
+    let managed = DbLayout::managed();
+    let bound_full = emit_file_graph_fixture("host_full")
+        .expect("bound-full fixture")
+        .layout;
+    let bound_co = emit_current_only_fixture("host_co")
+        .expect("bound-current-only fixture")
+        .layout;
+
+    [
+        ("managed", managed),
+        ("bound-full", bound_full),
+        ("bound-current-only", bound_co),
+    ]
+    .into_iter()
+    .map(|(arm, layout)| {
+        let mut cfg = KernelEmitConfig::from_layout(schema, &layout).expect("valid layout");
+        if let Some(r) = role {
+            cfg = cfg.with_runtime_role(r).expect("valid role");
+        }
+        (arm, cfg)
+    })
+    .collect()
+}
+
+#[test]
+fn static_security_gates_pass_for_all_three_arms() {
+    for (arm, cfg) in three_arm_configs("holtfs", Some("holtfs_runtime")) {
+        let bundle = PgKernelEmitter::emit(&cfg).expect("emit kernel");
+        assert_static_security_gates(&bundle, "holtfs");
+        assert_eq!(bundle.kernel_sql_sha256.len(), 64, "arm={arm}");
+        assert!(
+            !bundle.grants_sql.is_empty(),
+            "grants_sql must be emitted when runtime_role is set ({arm})"
+        );
+        // 确定性：重复发射逐字节一致
+        let second = PgKernelEmitter::emit(&cfg).expect("re-emit kernel");
+        assert_eq!(bundle.kernel_sql, second.kernel_sql, "arm={arm}");
+        assert_eq!(
+            bundle.kernel_sql_sha256, second.kernel_sql_sha256,
+            "arm={arm}"
+        );
+    }
+}
+
+#[test]
+fn parameterized_schema_and_role_are_quoted_everywhere() {
+    for (arm, cfg) in three_arm_configs("custom_fs_ns", Some("app_runtime_role")) {
+        let bundle = PgKernelEmitter::emit(&cfg).expect("emit with custom schema/role");
+        assert_static_security_gates(&bundle, "custom_fs_ns");
+        assert!(
+            bundle
+                .kernel_sql
+                .contains(r#""custom_fs_ns"."capabilities""#),
+            "arm={arm}"
+        );
+        assert!(
+            bundle
+                .grants_sql
+                .iter()
+                .all(|stmt| stmt.contains(r#""custom_fs_ns""#)),
+            "all grants must reference parameterized schema ({arm})"
+        );
+        assert!(
+            bundle
+                .grants_sql
+                .iter()
+                .any(|stmt| stmt.contains(r#""app_runtime_role""#)),
+            "grants must target parameterized runtime_role ({arm})"
+        );
+    }
+
+    let invalid_schema = KernelEmitConfig::from_layout("bad;schema", &DbLayout::managed());
+    assert!(invalid_schema.is_err());
+
+    let invalid_role = KernelEmitConfig::from_layout("holtfs", &DbLayout::managed())
+        .expect("valid schema")
+        .with_runtime_role("bad role");
+    assert!(invalid_role.is_err());
+}
+
+#[test]
+fn lock_keys_match_postgres_adapter_convention() {
+    let cfg = KernelEmitConfig::from_layout("holtfs", &DbLayout::managed()).expect("valid");
+    let bundle = PgKernelEmitter::emit(&cfg).expect("emit");
+    assert!(
+        bundle.kernel_sql.contains("p_ws::text || ':' || p_key"),
+        "idem lock key must match `{{workspace_id}}:{{key}}`"
+    );
+    assert!(
+        bundle.kernel_sql.contains("'tree:' || p_ws::text"),
+        "tree lock key must match `tree:{{workspace_id}}`"
+    );
+    assert!(
+        !bundle.kernel_sql.contains("holtfs:tree:") && !bundle.kernel_sql.contains("holtfs:idem:"),
+        "prototype lock keys must never be emitted"
+    );
+}
+
+#[test]
+fn default_hints_cover_all_error_codes() {
+    let cfg = KernelEmitConfig::from_layout("holtfs", &DbLayout::managed()).expect("valid");
+    let bundle = PgKernelEmitter::emit(&cfg).expect("emit");
+    for code in ErrorCode::ALL {
+        let needle = format!("WHEN '{}'", code.as_str());
+        assert!(
+            bundle.kernel_sql.contains(&needle),
+            "_default_hint missing case for `{code}`"
+        );
+    }
+    assert!(bundle.kernel_sql.contains(&format!(
+        "'kernel_contract_version', {KERNEL_CONTRACT_VERSION}"
+    )));
+}
+
+#[test]
+fn table_refs_fail_fast_on_unknown_or_cross_profile_columns() {
+    let co_layout = emit_current_only_fixture("host_co")
+        .expect("bound-current-only fixture")
+        .layout
+        .validate(Dialect::Postgres)
+        .expect("valid current_only layout");
+    let mut refs = TableRefs::compile("holtfs", &co_layout).expect("compile current_only refs");
+    assert_eq!(refs.profile(), RevisionChain::CurrentOnly);
+    assert!(refs.revisions().is_none());
+    assert!(refs.revision_metadata().is_none());
+
+    // current_only 内容列正常解析为物理列名
+    assert_eq!(
+        refs.nodes().col("content_text").expect("content_text"),
+        r#""content""#
+    );
+    assert_eq!(refs.nodes().col("name").expect("name"), r#""basename""#);
+
+    // 未知列或 full-only revisions 列在 nodes 上 fail-fast 返回 Internal
+    let unknown = refs
+        .nodes()
+        .col("nonexistent_col")
+        .expect_err("unknown column must fail");
+    assert_eq!(unknown.code, ErrorCode::Internal);
+
+    let full_only = refs
+        .nodes()
+        .col("status")
+        .expect_err("revision status is not a current_only nodes column");
+    assert_eq!(full_only.code, ErrorCode::Internal);
+
+    // 投影自动登记 SELECT usage
+    let nodes = refs.nodes().clone();
+    let proj = nodes
+        .partial_projection(refs.usage_mut(), Some("n"), &["id", "name", "content_text"])
+        .expect("partial projection");
+    assert_eq!(
+        proj,
+        r#"n."id" AS "id", n."basename" AS "name", n."content" AS "content_text""#
+    );
+    let usage = refs.into_usage();
+    let nodes_usage = usage.get("nodes").expect("nodes usage recorded");
+    assert!(nodes_usage.get("name").expect("name").select);
+    assert!(
+        nodes_usage
+            .get("content_text")
+            .expect("content_text")
+            .select
+    );
+
+    // record 同样拒绝未知列
+    let mut usage2 = super::ColumnUsageMap::new();
+    let bad_record = nodes
+        .record(&mut usage2, UseContext::Update, &["ghost"])
+        .expect_err("ghost column usage must fail");
+    assert_eq!(bad_record.code, ErrorCode::Internal);
+}

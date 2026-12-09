@@ -91,6 +91,88 @@ impl ErrorCode {
         matches!(self, Self::Backend | Self::Timeout)
     }
 
+    /// PostgreSQL 静态函数内核使用的自定义 `SQLSTATE`（`P0101..=P0120`；0024 §5.1）。
+    ///
+    /// 与 [`Self::from_pg_sqlstate`] 构成穷尽双射：新增 [`ErrorCode`] variant 时
+    /// 编译期强制同步此处，并由单测钉死双射与区间不变量。
+    #[must_use]
+    pub const fn pg_sqlstate(self) -> &'static str {
+        match self {
+            Self::NotFound => "P0101",
+            Self::AlreadyExists => "P0102",
+            Self::Conflict => "P0103",
+            Self::IdempotencyConflict => "P0104",
+            Self::Unsupported => "P0105",
+            Self::UnsupportedSyntax => "P0106",
+            Self::InvalidInput => "P0107",
+            Self::InvalidPath => "P0108",
+            Self::WrongKind => "P0109",
+            Self::NotEmpty => "P0110",
+            Self::QuotaExceeded => "P0111",
+            Self::IsDirectory => "P0112",
+            Self::Timeout => "P0113",
+            Self::Backend => "P0114",
+            Self::DialectMismatch => "P0115",
+            Self::SchemaMissing => "P0116",
+            Self::SchemaVersionTooOld => "P0117",
+            Self::LayoutInvalid => "P0118",
+            Self::LayoutContractViolation => "P0119",
+            Self::Internal => "P0120",
+        }
+    }
+
+    /// 从 PostgreSQL 静态函数内核的自定义 `SQLSTATE` 反向解析 [`ErrorCode`]。
+    #[must_use]
+    pub fn from_pg_sqlstate(state: &str) -> Option<Self> {
+        match state {
+            "P0101" => Some(Self::NotFound),
+            "P0102" => Some(Self::AlreadyExists),
+            "P0103" => Some(Self::Conflict),
+            "P0104" => Some(Self::IdempotencyConflict),
+            "P0105" => Some(Self::Unsupported),
+            "P0106" => Some(Self::UnsupportedSyntax),
+            "P0107" => Some(Self::InvalidInput),
+            "P0108" => Some(Self::InvalidPath),
+            "P0109" => Some(Self::WrongKind),
+            "P0110" => Some(Self::NotEmpty),
+            "P0111" => Some(Self::QuotaExceeded),
+            "P0112" => Some(Self::IsDirectory),
+            "P0113" => Some(Self::Timeout),
+            "P0114" => Some(Self::Backend),
+            "P0115" => Some(Self::DialectMismatch),
+            "P0116" => Some(Self::SchemaMissing),
+            "P0117" => Some(Self::SchemaVersionTooOld),
+            "P0118" => Some(Self::LayoutInvalid),
+            "P0119" => Some(Self::LayoutContractViolation),
+            "P0120" => Some(Self::Internal),
+            _ => None,
+        }
+    }
+
+    /// 全量稳定错误码枚举，供编译器/一致性测试作为单一事实源遍历。
+    pub const ALL: [Self; 20] = [
+        Self::NotFound,
+        Self::AlreadyExists,
+        Self::Conflict,
+        Self::IdempotencyConflict,
+        Self::DialectMismatch,
+        Self::Unsupported,
+        Self::UnsupportedSyntax,
+        Self::InvalidPath,
+        Self::InvalidInput,
+        Self::WrongKind,
+        Self::NotEmpty,
+        Self::IsDirectory,
+        Self::QuotaExceeded,
+        Self::Timeout,
+        Self::Backend,
+        Self::SchemaMissing,
+        Self::SchemaVersionTooOld,
+        Self::LayoutInvalid,
+        Self::LayoutContractViolation,
+        Self::Internal,
+    ];
+
     /// 每个 code 的默认教学 hint（R10/0012-G5）：指名规则 + 纠正动作。
     /// `FsError::new` 自动携带；构造点可用 `with_hint` 覆盖为更具体的指引。
     /// 文档对照表见 `docs/errors.md`（新增 code 必须同步，有一致性测试）。
@@ -519,6 +601,30 @@ mod tests {
         assert_eq!(ErrorCode::DialectMismatch.as_str(), "dialect_mismatch");
         assert_eq!(ErrorCode::UnsupportedSyntax.as_str(), "unsupported_syntax");
         assert_eq!(ErrorCode::NotFound.to_string(), "not_found");
+    }
+
+    #[test]
+    fn pg_sqlstate_mapping_is_bijective_and_in_reserved_range() {
+        let mut seen = std::collections::BTreeSet::new();
+        for code in ErrorCode::ALL {
+            let state = code.pg_sqlstate();
+            assert!(
+                state.starts_with("P01") && state.len() == 5,
+                "SQLSTATE `{state}` for `{code}` must be in P01xx"
+            );
+            assert!(
+                seen.insert(state),
+                "duplicate SQLSTATE `{state}` for `{code}`"
+            );
+            assert_eq!(
+                ErrorCode::from_pg_sqlstate(state),
+                Some(code),
+                "roundtrip failed for `{code}` -> `{state}`"
+            );
+        }
+        assert_eq!(seen.len(), ALL_CODES.len());
+        assert_eq!(ErrorCode::from_pg_sqlstate("P0199"), None);
+        assert_eq!(ErrorCode::from_pg_sqlstate("42501"), None);
     }
 
     #[test]
