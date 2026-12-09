@@ -1063,3 +1063,173 @@ async fn doctor_current_only_constraint_invariant_and_probe_negatives() -> Resul
 
     Ok(())
 }
+
+// ---- PG 函数内核控制面（0025 Phase 3） ----
+
+fn kernel_doctor_config(database_url: &str, schema: &str) -> FsConfig {
+    FsConfig::builder()
+        .db(DbConfig::builder().url(database_url).schema(schema).build())
+        .storage(
+            StorageConfig::builder()
+                .backend(StorageBackend::Memory)
+                .build(),
+        )
+        .build()
+}
+
+async fn migrate_up(database_url: &str, schema: &str, no_kernel: bool) -> Result<()> {
+    let mut args = vec![
+        "holtfs",
+        "migrate",
+        "up",
+        "--database-url",
+        database_url,
+        "--database-schema",
+        schema,
+        "--json",
+    ];
+    if no_kernel {
+        args.push("--no-kernel");
+    }
+    let cli = Cli::try_parse_from(&args).context("parse PostgreSQL migrate up")?;
+    let result = execute(&cli).await?;
+    ensure!(
+        result.exit_code() == 0,
+        "migrate up failed for schema {schema}"
+    );
+    Ok(())
+}
+
+async fn kernel_drift_report(
+    connection: &mut sqlx::AnyConnection,
+    database_url: &str,
+    statement: &str,
+) -> Result<holtfs_cli::doctor::DoctorReport> {
+    let schema = format!("holtfs_kernel_{}", Uuid::new_v4().simple());
+    migrate_up(database_url, &schema, false).await?;
+    let sql = statement.replace("{schema}", &schema);
+    connection
+        .execute(sql.as_str())
+        .await
+        .context("apply kernel sabotage")?;
+    Ok(doctor::diagnose(&kernel_doctor_config(database_url, &schema)).await)
+}
+
+const SECURITY_DEFINER_SABOTAGE: &str =
+    r#"ALTER FUNCTION "{schema}"."op_resolve_path"(uuid, text, boolean) SECURITY DEFINER"#;
+
+const BODY_CHECKSUM_SABOTAGE: &str = r#"CREATE OR REPLACE FUNCTION "{schema}"."_uuid_v7"()
+RETURNS uuid LANGUAGE plpgsql SECURITY INVOKER SET search_path = ''
+AS $x$ BEGIN RETURN pg_catalog.gen_random_uuid(); END; $x$"#;
+
+const MISSING_FUNCTION_SABOTAGE: &str =
+    r#"DROP FUNCTION "{schema}"."op_find"(uuid, uuid, text, bigint)"#;
+
+const SEARCH_PATH_SABOTAGE: &str =
+    r#"ALTER FUNCTION "{schema}"."op_list_children"(uuid, uuid) RESET search_path"#;
+
+#[tokio::test]
+#[ignore = "requires Docker; run `make test-contract`"]
+#[allow(clippy::too_many_lines)]
+async fn doctor_reports_pg_kernel_install_and_drift() -> Result<()> {
+    use sqlx::Connection as _;
+
+    ensure!(
+        holtfs_schema::SCHEMA_VERSION == 4,
+        "pg_kernel must not change the schema contract version"
+    );
+    let container = Postgres::default()
+        .with_tag("17.6-alpine")
+        .start()
+        .await
+        .context("start PostgreSQL container")?;
+    let host_port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .context("host port for kernel doctor PostgreSQL")?;
+    let database_url = format!("postgres://postgres:postgres@127.0.0.1:{host_port}/postgres");
+    sqlx::any::install_default_drivers();
+    let mut connection = sqlx::AnyConnection::connect(&database_url)
+        .await
+        .context("connect kernel doctor PostgreSQL")?;
+
+    // ---- 安装后：PASS ----
+    let installed_schema = format!("holtfs_kernel_{}", Uuid::new_v4().simple());
+    migrate_up(&database_url, &installed_schema, false).await?;
+    let report = doctor::diagnose(&kernel_doctor_config(&database_url, &installed_schema)).await;
+    ensure!(
+        check_status(&report, "pg_kernel") == Some(holtfs_cli::doctor::CheckStatus::Pass),
+        "installed kernel must pass: {report:?}"
+    );
+    ensure!(
+        check_message(&report, "pg_kernel").contains("matches the pg_kernel control record"),
+        "PASS message must state the control record matched"
+    );
+    ensure!(report.healthy(), "installed kernel report must be healthy");
+
+    // ---- --no-kernel：WARN 且报告仍健康（纯 Rust adapter 部署） ----
+    let skipped_schema = format!("holtfs_kernel_{}", Uuid::new_v4().simple());
+    migrate_up(&database_url, &skipped_schema, true).await?;
+    let report = doctor::diagnose(&kernel_doctor_config(&database_url, &skipped_schema)).await;
+    ensure!(
+        check_status(&report, "pg_kernel") == Some(holtfs_cli::doctor::CheckStatus::Warn),
+        "--no-kernel must be a WARN: {report:?}"
+    );
+    ensure!(
+        report.healthy(),
+        "an uninstalled kernel must not make a Rust-only deployment unhealthy"
+    );
+
+    // ---- sabotage 1：SECURITY DEFINER ----
+    let report =
+        kernel_drift_report(&mut connection, &database_url, SECURITY_DEFINER_SABOTAGE).await?;
+    ensure!(
+        check_status(&report, "pg_kernel") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "SECURITY DEFINER must fail the kernel check: {report:?}"
+    );
+    let message = check_message(&report, "pg_kernel");
+    ensure!(
+        message.contains("op_resolve_path") && message.contains("SECURITY DEFINER"),
+        "SECURITY DEFINER drift must name the function and the violation: {message}"
+    );
+
+    // ---- sabotage 2：函数体 checksum 漂移 ----
+    let report =
+        kernel_drift_report(&mut connection, &database_url, BODY_CHECKSUM_SABOTAGE).await?;
+    ensure!(
+        check_status(&report, "pg_kernel") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "body checksum drift must fail the kernel check: {report:?}"
+    );
+    let message = check_message(&report, "pg_kernel");
+    ensure!(
+        message.contains("_uuid_v7") && message.contains("checksum"),
+        "checksum drift must name the function and the violation: {message}"
+    );
+
+    // ---- sabotage 3：DROP FUNCTION 删除公开函数 ----
+    let report =
+        kernel_drift_report(&mut connection, &database_url, MISSING_FUNCTION_SABOTAGE).await?;
+    ensure!(
+        check_status(&report, "pg_kernel") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "a missing public function must fail the kernel check: {report:?}"
+    );
+    let message = check_message(&report, "pg_kernel");
+    ensure!(
+        message.contains("op_find") && message.contains("missing"),
+        "missing-function drift must name the function: {message}"
+    );
+
+    // ---- sabotage 4：RESET search_path ----
+    let report = kernel_drift_report(&mut connection, &database_url, SEARCH_PATH_SABOTAGE).await?;
+    ensure!(
+        check_status(&report, "pg_kernel") == Some(holtfs_cli::doctor::CheckStatus::Fail),
+        "a missing empty search_path must fail the kernel check: {report:?}"
+    );
+    let message = check_message(&report, "pg_kernel");
+    ensure!(
+        message.contains("op_list_children") && message.contains("search_path"),
+        "search_path drift must name the function and the violation: {message}"
+    );
+
+    Ok(())
+}

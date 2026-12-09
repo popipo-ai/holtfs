@@ -12,6 +12,10 @@ use holtfs::{
     ValidatedCurrentOnlyFileGraph, ValidatedFileGraph, ValidatedFullFileGraph, ValidatedLayout,
     database_dialect, open, quote_pg_ident,
 };
+use holtfs_schema::kernel::{
+    KernelEmitConfig,
+    install::{KernelVerifyStatus, verify_pg_kernel},
+};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -253,6 +257,11 @@ async fn check_database(config: &FsConfig, checks: &mut Vec<DoctorCheck>) -> boo
         )
         .await;
     }
+    // PG 函数内核漂移检查（0024 §6.2 / §7）：只读核对 `holtfs.control['pg_kernel']`、
+    // `capabilities()` 与 `pg_proc`。未安装保持 WARN（既有纯 Rust adapter 部署仍健康）。
+    if dialect == Dialect::Postgres && schema_ready {
+        check_pg_kernel(config, checks).await;
+    }
     schema_ready
 }
 
@@ -349,6 +358,59 @@ fn postgres_version_result(version: u32) -> DoctorCheck {
                 version / 10_000
             ),
         }
+    }
+}
+
+/// PG 函数内核诊断（0024 §6.2 / §7）：只读验证控制行、`capabilities()` 与 `pg_proc`。
+///
+/// 未安装是 WARN 而非 FAIL：既有纯 Rust adapter 部署不因未启用函数内核而变红。
+/// 真正的漂移（半安装、`SECURITY DEFINER`、`search_path` 违规、checksum 漂移）FAIL，
+/// 消息逐条带上函数名或控制字段名，且不含驱动原文。
+async fn check_pg_kernel(config: &FsConfig, checks: &mut Vec<DoctorCheck>) {
+    let emit_config = match KernelEmitConfig::from_layout(&config.db.schema, &config.db.layout) {
+        Ok(emit_config) => emit_config,
+        Err(error) => {
+            checks.push(failure("pg_kernel", "configuration", &error));
+            return;
+        }
+    };
+    let Ok(mut connection) = sqlx::postgres::PgConnection::connect(&config.db.url).await else {
+        checks.push(warn(
+            "pg_kernel",
+            "kernel verification could not open a PostgreSQL connection",
+        ));
+        return;
+    };
+    match verify_pg_kernel(&mut connection, &emit_config).await {
+        Ok(report) => match report.status {
+            KernelVerifyStatus::Installed => checks.push(pass(
+                "pg_kernel",
+                &format!(
+                    "kernel v{} is installed and matches the pg_kernel control record ({} \
+                     functions)",
+                    report.kernel_version.as_deref().unwrap_or("unknown"),
+                    report.expected_function_count
+                ),
+            )),
+            KernelVerifyStatus::NotInstalled => checks.push(warn(
+                "pg_kernel",
+                "PostgreSQL kernel functions are not installed; the Rust adapter remains usable \
+                 (run `holtfs migrate up` to install the kernel)",
+            )),
+            KernelVerifyStatus::Drifted { reasons } => checks.push(DoctorCheck {
+                name: "pg_kernel",
+                status: CheckStatus::Fail,
+                message: format!("installed kernel drifted: {}", reasons.join("; ")),
+            }),
+            _ => checks.push(warn(
+                "pg_kernel",
+                "kernel verification returned an unsupported status",
+            )),
+        },
+        Err(_) => checks.push(warn(
+            "pg_kernel",
+            "kernel verification could not be completed (backend)",
+        )),
     }
 }
 

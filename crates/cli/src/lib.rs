@@ -11,6 +11,7 @@ mod adopt;
 pub mod config;
 pub mod demo;
 pub mod doctor;
+mod kernel;
 mod migration;
 mod shell;
 
@@ -50,6 +51,12 @@ pub enum Command {
         #[command(subcommand)]
         command: adopt::AdoptCommand,
     },
+    /// Export PostgreSQL kernel artifacts without connecting to a database.
+    Kernel {
+        /// Kernel operation.
+        #[command(subcommand)]
+        command: kernel::KernelCommand,
+    },
     /// Run a zero-dependency in-process semantic demonstration.
     Demo,
     /// Execute a restricted workspace shell command or start an interactive session.
@@ -71,6 +78,9 @@ pub enum MigrateCommand {
         /// Print deterministic version/checksum/SQL without connecting.
         #[arg(long)]
         dry_run: bool,
+        /// Skip installing/refreshing the PostgreSQL function kernel.
+        #[arg(long)]
+        no_kernel: bool,
     },
     /// Show applied and pending migration versions.
     Status {
@@ -175,10 +185,16 @@ pub async fn execute(cli: &Cli) -> Result<CommandResult, FsError> {
             Ok(doctor::run(&config).await)
         }
         Command::Adopt { command } => adopt::run(command).await,
+        Command::Kernel { command } => {
+            let config = config::load(&cli.config)?;
+            kernel::run(command, &config).await
+        }
         Command::Migrate { command } => {
             let config = config::load(&cli.config)?;
             match command {
-                MigrateCommand::Up { dry_run } => migration::up(&config, *dry_run).await,
+                MigrateCommand::Up { dry_run, no_kernel } => {
+                    migration::up(&config, *dry_run, *no_kernel).await
+                }
                 MigrateCommand::Status { dry_run } => migration::status(&config, *dry_run).await,
             }
         }

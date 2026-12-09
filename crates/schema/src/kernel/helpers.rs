@@ -17,21 +17,21 @@ use super::{EmitCtx, NODE_TREE_COLUMNS, sql_string_literal};
 /// 发射全部共享底层辅助函数（错误抛出、规范化指纹、UUIDv7、节点名校验、锁、
 /// 路径解析、节点/revision JSON 与请求指纹）。
 pub(crate) fn emit_helpers(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
-    emit_default_hint(ctx);
-    emit_raise_fs_error(ctx);
-    emit_canonical_fp(ctx);
-    emit_uuid_v7(ctx);
-    emit_validate_name(ctx);
-    emit_lock_idem(ctx);
-    emit_lock_tree(ctx);
-    emit_node_json(ctx);
-    emit_revision_json(ctx);
+    emit_default_hint(ctx)?;
+    emit_raise_fs_error(ctx)?;
+    emit_canonical_fp(ctx)?;
+    emit_uuid_v7(ctx)?;
+    emit_validate_name(ctx)?;
+    emit_lock_idem(ctx)?;
+    emit_lock_tree(ctx)?;
+    emit_node_json(ctx)?;
+    emit_revision_json(ctx)?;
     emit_path_helpers(ctx)?;
-    emit_rev_fingerprint(ctx);
+    emit_rev_fingerprint(ctx)?;
     Ok(())
 }
 
-fn emit_default_hint(ctx: &mut EmitCtx<'_>) {
+fn emit_default_hint(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     let mut cases = String::new();
     for code in ErrorCode::ALL {
         let _ = writeln!(
@@ -60,10 +60,11 @@ $holtfs$;
         ctx.schema_q
     );
 
-    ctx.push("_default_hint", r#""_default_hint"(text)"#, false, sql);
+    ctx.push("_default_hint", r#""_default_hint"(text)"#, false, sql)?;
+    Ok(())
 }
 
-fn emit_raise_fs_error(ctx: &mut EmitCtx<'_>) {
+fn emit_raise_fs_error(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     let sql = format!(
         r#"CREATE OR REPLACE FUNCTION {}."_raise_fs_error"(
     p_sqlstate text,
@@ -108,10 +109,11 @@ $holtfs$;
         r#""_raise_fs_error"(text, text, text, text, text, text, boolean)"#,
         false,
         sql,
-    );
+    )?;
+    Ok(())
 }
 
-fn emit_canonical_fp(ctx: &mut EmitCtx<'_>) {
+fn emit_canonical_fp(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     // 0024 §4.2 / D24-2：按严格字节序（COLLATE "C"）与 pg_catalog.to_json(text)::text
     // 拼装无空白紧凑 JSON，与 Rust `holtfs_db::shared::fingerprint` 逐字节一致。
     let sql = format!(
@@ -153,10 +155,11 @@ $holtfs$;
         r#""_canonical_fp"(text[], text[])"#,
         false,
         sql,
-    );
+    )?;
+    Ok(())
 }
 
-fn emit_uuid_v7(ctx: &mut EmitCtx<'_>) {
+fn emit_uuid_v7(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     // 0024 §4.4：纯 SQL RFC 9562 UUIDv7（兼容 PG 15–18，零 C 扩展依赖）。
     let sql = format!(
         r#"CREATE OR REPLACE FUNCTION {}."_uuid_v7"()
@@ -189,10 +192,11 @@ $holtfs$;
         ctx.schema_q
     );
 
-    ctx.push("_uuid_v7", r#""_uuid_v7"()"#, false, sql);
+    ctx.push("_uuid_v7", r#""_uuid_v7"()"#, false, sql)?;
+    Ok(())
 }
 
-fn emit_validate_name(ctx: &mut EmitCtx<'_>) {
+fn emit_validate_name(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     let invalid_path_state = ErrorCode::InvalidPath.pg_sqlstate();
     // 0024 §4.3：与 `WorkspacePath` / `schema/0001` / `schema/0003` 同源——
     // 字符长度 1..=255、禁 '/'、'.'、'..'、C0/DEL/C1 控制字符（NUL 由 PG text 入口拒绝）。
@@ -255,10 +259,11 @@ $holtfs$;
         ctx.schema_q, ctx.schema_q, ctx.schema_q, ctx.schema_q, ctx.schema_q
     );
 
-    ctx.push("_validate_name", r#""_validate_name"(text)"#, false, sql);
+    ctx.push("_validate_name", r#""_validate_name"(text)"#, false, sql)?;
+    Ok(())
 }
 
-fn emit_lock_idem(ctx: &mut EmitCtx<'_>) {
+fn emit_lock_idem(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     // 0024 §4.1：与 `crates/db/src/postgres/locks.rs` 逐字节一致——`{workspace_id}:{key}`。
     let sql = format!(
         r#"CREATE OR REPLACE FUNCTION {}."_lock_idem"(p_ws uuid, p_key text)
@@ -281,10 +286,11 @@ $holtfs$;
         ctx.schema_q
     );
 
-    ctx.push("_lock_idem", r#""_lock_idem"(uuid, text)"#, false, sql);
+    ctx.push("_lock_idem", r#""_lock_idem"(uuid, text)"#, false, sql)?;
+    Ok(())
 }
 
-fn emit_lock_tree(ctx: &mut EmitCtx<'_>) {
+fn emit_lock_tree(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     // 0024 §4.1：与 `crates/db/src/postgres/locks.rs` 逐字节一致——`tree:{workspace_id}`。
     let sql = format!(
         r#"CREATE OR REPLACE FUNCTION {}."_lock_tree"(p_ws uuid)
@@ -304,10 +310,11 @@ $holtfs$;
         ctx.schema_q
     );
 
-    ctx.push("_lock_tree", r#""_lock_tree"(uuid)"#, false, sql);
+    ctx.push("_lock_tree", r#""_lock_tree"(uuid)"#, false, sql)?;
+    Ok(())
 }
 
-fn emit_node_json(ctx: &mut EmitCtx<'_>) {
+fn emit_node_json(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     // 9 个树字段的 canonical Node JSON（与 `holtfs_core::Node` serde 形状一致）。
     let sql = format!(
         r#"CREATE OR REPLACE FUNCTION {}."_node_json"(
@@ -350,13 +357,14 @@ $holtfs$;
         r#""_node_json"(uuid, uuid, uuid, text, text, uuid, timestamptz, timestamptz, timestamptz)"#,
         false,
         sql,
-    );
+    )?;
+    Ok(())
 }
 
-fn emit_revision_json(ctx: &mut EmitCtx<'_>) {
+fn emit_revision_json(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     // 仅在 full 档发射；current_only 不得出现任何 revision 形状的持久/半持久载荷。
     if ctx.refs.profile() != holtfs_core::capabilities::RevisionChain::Full {
-        return;
+        return Ok(());
     }
     let sql = format!(
         r#"CREATE OR REPLACE FUNCTION {}."_revision_json"(
@@ -414,7 +422,8 @@ $holtfs$;
         r#""_revision_json"(uuid, uuid, uuid, text, text, text, text, bigint, text, text, text, timestamptz, text, text)"#,
         false,
         sql,
-    );
+    )?;
+    Ok(())
 }
 
 fn emit_path_helpers(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
@@ -484,7 +493,7 @@ $holtfs$;
 "#,
         ctx.schema_q, ctx.schema_q, ctx.schema_q
     );
-    ctx.push("_path_of", r#""_path_of"(uuid, uuid)"#, false, path_of_sql);
+    ctx.push("_path_of", r#""_path_of"(uuid, uuid)"#, false, path_of_sql)?;
 
     let parent_sql = format!(
         r#"CREATE OR REPLACE FUNCTION {}."_path_parent"(p_path text)
@@ -510,7 +519,7 @@ $holtfs$;
 "#,
         ctx.schema_q
     );
-    ctx.push("_path_parent", r#""_path_parent"(text)"#, false, parent_sql);
+    ctx.push("_path_parent", r#""_path_parent"(text)"#, false, parent_sql)?;
 
     let name_sql = format!(
         r#"CREATE OR REPLACE FUNCTION {}."_path_name"(p_path text)
@@ -530,7 +539,7 @@ $holtfs$;
 "#,
         ctx.schema_q
     );
-    ctx.push("_path_name", r#""_path_name"(text)"#, false, name_sql);
+    ctx.push("_path_name", r#""_path_name"(text)"#, false, name_sql)?;
 
     // `_try_resolve_path`：返回 NULL 表示未命中（供内部写路径与 commit_staged 复用）；
     // 公开 `op_resolve_path` 负责把 NULL 转成结构化 not_found。
@@ -639,11 +648,11 @@ $holtfs$;
         r#""_try_resolve_path"(uuid, text, boolean)"#,
         false,
         try_resolve_sql,
-    );
+    )?;
     Ok(())
 }
 
-fn emit_rev_fingerprint(ctx: &mut EmitCtx<'_>) {
+fn emit_rev_fingerprint(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
     // 与 `NewRevision::request_fingerprint` 逐字节一致：serde_json 的 Map 以 key
     // 字典序输出，值经 JSON 转义（UUID 为小写连字符串、size 为数字、base 可为 null）。
     let sql = format!(
@@ -686,5 +695,6 @@ $holtfs$;
         r#""_revision_fingerprint"(jsonb)"#,
         false,
         sql,
-    );
+    )?;
+    Ok(())
 }

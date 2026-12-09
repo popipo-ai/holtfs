@@ -3,9 +3,12 @@
 use holtfs_core::{
     Dialect, ErrorCode, capabilities::RevisionChain, contract::UseContext, layout::DbLayout,
 };
+use sha2::{Digest as _, Sha256};
 
 use super::{
     EmittedKernelBundle, KERNEL_CONTRACT_VERSION, KernelEmitConfig, PgKernelEmitter, TableRefs,
+    canonicalize_sql,
+    install::{PgKernelControlRecord, render_control_upsert_sql},
 };
 use crate::fixture::{emit_current_only_fixture, emit_file_graph_fixture};
 
@@ -432,4 +435,141 @@ fn current_only_arm_never_references_revision_tables() {
             "current_only column_usage must not touch {table}"
         );
     }
+}
+
+// ---------- Phase 3：函数体 checksum 与控制面载荷确定性 ----------
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut acc, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(acc, "{byte:02x}");
+            acc
+        })
+}
+
+fn extract_body(sql: &str) -> &str {
+    const DELIMITER: &str = "$holtfs$";
+    let open = sql.find(DELIMITER).expect("opening delimiter");
+    let start = open + DELIMITER.len();
+    let close = sql[start..].find(DELIMITER).expect("closing delimiter");
+    &sql[start..start + close]
+}
+
+#[test]
+fn emitted_function_body_checksums_are_deterministic_and_match_kernel_sql() {
+    for (arm, cfg) in three_arm_configs("holtfs", Some("holtfs_runtime")) {
+        let first = PgKernelEmitter::emit(&cfg).expect("emit kernel");
+        let second = PgKernelEmitter::emit(&cfg).expect("re-emit kernel");
+        assert_eq!(first.functions.len(), second.functions.len(), "arm={arm}");
+        for (left, right) in first.functions.iter().zip(second.functions.iter()) {
+            assert_eq!(left.name, right.name, "arm={arm}");
+            assert_eq!(left.body_sha256, right.body_sha256, "arm={arm}");
+            assert_eq!(left.sql, right.sql, "arm={arm}");
+            assert_eq!(left.body_sha256.len(), 64, "arm={arm}: not a sha256 hex");
+            assert_eq!(
+                left.body_sha256,
+                sha256_hex(canonicalize_sql(extract_body(&left.sql)).as_bytes()),
+                "arm={arm}: body checksum must hash the canonical `$holtfs$` body"
+            );
+            assert!(
+                left.sql.starts_with("CREATE OR REPLACE FUNCTION "),
+                "arm={arm}: per-function sql must be a single CREATE OR REPLACE FUNCTION"
+            );
+            assert_eq!(
+                left.sql.matches("CREATE OR REPLACE FUNCTION").count(),
+                1,
+                "arm={arm}: per-function sql must contain exactly one statement"
+            );
+        }
+        // 每个 per-function sql 都必须是 kernel_sql 的逐字节子串，保证安装与整体
+        // checksum 来自同一份文本。
+        for function in &first.functions {
+            assert!(
+                first.kernel_sql.contains(&function.sql),
+                "arm={arm}: {} is not embedded verbatim in kernel_sql",
+                function.name
+            );
+        }
+    }
+}
+
+#[test]
+fn control_upsert_sql_is_deterministic_and_carries_the_expected_record() {
+    for (arm, cfg) in three_arm_configs("holtfs", Some("holtfs_runtime")) {
+        let bundle = PgKernelEmitter::emit(&cfg).expect("emit kernel");
+        let first = render_control_upsert_sql("holtfs", &bundle, &cfg).expect("render control");
+        let second = render_control_upsert_sql("holtfs", &bundle, &cfg).expect("re-render");
+        assert_eq!(
+            first, second,
+            "arm={arm}: control SQL must be deterministic"
+        );
+        assert!(
+            first.starts_with("INSERT INTO \"holtfs\".\"control\""),
+            "arm={arm}: unexpected control SQL shape: {first}"
+        );
+        assert!(first.contains("'pg_kernel'"), "arm={arm}");
+        assert!(
+            first.contains(&bundle.kernel_sql_sha256),
+            "arm={arm}: kernel checksum missing from control row"
+        );
+        assert!(
+            first.contains(&format!("\"function_count\":{}", bundle.functions.len())),
+            "arm={arm}: function_count missing from control row"
+        );
+        assert!(
+            first.contains(&format!(
+                "\"kernel_contract_version\":{KERNEL_CONTRACT_VERSION}"
+            )),
+            "arm={arm}"
+        );
+        assert!(
+            first.contains(&format!(
+                "\"layout_mode\":\"{}\"",
+                cfg.layout.mode().as_str()
+            )),
+            "arm={arm}"
+        );
+        assert!(
+            first.contains(&format!(
+                "\"revision_chain\":\"{}\"",
+                cfg.layout.revision_chain().as_str()
+            )),
+            "arm={arm}"
+        );
+        assert!(
+            first.contains(cfg.layout.fingerprint()),
+            "arm={arm}: layout fingerprint missing from control row"
+        );
+        // 反序列化回同一载荷，钉死控制行与验证器的字段契约。
+        let payload = extract_control_payload(&first).expect("control payload");
+        let record: PgKernelControlRecord =
+            serde_json::from_str(&payload).expect("control payload must deserialize");
+        assert_eq!(record.function_count, bundle.functions.len(), "arm={arm}");
+        assert_eq!(
+            record.kernel_sql_sha256, bundle.kernel_sql_sha256,
+            "arm={arm}"
+        );
+        assert_eq!(
+            record.layout_fingerprint,
+            cfg.layout.fingerprint(),
+            "arm={arm}"
+        );
+    }
+}
+
+/// 从 `VALUES ('pg_kernel', '<json>'::jsonb, ...)` 中取出 JSON 字面量并反转义。
+fn extract_control_payload(sql: &str) -> Option<String> {
+    let key = "VALUES ('pg_kernel', '";
+    let start = sql.find(key)? + key.len();
+    let end = sql[start..].find("'::jsonb")? + start;
+    Some(sql[start..end].replace("''", "'"))
+}
+
+#[test]
+fn control_upsert_sql_rejects_invalid_schema_identifiers() {
+    let cfg = KernelEmitConfig::from_layout("holtfs", &DbLayout::managed()).expect("valid config");
+    let bundle = PgKernelEmitter::emit(&cfg).expect("emit kernel");
+    assert!(render_control_upsert_sql("bad;schema", &bundle, &cfg).is_err());
 }

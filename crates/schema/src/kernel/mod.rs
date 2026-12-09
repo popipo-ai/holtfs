@@ -12,6 +12,7 @@
 
 pub mod helpers;
 pub mod ident;
+pub mod install;
 pub mod meta;
 pub mod ops_coord;
 pub mod ops_history;
@@ -36,6 +37,9 @@ use crate::SCHEMA_VERSION;
 
 /// PostgreSQL 函数内核的契约版本号（0024 §7：`holtfs.control['pg_kernel']`）。
 pub const KERNEL_CONTRACT_VERSION: u32 = 1;
+
+/// `holtfs.control` 中记录已安装内核元信息的键（0024 §7）。
+pub const PG_KERNEL_CONTROL_KEY: &str = "pg_kernel";
 
 /// 默认随当前 crate 版本发布的内核版本串。
 pub const DEFAULT_KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -158,6 +162,12 @@ pub struct EmittedFunction {
     pub signature: String,
     /// 是否属于公开内核 API（`_` 前缀辅助函数为 `false`）。
     pub is_public: bool,
+    /// `$holtfs$ ... $holtfs$` 之间函数体规范化后的 SHA-256 hex。
+    ///
+    /// 与 `pg_proc.prosrc` 的规范化结果逐字节对应，供 `doctor` 检测函数体漂移。
+    pub body_sha256: String,
+    /// 单条 `CREATE OR REPLACE FUNCTION ...;` SQL（逐条原子安装与单函数校验用）。
+    pub sql: String,
 }
 
 impl EmittedFunction {
@@ -208,18 +218,63 @@ pub(crate) struct EmitCtx<'a> {
 
 impl EmitCtx<'_> {
     /// 追加一个完整函数定义并登记其元信息。
+    ///
+    /// 函数体的规范化 checksum 在这里一次性物化，确保安装（`install.rs`）与离线导出
+    /// （`holtfs kernel emit`）使用同一份 `body_sha256`。
     #[allow(clippy::needless_pass_by_value)] // 调用方以拥有所有权的 String 构造 SQL，接口统一
-    pub(crate) fn push(&mut self, name: &str, signature: &str, is_public: bool, sql: String) {
+    pub(crate) fn push(
+        &mut self,
+        name: &str,
+        signature: &str,
+        is_public: bool,
+        sql: String,
+    ) -> Result<(), FsError> {
+        let sql = canonicalize_sql(&sql);
+        let body = function_body(&sql)?;
+        let body_sha256 = sha256_hex(canonicalize_sql(body).as_bytes());
         self.out.push_str(&sql);
-        if !sql.ends_with('\n') {
-            self.out.push('\n');
-        }
         self.functions.push(EmittedFunction {
             name: name.to_string(),
             signature: signature.to_string(),
             is_public,
+            body_sha256,
+            sql,
         });
+        Ok(())
     }
+}
+
+/// 提取 `$holtfs$ ... $holtfs$` 之间的函数体。
+///
+/// 每个内核函数都以同一美元引号定界；缺失定界符即发射器缺陷，立即 fail-fast，
+/// 绝不回退为整段 SQL 的 checksum（那会让漂移检测静默失效）。
+fn function_body(sql: &str) -> Result<&str, FsError> {
+    const DELIMITER: &str = "$holtfs$";
+    let open = sql.find(DELIMITER).ok_or_else(|| {
+        FsError::new(
+            ErrorCode::Internal,
+            "emitted function is missing its $holtfs$ body delimiter",
+        )
+    })?;
+    let body_start = open + DELIMITER.len();
+    let rest = sql.get(body_start..).ok_or_else(|| {
+        FsError::new(
+            ErrorCode::Internal,
+            "emitted function body starts outside the SQL string",
+        )
+    })?;
+    let close = rest.find(DELIMITER).ok_or_else(|| {
+        FsError::new(
+            ErrorCode::Internal,
+            "emitted function is missing its closing $holtfs$ delimiter",
+        )
+    })?;
+    sql.get(body_start..body_start + close).ok_or_else(|| {
+        FsError::new(
+            ErrorCode::Internal,
+            "emitted function body is not a valid UTF-8 slice",
+        )
+    })
 }
 
 /// PostgreSQL 静态函数内核编译器。
@@ -260,7 +315,7 @@ impl PgKernelEmitter {
             ctx.out.push('\n');
 
             helpers::emit_helpers(&mut ctx)?;
-            meta::emit_capabilities(&mut ctx, config);
+            meta::emit_capabilities(&mut ctx, config)?;
             ops_tree::emit(&mut ctx)?;
             ops_write::emit(&mut ctx)?;
             ops_history::emit(&mut ctx)?;
@@ -310,7 +365,7 @@ pub(crate) fn sql_string_literal(value: &str) -> String {
     out
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {

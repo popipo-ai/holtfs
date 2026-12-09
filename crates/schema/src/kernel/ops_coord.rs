@@ -188,7 +188,7 @@ $holtfs$;
         r#""op_begin_staging"(uuid, bigint, integer, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -239,7 +239,7 @@ $holtfs$;
 "#
     );
 
-    ctx.push("op_get_staging", r#""op_get_staging"(uuid)"#, true, sql);
+    ctx.push("op_get_staging", r#""op_get_staging"(uuid)"#, true, sql)?;
     Ok(())
 }
 
@@ -429,7 +429,7 @@ $holtfs$;
         r#""op_append_staged"(uuid, uuid, jsonb, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -801,7 +801,7 @@ $holtfs$;
         r#""op_commit_staged"(uuid, jsonb, bigint)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -884,7 +884,7 @@ $holtfs$;
         r#""op_abort_staged"(uuid, timestamptz, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1106,7 +1106,7 @@ $holtfs$;
         r#""op_create_upload"(jsonb, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1164,7 +1164,7 @@ $holtfs$;
 "#
     );
 
-    ctx.push("op_get_upload", r#""op_get_upload"(uuid)"#, true, sql);
+    ctx.push("op_get_upload", r#""op_get_upload"(uuid)"#, true, sql)?;
     Ok(())
 }
 
@@ -1392,7 +1392,7 @@ $holtfs$;
         r#""op_commit_upload"(uuid, jsonb, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1474,7 +1474,7 @@ $holtfs$;
         r#""op_abort_upload"(uuid, timestamptz, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1577,7 +1577,7 @@ $holtfs$;
         r#""op_acquire_lease"(jsonb, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1608,7 +1608,7 @@ $holtfs$;
         r#""op_release_lease"(uuid, jsonb)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
 
@@ -1711,6 +1711,6 @@ $holtfs$;
         r#""op_referenced_object_keys"(text[], timestamptz)"#,
         true,
         sql,
-    );
+    )?;
     Ok(())
 }
