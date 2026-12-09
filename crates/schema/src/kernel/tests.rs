@@ -287,3 +287,149 @@ fn table_refs_fail_fast_on_unknown_or_cross_profile_columns() {
         .expect_err("ghost column usage must fail");
     assert_eq!(bad_record.code, ErrorCode::Internal);
 }
+
+// ---------- Phase 2：column_usage 与 ContractDescriptor manifest 机械核对 ----------
+
+/// 与 `plan.rs` 同款核对：发射器触达的每个 `(table, column, privilege)` 必须与
+/// descriptor 按 profile 聚合的 manifest 逐表逐列完全一致；档位外的 file_graph 表
+/// （current_only 的 revisions / revision_metadata）必须零触达。
+#[test]
+fn column_usage_matches_descriptor_manifest_for_all_arms() {
+    use std::collections::BTreeMap;
+
+    use holtfs_core::contract::{ColumnUse, table_for};
+
+    for (arm, cfg) in three_arm_configs("holtfs", Some("holtfs_runtime")) {
+        let profile = cfg.layout.revision_chain();
+        let bundle = PgKernelEmitter::emit(&cfg).expect("emit kernel");
+        let usage: BTreeMap<(&str, &str), ColumnUse> = bundle
+            .column_usage
+            .iter()
+            .flat_map(|(table, cols)| cols.iter().map(move |(col, use_)| ((*table, *col), *use_)))
+            .collect();
+
+        for table_name in [
+            "nodes",
+            "revisions",
+            "revision_metadata",
+            "op_log",
+            "staging_sessions",
+            "staged_ops",
+            "upload_requests",
+            "object_leases",
+        ] {
+            let Some(table) = table_for(table_name, profile) else {
+                let touched: Vec<_> = usage
+                    .keys()
+                    .filter(|(table, _)| *table == table_name)
+                    .collect();
+                assert!(
+                    touched.is_empty(),
+                    "arm={arm}: profile-outside table {table_name} was touched: {touched:?}"
+                );
+                continue;
+            };
+            for column in table.columns {
+                let rendered = usage
+                    .get(&(table_name, column.name))
+                    .copied()
+                    .unwrap_or_else(|| ColumnUse::new(false, false, false));
+                assert_eq!(
+                    rendered, column.usage,
+                    "arm={arm}: {table_name}.{} usage mismatch (emitter={rendered:?} \
+                     descriptor={:?})",
+                    column.name, column.usage
+                );
+            }
+        }
+        // 反向：不得触达 descriptor 之外的列。
+        for (table_name, column) in usage.keys() {
+            let descriptor = table_for(table_name, profile).unwrap_or_else(|| {
+                panic!("arm={arm}: usage references unknown table {table_name}")
+            });
+            assert!(
+                descriptor.column(column).is_some(),
+                "arm={arm}: usage references unknown column {table_name}.{column}"
+            );
+        }
+    }
+}
+
+// ---------- Phase 2：函数级 golden 快照对比 ----------
+
+fn parse_function_blocks(sql: &str) -> std::collections::BTreeMap<String, String> {
+    use sha2::{Digest as _, Sha256};
+
+    let marker = "CREATE OR REPLACE FUNCTION ";
+    let mut out = std::collections::BTreeMap::new();
+    let mut rest = sql;
+    while let Some(start) = rest.find(marker) {
+        let after = &rest[start + marker.len()..];
+        let Some(paren) = after.find('(') else {
+            break;
+        };
+        let name_part = &after[..paren];
+        let name = name_part
+            .rsplit('"')
+            .nth(1)
+            .unwrap_or(name_part)
+            .to_string();
+        let next = rest[start + 1..]
+            .find(marker)
+            .map_or(rest.len(), |offset| start + 1 + offset);
+        let block = &rest[start..next];
+        let digest = Sha256::digest(block.as_bytes());
+        let hex = digest.iter().fold(String::new(), |mut acc, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(acc, "{byte:02x}");
+            acc
+        });
+        out.insert(name, hex);
+        rest = &rest[next..];
+    }
+    out
+}
+
+#[test]
+fn phase2_function_level_golden_snapshot_is_stable() {
+    let mut all = std::collections::BTreeMap::new();
+    for (arm, cfg) in three_arm_configs("holtfs", Some("holtfs_runtime")) {
+        let bundle = PgKernelEmitter::emit(&cfg).expect("emit kernel");
+        assert_eq!(
+            bundle.public_function_count(),
+            31,
+            "arm={arm}: public function count drifted"
+        );
+        all.insert(arm.to_string(), parse_function_blocks(&bundle.kernel_sql));
+    }
+    let actual = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&all).expect("serialize golden")
+    );
+    let expected = include_str!("../../tests/golden/kernel_phase2_functions.json");
+    assert_eq!(
+        actual, expected,
+        "Phase 2 golden snapshot drifted; review the per-function SQL diff"
+    );
+}
+
+/// `current_only` 臂绝不编译任何引用 `revisions` / `revision_metadata` 的 SQL。
+#[test]
+fn current_only_arm_never_references_revision_tables() {
+    let layout = emit_current_only_fixture("host_co")
+        .expect("bound-current-only fixture")
+        .layout;
+    let cfg = KernelEmitConfig::from_layout("holtfs", &layout).expect("valid layout");
+    let bundle = PgKernelEmitter::emit(&cfg).expect("emit kernel");
+    for table in ["revisions", "revision_metadata"] {
+        let needle = format!("\"{table}\"");
+        assert!(
+            !bundle.kernel_sql.contains(&needle),
+            "current_only kernel must not reference {needle}"
+        );
+        assert!(
+            !bundle.column_usage.contains_key(table),
+            "current_only column_usage must not touch {table}"
+        );
+    }
+}

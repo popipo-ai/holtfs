@@ -13,6 +13,10 @@
 pub mod helpers;
 pub mod ident;
 pub mod meta;
+pub mod ops_coord;
+pub mod ops_history;
+pub mod ops_tree;
+pub mod ops_write;
 
 #[cfg(test)]
 mod tests;
@@ -24,7 +28,7 @@ use holtfs_core::{
     layout::{DbLayout, ValidatedLayout, quote_pg_ident},
     validate_schema_name,
 };
-pub use ident::{ColumnUsageMap, TableRefs};
+pub use ident::{ColumnUsageMap, TableRef, TableRefs};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -35,6 +39,40 @@ pub const KERNEL_CONTRACT_VERSION: u32 = 1;
 
 /// 默认随当前 crate 版本发布的内核版本串。
 pub const DEFAULT_KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 节点树字段（canonical `Node` JSON 的字段顺序，与 `holtfs_core::Node` 一致）。
+pub(crate) const NODE_TREE_COLUMNS: [&str; 9] = [
+    "id",
+    "workspace_id",
+    "parent_id",
+    "name",
+    "kind",
+    "current_revision_id",
+    "deleted_at",
+    "created_at",
+    "modified_at",
+];
+
+/// `current_only` 档 nodes 的全部 17 列（9 树字段 + 8 内容字段）。
+pub(crate) const CURRENT_ONLY_NODE_COLUMNS: [&str; 17] = [
+    "id",
+    "workspace_id",
+    "parent_id",
+    "name",
+    "kind",
+    "current_revision_id",
+    "deleted_at",
+    "created_at",
+    "modified_at",
+    "content_text",
+    "content_key",
+    "content_hash",
+    "size_bytes",
+    "mime_type",
+    "actor",
+    "integrity_status",
+    "content_ownership",
+];
 
 /// `PgKernelEmitter` 的输入配置。
 ///
@@ -122,6 +160,14 @@ pub struct EmittedFunction {
     pub is_public: bool,
 }
 
+impl EmittedFunction {
+    /// 该函数是否属于公开 `op_*` / `capabilities` 面。
+    #[must_use]
+    pub fn is_public(&self) -> bool {
+        self.is_public
+    }
+}
+
 /// `PgKernelEmitter` 的确定性编译产物。
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -136,6 +182,44 @@ pub struct EmittedKernelBundle {
     pub column_usage: ColumnUsageMap,
     /// 已发射函数列表（按发射顺序）。
     pub functions: Vec<EmittedFunction>,
+}
+
+impl EmittedKernelBundle {
+    /// 公开函数（`op_*` 与 `capabilities`）数量。
+    #[must_use]
+    pub fn public_function_count(&self) -> usize {
+        self.functions.iter().filter(|f| f.is_public).count()
+    }
+}
+
+/// 单次发射的可变上下文（标识符解析、列 usage 登记、SQL 与函数清单输出）。
+pub(crate) struct EmitCtx<'a> {
+    /// 已 quote 的 managed schema。
+    pub(crate) schema_q: &'a str,
+    /// 三臂表/列解析器。
+    pub(crate) refs: &'a TableRefs,
+    /// 列使用量登记表。
+    pub(crate) usage: &'a mut ColumnUsageMap,
+    /// SQL 累积缓冲。
+    pub(crate) out: &'a mut String,
+    /// 已发射函数清单。
+    pub(crate) functions: &'a mut Vec<EmittedFunction>,
+}
+
+impl EmitCtx<'_> {
+    /// 追加一个完整函数定义并登记其元信息。
+    #[allow(clippy::needless_pass_by_value)] // 调用方以拥有所有权的 String 构造 SQL，接口统一
+    pub(crate) fn push(&mut self, name: &str, signature: &str, is_public: bool, sql: String) {
+        self.out.push_str(&sql);
+        if !sql.ends_with('\n') {
+            self.out.push('\n');
+        }
+        self.functions.push(EmittedFunction {
+            name: name.to_string(),
+            signature: signature.to_string(),
+            is_public,
+        });
+    }
 }
 
 /// PostgreSQL 静态函数内核编译器。
@@ -155,18 +239,33 @@ impl PgKernelEmitter {
 
         let mut sql = String::new();
         let mut functions = Vec::new();
+        let mut usage = ColumnUsageMap::new();
 
-        let _ = writeln!(
-            sql,
-            "-- HoltFS PostgreSQL static function kernel (contract v{KERNEL_CONTRACT_VERSION}, \
-             schema v{SCHEMA_VERSION}, mode={}, profile={})",
-            config.layout.mode().as_str(),
-            config.layout.revision_chain().as_str(),
-        );
-        sql.push('\n');
+        {
+            let mut ctx = EmitCtx {
+                schema_q: &schema_q,
+                refs: &refs,
+                usage: &mut usage,
+                out: &mut sql,
+                functions: &mut functions,
+            };
 
-        helpers::emit_helpers(&schema_q, &mut sql, &mut functions);
-        meta::emit_capabilities(&schema_q, config, &mut sql, &mut functions);
+            let _ = writeln!(
+                ctx.out,
+                "-- HoltFS PostgreSQL static function kernel (contract \
+                 v{KERNEL_CONTRACT_VERSION}, schema v{SCHEMA_VERSION}, mode={}, profile={})",
+                config.layout.mode().as_str(),
+                config.layout.revision_chain().as_str(),
+            );
+            ctx.out.push('\n');
+
+            helpers::emit_helpers(&mut ctx)?;
+            meta::emit_capabilities(&mut ctx, config);
+            ops_tree::emit(&mut ctx)?;
+            ops_write::emit(&mut ctx)?;
+            ops_history::emit(&mut ctx)?;
+            ops_coord::emit(&mut ctx)?;
+        }
 
         let kernel_sql = canonicalize_sql(&sql);
         let kernel_sql_sha256 = sha256_hex(kernel_sql.as_bytes());
@@ -179,7 +278,7 @@ impl PgKernelEmitter {
             kernel_sql,
             kernel_sql_sha256,
             grants_sql,
-            column_usage: refs.into_usage(),
+            column_usage: usage,
             functions,
         })
     }
