@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "holtfs-pg"
+version = "0.2.0"
+description = "Zero-FFI async Python client for the HoltFS PostgreSQL function kernel"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+authors = [{ name = "HoltFS contributors" }]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+psycopg = ["psycopg>=3.2.0"]
+asyncpg = ["asyncpg>=0.30.0"]
+s3 = ["boto3>=1.35.0"]
+oss = ["oss2>=2.19.0"]
+supabase = ["supabase>=2.10.0"]
+
+[project.urls]
+Homepage = "https://github.com/popipo-ai/holtfs"
+Repository = "https://github.com/popipo-ai/holtfs"
+Issues = "https://github.com/popipo-ai/holtfs/issues"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.25.0",
+  "pyright>=1.1.400",
+  "psycopg[binary]>=3.2.0",
+  "asyncpg>=0.30.0",
+  "build>=1.2.2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["holtfs_pg"]
+
+[tool.pyright]
+pythonVersion = "3.10"
+typeCheckingMode = "strict"
+include = ["holtfs_pg", "tests"]
+# asyncpg ships only partial inline hints and no stubs; the driver is isolated
+# behind AsyncpgExecutor (a typed Protocol), and the E2E test narrows the raw
+# pool to Any where the third-party types are incomplete.
+reportMissingTypeStubs = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
