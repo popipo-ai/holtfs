@@ -460,6 +460,41 @@ test-sdk-pg-contract:
 	@cd sdk-pg && npm run build
 	@cd sdk-pg && npm run test:pg
 
+# 0026 Phase 1：零 FFI 纯 Python 薄客户端（holtfs-pg）。纯 Python、零原生编译；
+# pyright strict + 离线单测，再构建 `py3-none-any` wheel 并在干净 venv 零编译安装。
+test-sdk-py-pg:
+	@cd sdk-py-pg && uv sync --group dev
+	@cd sdk-py-pg && uv run pyright
+	@cd sdk-py-pg && uv run pytest tests/test_unit.py tests/test_bash.py
+	@$(MAKE) --no-print-directory sdk-py-pg-pack-smoke
+
+sdk-py-pg-pack-smoke:
+	@set -euo pipefail; \
+		tmp="$$(mktemp -d)"; \
+		cleanup() { rm -rf "$$tmp" "$(CURDIR)/sdk-py-pg/dist"; }; \
+		trap cleanup EXIT; \
+		cd sdk-py-pg; \
+		rm -rf dist; \
+		uv build --wheel >/dev/null; \
+		wheel="dist/holtfs_pg-0.2.0-py3-none-any.whl"; \
+		test -f "$$wheel"; \
+		case "$$wheel" in \
+			*-py3-none-any.whl) ;; \
+			*) echo "wheel is not pure py3-none-any: $$wheel" >&2; exit 1 ;; \
+		esac; \
+		uv venv --python 3.12 "$$tmp/venv" >/dev/null; \
+		uv pip install --python "$$tmp/venv/bin/python" --no-deps "$$wheel" >/dev/null; \
+		"$$tmp/venv/bin/python" tests/package_smoke.py
+
+# 真实 PostgreSQL 17 三臂（managed / bound-full / bound-current-only）端到端：
+# 同时覆盖 psycopg 3 与 asyncpg 两个驱动（fixture parity、with_tx 同事务提交/回滚、
+# 自动 SAVEPOINT 恢复、跨 workspace 归属门禁与 Agent Bash 任务链）。
+# 需要 Docker（本地 Colima：DOCKER_HOST=unix://$HOME/.colima/default/docker.sock）。
+test-sdk-py-pg-contract:
+	@cargo build -q -p holtfs-cli --locked
+	@cd sdk-py-pg && uv sync --group dev
+	@cd sdk-py-pg && uv run pytest tests/test_pg_e2e.py -v
+
 sdk-python-license-stage:
 	@cp LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md sdk-python/
 	@cmp --silent LICENSE-APACHE sdk-python/LICENSE-APACHE

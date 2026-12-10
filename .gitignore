@@ -28,6 +28,14 @@ __pycache__/
 .venv/
 *.egg-info/
 
+# Python zero-FFI client (sdk-py-pg, 0026)
+/sdk-py-pg/.venv/
+/sdk-py-pg/dist/
+/sdk-py-pg/.pytest_cache/
+/sdk-py-pg/__pycache__/
+/sdk-py-pg/holtfs_pg/__pycache__/
+/sdk-py-pg/tests/__pycache__/
+
 # Editors / OS
 .idea/
 .vscode/
