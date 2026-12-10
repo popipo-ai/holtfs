@@ -45,6 +45,15 @@ test-contract:
 	@cargo test -p holtfs-cli --test doctor_contract --all-features --locked -- --ignored --nocapture
 	@cargo test -p holtfs-cli --test adopt_contract --all-features --locked -- --ignored --nocapture
 
+# 0025 Phase 5：pg_tle（Supabase）与 Pigsty pgext 纯 SQL 扩展包。纯离线、逐字节确定。
+kernel-package:
+	@cargo run -q -p holtfs-cli -- --database-url postgres://postgres@localhost/placeholder kernel package --out target/kernel-packages
+
+# 0025 Phase 5 容器实测：非 superuser 安装 + runtime 全链路 + doctor 零 FAIL。
+# 需要 Docker（本地 Colima：DOCKER_HOST=unix://$HOME/.colima/default/docker.sock）。
+test-kernel-packaging:
+	@cargo test -p holtfs-cli --test pg_kernel_packaging --all-features --locked -- --ignored --nocapture
+
 # legacy-adoption 示例的端到端回归（0018 Phase 7 + 0021 §2.1 全流程；逐项断言）。
 # 场景一（full 档三表闭包）与场景二（current_only 单表）共用一条 §2.1 流水线：
 # 裸 baseline → scan → doctor 投票 → managed provision（不 claim）→ conformance +

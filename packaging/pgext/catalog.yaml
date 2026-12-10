@@ -1,0 +1,21 @@
+# Pigsty `pgext` catalog entry (draft) for the HoltFS pure-SQL extension.
+# Schema follows the Pigsty extension catalog metadata; values mirror the
+# `kind=puresql` shape of entries such as `pg_readme` and `drop_role_helper`.
+name: holtfs
+pkg: holtfs
+lead_ext: holtfs
+category: FUNC
+state: available
+license: Apache-2.0 OR MIT
+lang: SQL
+kind: puresql
+has_lib: false
+has_bin: false
+need_ddl: true
+need_load: false
+trusted: true
+relocatable: false
+schemas: [holtfs]
+pg_ver: [15, 16, 17]
+url: https://github.com/popipo-ai/holtfs
+repo: https://github.com/popipo-ai/holtfs

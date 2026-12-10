@@ -1,6 +1,6 @@
 # 9000 Deferred findings backlog
 
-Status: Living document · Last updated: 2026-09-30
+Status: Living document · Last updated: 2026-12-10
 
 本文件登记**已确认为真、但有意不在当前范围内修复**的发现。每条必须写明：证据、不做的理由、以及触发重新评估的条件。
 
@@ -120,6 +120,45 @@ D-006 原论证按 D-impl-9 收敛：映射列权限 exactness 仍不强制（bo
 canonical 名；当时靠「映射完备性由 `DbLayout` 校验保证」论证不可达。0022 引入
 current_only 档位后映射形状随档位分形，2026-09-29 复审裁定构造点检查不足以关闭本条，
 按上述方案落地。
+
+## D-008 · 混合大小写 managed schema 在 `kernel emit` / `migrate` 中会指向两个 schema
+
+**来源**：0025 Phase 5 实现时发现（`holtfs kernel package` 已在本阶段 fail-closed 关闭该路径）。
+
+**事实**：`validate_schema_name`（`crates/core/src/config.rs`）接受任意 ASCII 字母，因此
+`HoltFS` 是合法 schema 名；但 `holtfs_schema::plan()` 的 `substitute_schema`
+（`crates/schema/src/lib.rs`）以**未引用**标识符文本替换 schema，PostgreSQL 会把它折叠成
+`holtfs`，而 `KernelEmitConfig` / `quote_pg_ident` 生成函数与 `holtfs.control` 时保留大小写
+`"HoltFS"`。结果是 managed DDL 落在 `holtfs`，函数却尝试创建在 `"HoltFS"`，安装必然失败
+（`holtfs kernel emit` 导出的 SQL 与 `holtfs migrate up --database-schema HoltFS` 同样受影响）。
+
+**本阶段的处置**：`KernelPackageConfig` 的 `managed_schema` 增加 `validate_package_schema`
+（要求已是小写）并返回 `invalid_input`，纯 SQL 扩展包不会产出安装即失败的 SQL。
+
+**不在这里修复的理由**：统一修复需要改 `substitute_schema` 的引用策略或收紧
+`KernelEmitConfig`，会影响既有 `kernel emit` / `migrate` 行为与 golden 快照，超出 Phase 5
+的打包范围。
+
+**重新评估的触发条件**：出现非小写 managed schema 的实际部署需求，或下一次 `holtfs kernel
+emit` / `migrate` 行为变更窗口。修复形态：让 `substitute_schema` 输出经 `quote_pg_ident` 的
+schema 引用，或在 `KernelEmitConfig::from_layout` / `new` 统一拒绝非小写 schema。
+
+## D-009 · `pgext` 未产出 `holtfs--<old>--<new>.sql` 升级脚本模板
+
+**来源**：[`0024`](./0024-pg-kernel-emitter-design.md) §8.2 提到「升级脚本模板」；[`0025`](./0025-pg-kernel-emitter-impl-plan.md) §6 Phase 5 的交付项只要求 `.control` + `holtfs--<ver>.sql`，本阶段按 impl-plan 执行。
+
+**事实**：`holtfs kernel package` 只发射当前版本的完整安装脚本；`ALTER EXTENSION holtfs UPDATE`
+需要 `holtfs--<old>--<new>.sql`，因此跨版本升级目前只能 `DROP EXTENSION` 后重装（会删除 managed
+表，破坏数据）。
+
+**当前影响有限的原因**：包内所有 DDL 都是幂等的（`CREATE TABLE IF NOT EXISTS`、约束
+`DROP ... IF EXISTS` + `ADD`、迁移行 `ON CONFLICT DO NOTHING`、函数 `CREATE OR REPLACE`、控制行
+upsert），把同一份 `holtfs--<new>.sql` 作为升级脚本手工执行即可完成等价升级；缺的只是 PG 识别
+的 `<old>--<new>` 文件名与自动化。
+
+**重新评估的触发条件**：第一次需要跨版本原地升级（`ALTER EXTENSION holtfs UPDATE`）时。修复
+形态：让打包器接受 `--previous-version`，发射内容相同、仅文件名不同的
+`holtfs--<old>--<new>.sql`，并在 `manifest.json` 登记。
 
 ## Cross-references
 

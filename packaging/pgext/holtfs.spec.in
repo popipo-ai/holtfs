@@ -1,0 +1,42 @@
+# RPM spec template (draft) for the HoltFS pure-SQL PostgreSQL extension.
+# Fill @VERSION@ from the `holtfs kernel package` manifest, then build with
+# `rpmbuild -bb holtfs.spec` on a machine that also ships the generated
+# `holtfs.control` and `holtfs--@VERSION@.sql` as sources.
+
+Name:           holtfs
+Version:        @VERSION@
+Release:        1%{?dist}
+Summary:        Transactional virtual filesystem kernel for AI agents (PostgreSQL)
+
+License:        MIT OR Apache-2.0
+URL:            https://github.com/popipo-ai/holtfs
+BuildArch:      noarch
+
+Source0:        holtfs--%{version}.sql
+Source1:        holtfs.control
+Source2:        post_install_grants.sql
+
+Requires:       postgresql-server >= 15
+
+%description
+HoltFS ships a transactional virtual filesystem as a pure-SQL PostgreSQL
+extension. The package installs only a control file and one versioned SQL
+script: no shared library, no C code, no client binary. Installing the
+extension does not grant access to any role; run post_install_grants.sql to
+bind a least-privilege runtime role.
+
+%prep
+
+%build
+
+%install
+install -D -m 0644 %{SOURCE1} %{buildroot}%{_datadir}/pgsql/extension/holtfs.control
+install -D -m 0644 %{SOURCE0} %{buildroot}%{_datadir}/pgsql/extension/holtfs--%{version}.sql
+install -D -m 0644 %{SOURCE2} \
+    %{buildroot}%{_datadir}/holtfs/post_install_grants.sql
+%files
+%{_datadir}/pgsql/extension/holtfs.control
+%{_datadir}/pgsql/extension/holtfs--%{version}.sql
+%{_datadir}/holtfs/post_install_grants.sql
+
+%changelog

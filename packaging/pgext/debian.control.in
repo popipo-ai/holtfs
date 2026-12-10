@@ -1,0 +1,17 @@
+Source: holtfs
+Section: database
+Priority: optional
+Maintainer: HoltFS maintainers <maintainers@holtfs.dev>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: postgresql-holtfs
+Architecture: all
+Depends: postgresql-15 | postgresql-16 | postgresql-17
+Description: Transactional virtual filesystem kernel for AI agents (PostgreSQL)
+ HoltFS ships a transactional virtual filesystem as a pure-SQL PostgreSQL
+ extension. The package installs only a control file and one versioned SQL
+ script: no shared library, no C code, no client binary. Installing the
+ extension does not grant access to any role; run post_install_grants.sql to
+ bind a least-privilege runtime role.
