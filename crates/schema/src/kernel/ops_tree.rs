@@ -558,8 +558,8 @@ BEGIN
         pg_catalog.jsonb_build_object(
             'node', {schema_q}."_node_json"({node_json_args}),
             'path', {schema_q}."_path_of"(p_ws, b."id"),
-            'line', b."line_no",
-            'text', b."line"
+            'line_number', b."line_no",
+            'line', b."line"
         ) ORDER BY b."id", b."line_no"
     )
     INTO v_result

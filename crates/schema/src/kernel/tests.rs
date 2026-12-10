@@ -567,6 +567,46 @@ fn extract_control_payload(sql: &str) -> Option<String> {
     Some(sql[start..end].replace("''", "'"))
 }
 
+/// `op_grep` 的行级 JSON 键必须与 `holtfs_core::GrepHit` 的 serde 形状一致；
+/// `line`/`text` 的历史偏差会让 `PgRpcAdapter::grep` 在反序列化时失败。
+#[test]
+fn grep_result_keys_match_the_core_hit_shape() {
+    let cfg = KernelEmitConfig::from_layout("holtfs", &DbLayout::managed()).expect("valid");
+    let bundle = PgKernelEmitter::emit(&cfg).expect("emit");
+    assert!(
+        bundle.kernel_sql.contains(r#"'line_number', b."line_no""#),
+        "op_grep must emit `line_number`"
+    );
+    assert!(
+        bundle.kernel_sql.contains(r#"'line', b."line""#),
+        "op_grep must emit `line`"
+    );
+    assert!(
+        !bundle.kernel_sql.contains(r#"'text', b."line""#),
+        "op_grep must not emit the legacy `text` key"
+    );
+}
+
+/// schema/0005 §3.2：current_only 回执的未知版本必须 fail-closed，而不是把
+/// `version=2` 当成有效快照返回。四个回执读取点全部要带版本门。
+#[test]
+fn current_only_receipt_replays_validate_the_version_gate() {
+    let layout = emit_current_only_fixture("host_co")
+        .expect("bound-current-only fixture")
+        .layout;
+    let cfg = KernelEmitConfig::from_layout("holtfs", &layout).expect("valid layout");
+    let bundle = PgKernelEmitter::emit(&cfg).expect("emit current_only kernel");
+    assert_eq!(
+        bundle
+            .kernel_sql
+            .matches("current_only_result'->>'version', '') <> '1'")
+            .count(),
+        4,
+        "create_node / write_content / edit_text / lookup_write_result must all gate the receipt \
+         version"
+    );
+}
+
 #[test]
 fn control_upsert_sql_rejects_invalid_schema_identifiers() {
     let cfg = KernelEmitConfig::from_layout("holtfs", &DbLayout::managed()).expect("valid config");

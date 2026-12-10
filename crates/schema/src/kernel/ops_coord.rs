@@ -611,7 +611,7 @@ BEGIN
                         PERFORM {schema_q}."_raise_fs_error"(
                             '{not_found}', 'not_found',
                             'parent path not found: ' || COALESCE(v_parent_path, ''),
-                            'create the parent directory first', NULL, NULL, false
+                            'create the parent directory first', v_parent_path, NULL, false
                         );
                     END IF;
                 END IF;
@@ -679,7 +679,7 @@ BEGIN
                         PERFORM {schema_q}."_raise_fs_error"(
                             '{not_found}', 'not_found',
                             'parent path not found: ' || COALESCE(v_parent_path, ''),
-                            'create the parent directory first', NULL, NULL, false
+                            'create the parent directory first', v_parent_path, NULL, false
                         );
                     END IF;
                 END IF;
@@ -712,7 +712,7 @@ BEGIN
                     PERFORM {schema_q}."_raise_fs_error"(
                         '{not_found}', 'not_found',
                         'move destination parent not found: ' || COALESCE(v_parent_path, ''),
-                        NULL, NULL, NULL, false
+                        NULL, v_parent_path, NULL, false
                     );
                 END IF;
             END IF;
@@ -1338,7 +1338,7 @@ BEGIN
                 PERFORM {schema_q}."_raise_fs_error"(
                     'P0101', 'not_found',
                     'upload destination parent not found: ' || COALESCE(v_parent_path, ''),
-                    'create the destination directory first', NULL, NULL, false
+                    'create the destination directory first', v_parent_path, NULL, false
                 );
             END IF;
         END IF;

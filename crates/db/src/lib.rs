@@ -18,5 +18,5 @@ mod shared;
 pub mod sqlite;
 mod staging;
 
-pub use postgres::PostgresAdapter;
+pub use postgres::{PgRpcAdapter, PostgresAdapter, SUPPORTED_KERNEL_CONTRACT_VERSION};
 pub use sqlite::SqliteAdapter;

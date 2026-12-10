@@ -511,6 +511,36 @@ fn emit_create_node(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
             .to_string()
     };
 
+    let replay_block = if ctx.refs.profile() == RevisionChain::Full {
+        r"            v_node := v_detail->'result_node';
+            IF v_node IS NOT NULL THEN
+                RETURN v_node;
+            END IF;
+"
+        .to_string()
+    } else {
+        format!(
+            r#"            IF p_kind = 'file' THEN
+                v_node := v_detail->'current_only_result'->'node';
+                IF v_node IS NULL
+                    OR COALESCE(v_detail->'current_only_result'->>'version', '') <> '1' THEN
+                    PERFORM {schema_q}."_raise_fs_error"(
+                        'P0120', 'internal',
+                        'current_only create replay is missing or has an unknown result receipt',
+                        'the op_log idempotency record is corrupted',
+                        NULL, 'op_log_detail', false
+                    );
+                END IF;
+                RETURN v_node;
+            END IF;
+            v_node := v_detail->'result_node';
+            IF v_node IS NOT NULL THEN
+                RETURN v_node;
+            END IF;
+"#
+        )
+    };
+
     let declare_content =
         "    v_content_text text;\n    v_content_key text;\n    v_storage text;\n";
 
@@ -588,15 +618,7 @@ DECLARE
                     NULL, 'idempotency_key', false
                 );
             END IF;
-            v_node := v_detail->'current_only_result'->'node';
-            IF v_node IS NOT NULL THEN
-                RETURN v_node;
-            END IF;
-            v_node := v_detail->'result_node';
-            IF v_node IS NOT NULL THEN
-                RETURN v_node;
-            END IF;
-            IF v_node_id IS NOT NULL THEN
+{replay_block}            IF v_node_id IS NOT NULL THEN
                 RETURN {schema_q}."op_get_node"(p_ws, v_node_id, true);
             END IF;
             PERFORM {schema_q}."_raise_fs_error"(
@@ -888,10 +910,11 @@ fn emit_write_content(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
                 );
             END IF;
             v_node := v_detail->'current_only_result'->'node';
-            IF v_node IS NULL THEN
+            IF v_node IS NULL
+                OR COALESCE(v_detail->'current_only_result'->>'version', '') <> '1' THEN
                 PERFORM {schema_q}."_raise_fs_error"(
                     'P0120', 'internal',
-                    'current_only write replay is missing its result receipt',
+                    'current_only write replay is missing or has an unknown result receipt',
                     'the op_log idempotency record is corrupted', NULL, 'op_log_detail', false
                 );
             END IF;
@@ -1290,10 +1313,11 @@ fn emit_edit_text(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
                 );
             END IF;
             v_node := v_detail->'current_only_result'->'node';
-            IF v_node IS NULL THEN
+            IF v_node IS NULL
+                OR COALESCE(v_detail->'current_only_result'->>'version', '') <> '1' THEN
                 PERFORM {schema_q}."_raise_fs_error"(
                     'P0120', 'internal',
-                    'current_only edit replay is missing its result receipt',
+                    'current_only edit replay is missing or has an unknown result receipt',
                     'the op_log idempotency record is corrupted', NULL, 'op_log_detail', false
                 );
             END IF;

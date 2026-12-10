@@ -28,6 +28,20 @@ impl<'a> PostgresWriteConnection<'a> {
             } else {
                 "unknown"
             };
+            // 批次句柄：core 的 `begin_batch` 传递 `Transaction<'static, Postgres>`；
+            // 在其上再 `begin()` 由 sqlx 发出 `SAVEPOINT`（事务深度 > 1）。
+            if host.is::<sqlx::Transaction<'static, sqlx::Postgres>>() {
+                let batch = host
+                    .downcast_mut::<sqlx::Transaction<'static, sqlx::Postgres>>()
+                    .ok_or_else(|| {
+                        FsError::new(ErrorCode::Internal, "batch handle type check drifted")
+                    })?;
+                return batch
+                    .begin()
+                    .await
+                    .map(Self::Host)
+                    .map_err(|error| map_db_err("begin host savepoint", &error));
+            }
             let connection = host
                 .downcast_mut::<sqlx::postgres::PgConnection>()
                 .ok_or_else(|| FsError::dialect_mismatch(Dialect::Postgres, actual))?;

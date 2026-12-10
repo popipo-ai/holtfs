@@ -15,5 +15,7 @@ mod conn;
 mod locks;
 mod plan;
 mod row;
+mod rpc_adapter;
 
 pub use adapter::PostgresAdapter;
+pub use rpc_adapter::{PgRpcAdapter, SUPPORTED_KERNEL_CONTRACT_VERSION};
