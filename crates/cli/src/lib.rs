@@ -12,6 +12,7 @@ pub mod config;
 pub mod demo;
 pub mod doctor;
 mod kernel;
+pub mod mcp;
 mod migration;
 mod shell;
 
@@ -67,6 +68,24 @@ pub enum Command {
         /// Execute one source and exit instead of starting the interactive shell.
         #[arg(short = 'c', long = "command", value_name = "SOURCE")]
         source: Option<String>,
+    },
+    /// Serve the restricted workspace surface as a standard stdio MCP server.
+    Mcp {
+        /// Workspace UUID bound for the complete MCP session.
+        #[arg(long)]
+        workspace: uuid::Uuid,
+        /// Actor identity recorded on every write.
+        #[arg(long, default_value = "agent:holtfs-mcp/session")]
+        actor: String,
+        /// Write policy enforced by every MCP tool.
+        #[arg(long, value_enum, default_value = "direct")]
+        write_mode: mcp::McpWriteMode,
+        /// Permit `holtfs_staging(action = "commit")` without host approval.
+        #[arg(long)]
+        allow_staging_commit: bool,
+        /// Maximum UTF-8 characters of bash/diff text output per tool call.
+        #[arg(long, default_value = "16000", value_name = "N")]
+        max_output_chars: std::num::NonZeroUsize,
     },
 }
 
@@ -201,6 +220,19 @@ pub async fn execute(cli: &Cli) -> Result<CommandResult, FsError> {
         Command::Sh { workspace, source } => {
             let config = config::load(&cli.config)?;
             shell::run(config, *workspace, source.as_deref()).await
+        }
+        Command::Mcp {
+            workspace,
+            actor,
+            write_mode,
+            allow_staging_commit,
+            max_output_chars,
+        } => {
+            let config = config::load(&cli.config)?;
+            let options = mcp::McpOptions::new(*write_mode)
+                .with_allow_staging_commit(*allow_staging_commit)
+                .with_max_output_chars(*max_output_chars);
+            mcp::run(config, *workspace, actor, options).await
         }
     }
 }

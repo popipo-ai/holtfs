@@ -4,7 +4,7 @@
 
 P7 已落地： [0019 能力档位](../specs/feat/0019-bound-capability-profiles-design.md)（Implemented）、[0021 接管流程](../specs/feat/0021-adoption-scan-and-skill-design.md)（Implemented；operator 侧 skill 见 [`../skills/holtfs-adoption/`](../skills/holtfs-adoption/SKILL.md)）、[0022 实施计划与 R1–R10 验收](../specs/feat/0022-p7-current-only-impl-plan.md)；逻辑字段与结果载荷以 [current_only layout v2 契约](../specs/schema/0005-current-only-layout-contract.md) 为准。
 
-P8 与 PG 函数内核已落地：[0023 原生 OSS 实施计划](../specs/feat/0023-p8-native-oss-impl-plan.md)（Implemented）、[0024 PG 静态函数内核设计](../specs/feat/0024-pg-kernel-emitter-design.md)（Implemented）、[0025 六阶段实施计划](../specs/feat/0025-pg-kernel-emitter-impl-plan.md)（Implemented）；零 FFI 客户端见 [`../sdk-pg/README.md`](../sdk-pg/README.md)，入口决策与写模式见 [`../skills/holtfs/SKILL.md`](../skills/holtfs/SKILL.md)。
+P8 与 PG 函数内核已落地：[0023 原生 OSS 实施计划](../specs/feat/0023-p8-native-oss-impl-plan.md)（Implemented）、[0024 PG 静态函数内核设计](../specs/feat/0024-pg-kernel-emitter-design.md)（Implemented）、[0025 六阶段实施计划](../specs/feat/0025-pg-kernel-emitter-impl-plan.md)（Implemented）、[0026 Follow-up 三阶段](../specs/feat/0026-pg-kernel-followup-impl-plan.md)（Implemented）。零 FFI 薄客户端见 [`../sdk-pg/`](../sdk-pg/README.md)（TypeScript）、[`../sdk-py-pg/`](../sdk-py-pg/README.md)（Python）、[`../sdk-go-pg/`](../sdk-go-pg/README.md)（Go）；`holtfs mcp` 标准 stdio MCP Server 的入口决策、写模式与审批闸门见 [`../skills/holtfs/SKILL.md`](../skills/holtfs/SKILL.md) 与 [`../skills/holtfs/recipes.md`](../skills/holtfs/recipes.md) §12。
 
 ## Guides
 

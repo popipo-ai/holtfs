@@ -219,3 +219,74 @@ literal.
 
 `writeMode: "readonly"` refuses every write before touching the database. Use it
 for retrieval-only agents.
+
+## 12. Connect an MCP host with `holtfs mcp`
+
+When the host speaks MCP (Claude Code, Cursor, Codex, or any stdio client), run
+the Rust CLI directly — no Node/Python runtime, no native addon:
+
+```json
+{
+  "mcpServers": {
+    "holtfs": {
+      "command": "holtfs",
+      "args": [
+        "mcp",
+        "--workspace", "0198c511-4328-7a41-8ea2-cb554956d245",
+        "--database-url", "postgres://app@127.0.0.1/host",
+        "--write-mode", "staging"
+      ]
+    }
+  }
+}
+```
+
+The server exposes six tools: `holtfs_bash`, `holtfs_edit`, `holtfs_diff`,
+`holtfs_savepoint`, `holtfs_undo_to`, and `holtfs_staging`. stdout carries only
+JSON-RPC responses; diagnostics stay on stderr.
+
+**Write modes** (`--write-mode`):
+
+- `direct` — reads and writes hit the workspace immediately. `holtfs_savepoint`
+  + `holtfs_undo_to` can roll a whole turn back (`undo_to` is direct-only).
+- `staging` — reads pass through, while a single simple write command
+  (`mkdir`, `mv`, `rm`, `restore`, `echo >` / `echo >>`) and `holtfs_edit`
+  enter a session-local staging session. External readers see nothing until
+  commit. Complex write pipelines and `cp`/`undo` are refused with
+  `unsupported`; use one step per call or `holtfs_edit`.
+- `readonly` — every write command and `holtfs_edit` / `holtfs_undo_to` is
+  refused before touching the database (`unsupported`,
+  `constraint: "write_mode_readonly"`).
+
+**Approval gate**: staging commit is off by default. `holtfs_staging` with
+`action: "info"` reports `session_id` / `status` / `expires_at`, and `abort`
+discards the batch. The host enables `action: "commit"` only by restarting the
+server with `--allow-staging-commit`; otherwise the tool returns
+`unsupported` / `staging_commit_requires_host_approval`.
+
+`--max-output-chars <N>` (default 16000) truncates `holtfs_bash` / `holtfs_diff` text
+output on UTF-8 character boundaries and sets `truncated: true` in the JSON payload.
+
+### Python and Go zero-FFI `with_tx` comparison
+
+The same kernel-first transaction rule applies outside Rust:
+
+```python
+# Python: psycopg 3 / asyncpg
+scoped = client.with_tx(tx_conn)   # SAVEPOINT holtfs_op_<n> per kernel call
+await scoped.write("/reports/daily.md", b"# Daily\n")
+await tx_conn.commit()             # business row + file commit together
+```
+
+```go
+// Go: pgx/v5 or database/sql
+scoped := client.WithTx(holtfspg.PgxTxExecutor(tx))
+_, err := scoped.Write(ctx, "/reports/daily.md", []byte("# Daily\n"),
+    holtfspg.WriteOptions{})
+if err != nil { return err }
+return tx.Commit(ctx)              // business row + file commit together
+```
+
+Both clients never run DDL; provision the kernel with `holtfs migrate up`
+first. A kernel refusal rolls back only its own savepoint, so the host
+transaction remains usable.

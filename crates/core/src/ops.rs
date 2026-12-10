@@ -22,9 +22,9 @@ use crate::{
     path::WorkspacePath,
     ports::{ByteStream, DbAdapter, StorageAdapter},
     types::{
-        Actor, ContentDigest, ContentWriteResult, CurrentContent, DbReadCtx, GrepHit, NewRevision,
-        Node, NodeEntry, NodeKind, ObjectLease, ObjectLocator, OpCtx, OpEntry, OpFilter, Revision,
-        RevisionContent, RevisionStatus, SemanticFingerprint,
+        Actor, ContentDigest, ContentOwnership, ContentWriteResult, CurrentContent, DbReadCtx,
+        GrepHit, NewRevision, Node, NodeEntry, NodeKind, ObjectLease, ObjectLocator, OpCtx,
+        OpEntry, OpFilter, Revision, RevisionContent, RevisionStatus, SemanticFingerprint,
     },
 };
 
@@ -289,31 +289,58 @@ pub async fn read_content(
     let current = db.read_current(node.id, read_ctx).await?;
     // 两态（0019 §3.2）：full 档是真实 revision；current_only 档是当前内容快照。
     // ownership 随每次读取返回，locator 重建无需新增查询（0015 §2.1）。
-    let (content, size_bytes, mime_type, ownership) = match &current {
-        CurrentContent::Versioned(rev) => (
-            &rev.content,
-            rev.size_bytes,
-            &rev.mime_type,
-            rev.content_ownership,
-        ),
-        CurrentContent::Unversioned(snapshot) => (
-            &snapshot.content,
-            snapshot.size_bytes,
-            &snapshot.mime_type,
-            snapshot.content_ownership,
-        ),
-    };
+    match &current {
+        CurrentContent::Versioned(rev) => {
+            read_stored_content(
+                storage,
+                &rev.content,
+                rev.size_bytes,
+                &rev.mime_type,
+                rev.content_ownership,
+                Some(node.id),
+            )
+            .await
+        }
+        CurrentContent::Unversioned(snapshot) => {
+            read_stored_content(
+                storage,
+                &snapshot.content,
+                snapshot.size_bytes,
+                &snapshot.mime_type,
+                snapshot.content_ownership,
+                Some(node.id),
+            )
+            .await
+        }
+    }
+}
+
+/// Materialize a stored content reference, whether inline text or an external object.
+///
+/// Shared by current-content reads and historical revision reads so both paths apply the same
+/// managed/borrowed locator rule and the same size bound.
+pub(crate) async fn read_stored_content(
+    storage: &dyn StorageAdapter,
+    content: &RevisionContent,
+    size_bytes: i64,
+    mime_type: &str,
+    ownership: ContentOwnership,
+    node_id: Option<Uuid>,
+) -> Result<FileContent, FsError> {
     match content {
         RevisionContent::Inline { text } => Ok(FileContent {
             data: Bytes::copy_from_slice(text.as_bytes()),
-            mime_type: mime_type.clone(),
+            mime_type: mime_type.to_string(),
             inline: true,
         }),
         RevisionContent::External { content_key } => {
             let revision_size = u64::try_from(size_bytes).map_err(|_| {
                 FsError::new(
                     ErrorCode::Internal,
-                    format!("content of {} has a negative size", node.id),
+                    match node_id {
+                        Some(node_id) => format!("content of {node_id} has a negative size"),
+                        None => "revision content has a negative size".to_string(),
+                    },
                 )
             })?;
             let max_bytes = NonZeroU64::new(revision_size.max(1)).ok_or_else(|| {
@@ -326,7 +353,7 @@ pub async fn read_content(
             let data = storage.get(&locator, None, max_bytes).await?;
             Ok(FileContent {
                 data,
-                mime_type: mime_type.clone(),
+                mime_type: mime_type.to_string(),
                 inline: false,
             })
         }

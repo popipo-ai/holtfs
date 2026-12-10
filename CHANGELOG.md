@@ -20,6 +20,9 @@ All notable changes to this project will be documented in this file. See [conven
 - `PgRpcAdapter`：每个 `DbAdapter` 方法单 RTT 转为 `SELECT "<schema>"."op_*"(…)`，宿主事务内自动 `SAVEPOINT`，复跑既有 PG 三臂契约矩阵、混部并发、`layout_gates` 与 PG 15/16/17 回归
 - `pg_tle`（Supabase `database.dev`）与 Pigsty `pgext` 纯 SQL 扩展打包：非 superuser 安装、`post_install_grants.sql` 与运行时最小权限实测
 - 零 FFI TypeScript 薄客户端 `@holtfs/pg`：纯 TypeScript、零原生编译；`pg.Pool` / `withTx(pg | Drizzle)` 自动 `SAVEPOINT`；原生 S3 / OSS / Supabase / memory storage 适配器与 `Managed | Borrowed` locator 防线；`HoltFsBash`（同 18 内建 + `edit`/`diff`/`savepoint`/`undo --to`、`readonly|staging|direct` 写模式、`registerCommand`）与 `createHoltfsBashTool`（Vercel AI SDK / JSON-Schema + 提示词 + 输出预算）
+- 零 FFI Python 薄客户端 `holtfs-pg`：纯 `py3-none-any` wheel、零 Rust/C 编译；`psycopg` 3 与 `asyncpg` 双驱动、`with_tx` 自动 `SAVEPOINT`、四 storage 后端、虚拟 Bash 与 OpenAI/Anthropic/LangGraph tool 工厂（0026 Phase 1）
+- 零 FFI Go 薄客户端 `sdk-go-pg`：`CGO_ENABLED=0` 跨平台纯 Go、仅依赖 `pgx/v5`；`pgxpool` / `pgx.Tx` / `database/sql` 四种 executor、`WithTx` 自动 `SAVEPOINT`、标准 JSON-Schema Bash tool（0026 Phase 2）
+- `holtfs mcp`：标准 stdio（newline-delimited JSON-RPC 2.0）MCP Server，版本协商 `2025-11-25` / `2025-03-26` / `2024-11-05`；6 个受限工具（`holtfs_bash` / `holtfs_edit` / `holtfs_diff` / `holtfs_savepoint` / `holtfs_undo_to` / `holtfs_staging`）、`direct|staging|readonly` 写模式、会话内 staging shadow（同路径 append/edit 顺序组合且提交前完全不可见）、默认关闭的 staging commit 人工审批闸门、有界传输帧与 UTF-8 字符级 bash/diff 输出预算（0026 Phase 3）
 - P5 `savepoint` / `undo_to` 会话级回滚进入 PG 函数内核（`abort` 策略单事务原子）
 - 能力发现 `capabilities()`：core → facade → FFI → Go/Node/Python 四端
 - bound `current_only` 能力档位：门禁收窄、fixture、12 组合契约矩阵、doctor 分支、真实 PG 的 SDK 契约验收

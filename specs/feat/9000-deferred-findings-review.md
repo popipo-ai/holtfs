@@ -160,6 +160,26 @@ upsert），把同一份 `holtfs--<new>.sql` 作为升级脚本手工执行即�
 形态：让打包器接受 `--previous-version`，发射内容相同、仅文件名不同的
 `holtfs--<old>--<new>.sql`，并在 `manifest.json` 登记。
 
+## D-010 · MCP 写命令分类与 shell registry 是两份手写列表
+
+**来源**：0026 Phase 3 独立 review。
+
+**事实**：`crates/cli/src/mcp.rs` 的 `is_write_command` 硬编码
+`mkdir/mv/cp/rm/restore/undo`，而真实命令集由 `holtfs_shell::CommandRegistry::builtins()`
+（`crates/shell/src/commands/mod.rs`）注册。当前两份列表一致，且 `commands_doc_covers_the_registry`
+钉死了文档与 registry；但两者之间没有一致性测试。
+
+**风险**：未来新增一个 mutating builtin 而忘记同步 `is_write_command` 时，`readonly` / `staging`
+模式会经 `Shell::exec` 直接执行它，绕过写模式闸门。
+
+**不在这里修复的理由**：正确形态是让 `CommandRegistry` 暴露每个 handler 的 mutating 元数据并
+由 registry 派生分类；这会改动 shell 公开面与全部 handler 注册点，超出 0026 Phase 3 的
+CLI/MCP 范围。
+
+**重新评估的触发条件**：下一次新增 shell 内建命令时。修复形态：`CommandHandler` 增加
+`fn is_mutating(&self) -> bool`（或 registry 注册表携带 flag），`is_write_command` 改为查询
+registry，并加一个遍历 `builtins()` 的表驱动测试。
+
 ## Cross-references
 
 - ← [`schema/0003-name-integrity-contract`](../schema/0003-name-integrity-contract.md) D3-2（D-001 的来源）

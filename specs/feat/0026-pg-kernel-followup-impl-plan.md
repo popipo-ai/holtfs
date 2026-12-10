@@ -1,6 +1,6 @@
 # 0026-pg-kernel-followup-impl-plan —— Python/Go 零 FFI 薄客户端与 `holtfs mcp` 实施计划
 
-Status: Draft · Owner: holtfs 团队 · Created: 2026-12-10
+Status: Implemented · Owner: holtfs 团队 · Created: 2026-12-10
 Depends on: [0024-pg-kernel-emitter-design](./0024-pg-kernel-emitter-design.md)（Implemented）、[0025-pg-kernel-emitter-impl-plan](./0025-pg-kernel-emitter-impl-plan.md)（Implemented）、[ADR-0013](../../docs/adr/0013-pg-static-function-kernel.md)
 
 ---
