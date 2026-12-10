@@ -228,6 +228,22 @@ HoltFS 是**能力沙箱（Capability Sandbox）**，不是执行沙箱（Execut
 
 ---
 
+## Agent Skills（让编程 Agent 直接替你接入 HoltFS）
+
+可在 Claude Code、Cursor、Codex 或任意支持 Agent Skills 规范的客户端中直接安装本仓库的 Skill：
+
+```sh
+npx skills add popipo-ai/holtfs
+```
+
+| Skill | 适用场景 | 入口 |
+|---|---|---|
+| **`holtfs-integrate`** | 让你的编程 Agent 直接把 HoltFS 接入业务项目或 MCP 宿主（场景适配判断、PG 内核安装、最小权限角色、`@holtfs/pg` / `holtfs-pg` / `sdk-go-pg` / `holtfs mcp` 代码接入与端到端验收） | [skills/holtfs-integrate/SKILL.md](skills/holtfs-integrate/SKILL.md) |
+| **`holtfs`** | 运行时工作区契约，给已在 HoltFS 工作区中工作的 AI Agent 使用（命令集、错误自愈与场景配方） | [skills/holtfs/SKILL.md](skills/holtfs/SKILL.md) |
+| **`holtfs-adoption`** | 原地接管存量 PostgreSQL 文件表的运维流程（`bound` 布局） | [skills/holtfs-adoption/SKILL.md](skills/holtfs-adoption/SKILL.md) |
+
+---
+
 ## 零依赖本地体验（CLI & SQLite）
 
 无需安装 PostgreSQL 或 Docker，即可在本地快速体验：
@@ -255,7 +271,7 @@ cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db mcp \
 ## 文档、ADR 与设计规范
 
 - **文档索引**：[docs/index.md](docs/index.md) —— SDK 指南、错误码手册（[docs/errors.md](docs/errors.md)）、Agent 信任边界、威胁模型（[THREAT_MODEL.md](THREAT_MODEL.md)）
-- **Agent Skill 契约**：[skills/holtfs/SKILL.md](skills/holtfs/SKILL.md) —— 命令参考、错误自愈手册与场景配方
+- **Agent Skills**：[holtfs-integrate](skills/holtfs-integrate/SKILL.md)（编程 Agent 一键接入）、[holtfs](skills/holtfs/SKILL.md)（运行时工作区契约）、[holtfs-adoption](skills/holtfs-adoption/SKILL.md)（存量 PG 表原地接管）
 - **纯 SQL PostgreSQL 扩展打包**：[packaging/pgext/README.md](packaging/pgext/README.md)（`pg_tle` + Pigsty `pgext`）
 - **存量业务表原地接管示例**：[examples/legacy-adoption/README.md](examples/legacy-adoption/README.md)
 - **架构决策记录（ADR）**：[docs/adr/](docs/adr/README.md) —— 重点包括 [ADR-0001](docs/adr/0001-library-not-mount.md)（库形态而非挂载）、[ADR-0011](docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)（列级 `bound` 门禁）、[ADR-0012](docs/adr/0012-capability-profiles-not-migration-tools.md)（`current_only` 能力档位）以及 [ADR-0013](docs/adr/0013-pg-static-function-kernel.md)（PG 静态函数内核与零 FFI 客户端）
