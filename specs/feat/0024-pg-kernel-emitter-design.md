@@ -326,7 +326,8 @@ PostgreSQL 中任何未捕获的 `RAISE EXCEPTION` 都会使当前事务进入 `
 
 ### 8.2 Pigsty `pgext`（纯 SQL 扩展）
 
-- 产出标准 PG 扩展文件：`holtfs.control`（`trusted = true`、`relocatable = false`、`schema = 'holtfs'`）+ `holtfs--<ver>.sql` + 升级脚本模板；
+- 产出标准 PG 扩展文件：`holtfs.control`（`trusted = true`、`superuser = false`、`relocatable = false`、`schema = 'holtfs'`）+ `holtfs--<ver>.sql` + 升级脚本模板；
+- `superuser = false` 是必需的：只有它让**安装者本人**执行扩展脚本并拥有扩展对象；若沿用默认 `superuser = true`，PostgreSQL 会以 bootstrap superuser 身份运行脚本，非 superuser 的数据库 owner 随后无法执行 `post_install_grants.sql`，也无法把函数授权给 runtime 角色（Phase 5 容器实测证据）；
 - 对应 `pgext` 目录形态：`kind=puresql`、`lang=SQL`、`has_lib=false`、`has_bin=false`、`need_ddl=true`；
 - 非 superuser 的数据库 owner 可直接执行 `CREATE EXTENSION holtfs;`。
 

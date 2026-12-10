@@ -254,3 +254,236 @@ async fn emit_is_deterministic_for_all_three_arms_and_rejects_invalid_input() ->
 
     Ok(())
 }
+
+fn package_cli(
+    url: &str,
+    schema: &str,
+    layout: &Path,
+    role: Option<&str>,
+    version: Option<&str>,
+    out: &Path,
+    json: bool,
+) -> Cli {
+    let mut args = vec![
+        "holtfs".to_string(),
+        "--database-url".to_string(),
+        url.to_string(),
+        "--database-schema".to_string(),
+        schema.to_string(),
+        "--database-layout".to_string(),
+        layout.display().to_string(),
+        "kernel".to_string(),
+        "package".to_string(),
+        "--out".to_string(),
+        out.display().to_string(),
+    ];
+    if let Some(role) = role {
+        args.push("--runtime-role".to_string());
+        args.push(role.to_string());
+    }
+    if let Some(version) = version {
+        args.push("--version".to_string());
+        args.push(version.to_string());
+    }
+    if json {
+        args.push("--json".to_string());
+    }
+    Cli::try_parse_from(&args).expect("parse kernel package")
+}
+
+async fn package_artifacts(out: &Path, version: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+    let files = [
+        "manifest.json".to_string(),
+        "pgtle/pgtle_extension.sql".to_string(),
+        "pgtle/post_install_grants.sql".to_string(),
+        "pgext/holtfs.control".to_string(),
+        format!("pgext/holtfs--{version}.sql"),
+        "pgext/post_install_grants.sql".to_string(),
+    ];
+    let mut artifacts = BTreeMap::new();
+    for file in files {
+        let bytes = tokio::fs::read(out.join(&file))
+            .await
+            .with_context(|| format!("read package artifact {file}"))?;
+        artifacts.insert(file, bytes);
+    }
+    Ok(artifacts)
+}
+
+#[tokio::test]
+async fn package_is_offline_deterministic_and_complete() -> Result<()> {
+    let fixture_dir = TempDir::new().context("temporary layout directory")?;
+    let managed = managed_layout_file(&fixture_dir).await?;
+    let url = "postgres://postgres@localhost/placeholder";
+
+    // 默认版本即 crate 版本；同配置两次发射逐字节一致。
+    let out = TempDir::new().context("temporary package directory")?;
+    let cli = package_cli(url, "holtfs", &managed, None, None, out.path(), true);
+    let result = execute(&cli).await.context("kernel package")?;
+    ensure!(result.exit_code() == 0, "kernel package exit code");
+
+    let version = env!("CARGO_PKG_VERSION");
+    let first = package_artifacts(out.path(), version).await?;
+    let extension_sql = String::from_utf8(first["pgtle/pgtle_extension.sql"].clone())
+        .context("pg_tle package is UTF-8")?;
+    ensure!(
+        extension_sql.contains("pgtle.install_extension('holtfs'"),
+        "pg_tle package must register the extension"
+    );
+    ensure!(
+        extension_sql.contains("CREATE SCHEMA IF NOT EXISTS holtfs;"),
+        "pg_tle payload must create the target schema"
+    );
+    let pgext_sql = String::from_utf8(first[&format!("pgext/holtfs--{version}.sql")].clone())
+        .context("pgext SQL is UTF-8")?;
+    ensure!(
+        !pgext_sql.contains("CREATE SCHEMA"),
+        "pgext relies on the control file schema, not CREATE SCHEMA"
+    );
+    let control =
+        String::from_utf8(first["pgext/holtfs.control"].clone()).context("control is UTF-8")?;
+    for needle in [
+        "schema = 'holtfs'",
+        "relocatable = false",
+        "superuser = false",
+        "trusted = true",
+        &format!("default_version = '{version}'"),
+    ] {
+        ensure!(control.contains(needle), "control file is missing {needle}");
+    }
+    let grants = String::from_utf8(first["pgtle/post_install_grants.sql"].clone())
+        .context("grants is UTF-8")?;
+    ensure!(
+        grants.contains("GRANT EXECUTE ON FUNCTION \"holtfs\""),
+        "grants must grant EXECUTE"
+    );
+    ensure!(
+        grants.contains("GRANT SELECT ON TABLE \"holtfs\".\"schema_migrations\""),
+        "grants must include the read-only migration table"
+    );
+
+    let manifest: Value = serde_json::from_slice(&first["manifest.json"])?;
+    ensure!(
+        manifest["managed_schema"] == "holtfs",
+        "manifest managed_schema"
+    );
+    ensure!(
+        manifest["kernel_version"] == version,
+        "manifest kernel_version"
+    );
+    ensure!(
+        manifest["kernel_contract_version"] == 1,
+        "manifest contract version"
+    );
+    ensure!(
+        manifest["function_count"].as_u64().unwrap_or(0) > 0,
+        "manifest function_count"
+    );
+    ensure!(
+        manifest["public_function_count"].as_u64().unwrap_or(0) > 0,
+        "manifest public_function_count"
+    );
+    ensure!(
+        manifest["files"].as_array().is_some_and(|files| files
+            .iter()
+            .any(|file| file == &format!("pgext/holtfs--{version}.sql"))),
+        "manifest must list the versioned pgext SQL"
+    );
+    let report = rendered_json(&result)?;
+    ensure!(report["command"] == "kernel_package", "JSON command");
+
+    let rerun = execute(&cli).await?;
+    ensure!(rerun.exit_code() == 0, "rerun exit code");
+    let second = package_artifacts(out.path(), version).await?;
+    ensure!(
+        first == second,
+        "package artifacts are not byte-deterministic"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_honours_overrides_and_rejects_unsupported_inputs() -> Result<()> {
+    let fixture_dir = TempDir::new().context("temporary layout directory")?;
+    let managed = managed_layout_file(&fixture_dir).await?;
+    let url = "postgres://postgres@localhost/placeholder";
+
+    // --runtime-role / --version 贯穿全部产物。
+    let custom_out = TempDir::new()?;
+    let custom = package_cli(
+        url,
+        "holtfs",
+        &managed,
+        Some("holtfs_app"),
+        Some("9.9.9-rc.1"),
+        custom_out.path(),
+        false,
+    );
+    let result = execute(&custom).await?;
+    ensure!(result.exit_code() == 0, "custom package exit code");
+    let custom_artifacts = package_artifacts(custom_out.path(), "9.9.9-rc.1").await?;
+    let grants = String::from_utf8(custom_artifacts["pgext/post_install_grants.sql"].clone())?;
+    ensure!(
+        grants.contains("\"holtfs_app\""),
+        "grant script must target --runtime-role"
+    );
+    let custom_manifest: Value = serde_json::from_slice(&custom_artifacts["manifest.json"])?;
+    ensure!(
+        custom_manifest["kernel_version"] == "9.9.9-rc.1",
+        "custom version must reach the manifest"
+    );
+
+    // bound 布局不可发布为通用扩展。
+    let bound = format!("{}/full.bound.yaml", layouts_dir());
+    let bound_out = TempDir::new()?;
+    let bound_cli = package_cli(
+        url,
+        "holtfs",
+        Path::new(&bound),
+        None,
+        None,
+        bound_out.path(),
+        false,
+    );
+    let error = execute(&bound_cli)
+        .await
+        .expect_err("bound layout must be rejected");
+    ensure!(
+        error.code == ErrorCode::Unsupported,
+        "bound layout error code"
+    );
+
+    // SQLite 明确拒绝。
+    let sqlite_out = TempDir::new()?;
+    let sqlite = package_cli(
+        "sqlite://local.db",
+        "holtfs",
+        &managed,
+        None,
+        None,
+        sqlite_out.path(),
+        false,
+    );
+    let error = execute(&sqlite).await.expect_err("SQLite must be rejected");
+    ensure!(error.code == ErrorCode::Unsupported, "SQLite error code");
+
+    // 非法版本 / 角色在写盘前被拒绝。
+    for (role, version) in [
+        (None, Some("1..2")),
+        (None, Some("v1/2")),
+        (Some("bad role"), None),
+    ] {
+        let out = TempDir::new()?;
+        let cli = package_cli(url, "holtfs", &managed, role, version, out.path(), false);
+        let error = execute(&cli)
+            .await
+            .expect_err("invalid package input must be rejected");
+        ensure!(
+            error.code == ErrorCode::InvalidInput,
+            "invalid input error code for role={role:?} version={version:?}"
+        );
+    }
+
+    Ok(())
+}

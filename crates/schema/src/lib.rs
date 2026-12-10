@@ -637,7 +637,7 @@ fn shape_drifts(
 ///
 /// 契约 DDL 内无存储过程/触发器/函数，分号不出现于字符串字面量或 dollar-quoting
 /// 中，简单切分即可。若未来迁移含过程体，此函数需升级为语法感知切分。
-fn split_statements(sql: &str) -> Vec<String> {
+pub(crate) fn split_statements(sql: &str) -> Vec<String> {
     sql.split(';')
         .map(|s| {
             s.lines()

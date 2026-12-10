@@ -80,6 +80,21 @@ jobs:
           fi
       - run: make test-contract
 
+  pg-kernel-packaging:
+    name: pure-SQL extension packaging (pg_tle + pgext, non-superuser)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      # 两条真实容器路径：supabase/postgres + pg_tle（非 superuser pgtle_admin 安装）
+      # 与 vanilla postgres:17.6-alpine + PGXS 形态（非 superuser DB owner 直接安装）。
+      # 每个用例内部断言 runtime 角色非 superuser、授权前被拒、control 只读与 doctor 零 FAIL。
+      - run: make test-kernel-packaging
+
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest

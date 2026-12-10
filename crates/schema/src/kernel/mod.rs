@@ -18,6 +18,7 @@ pub mod ops_coord;
 pub mod ops_history;
 pub mod ops_tree;
 pub mod ops_write;
+pub mod packaging;
 
 #[cfg(test)]
 mod tests;

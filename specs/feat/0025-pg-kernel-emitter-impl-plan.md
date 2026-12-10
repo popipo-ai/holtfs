@@ -157,7 +157,7 @@ Depends on: [0024-pg-kernel-emitter-design](./0024-pg-kernel-emitter-design.md)�
     - `pgtle_extension.sql`（含 `managed` 表 DDL + 全部函数 + `holtfs.control['pg_kernel']` 写入，零 `CREATE EXTENSION`、零 `pg_trgm`、零 superuser 依赖）；
     - `post_install_grants.sql`（显式参数化 runtime role 创建/绑定、`USAGE`、`EXECUTE`、最小表 DML、`control` 只读；附 Supabase `service_role` / 自定义最小权限角色示例）。
   - **Pigsty `pgext` 产物**：
-    - `holtfs.control`（`trusted = true`、`relocatable = false`、`schema = 'holtfs'`）+ `holtfs--<ver>.sql`；
+    - `holtfs.control`（`trusted = true`、`superuser = false`、`relocatable = false`、`schema = 'holtfs'`）+ `holtfs--<ver>.sql`；`superuser = false` 必需，否则扩展对象归 bootstrap superuser，非 superuser owner 无法执行 `post_install_grants.sql`；
     - `packaging/pgext/` 下的目录元数据与打包 recipe 草案。
 - **容器实测（纳入 Makefile 目标与 CI job）**：
   - `supabase/postgres`（PG 17 + `pg_tle` 1.4.x / 1.5.x）：非 superuser `pgtle_admin` 安装 → 执行 `post_install_grants.sql` → 非 superuser runtime 角色跑通端到端读写/grep/staging/undo；
