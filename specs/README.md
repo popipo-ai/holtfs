@@ -42,6 +42,7 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 | [feat/0023-p8-native-oss-impl-plan](./feat/0023-p8-native-oss-impl-plan.md) | Impl-plan | Implemented | P8 实施计划：`ObjectLocator` 进 storage port（含 S3 borrowed prefix 修复）→ OssAdapter（OpenDAL services-oss）→ 配置贯穿四端与 parity → 16 组合矩阵 + 真实凭证 smoke + RAM policy → 文档收口 |
 | [feat/0024-pg-kernel-emitter-design](./feat/0024-pg-kernel-emitter-design.md) | Design | Implemented | PG 静态函数内核编译器（`PgKernelEmitter`）与零 FFI 薄客户端契约：三臂静态 PL/pgSQL 生成、`SECURITY INVOKER` 列级隔离、混部锁/指纹/SQLSTATE SSOT、`pg_tle`/Pigsty 打包与端到端虚拟 Bash 接缝（ADR-0013） |
 | [feat/0025-pg-kernel-emitter-impl-plan](./feat/0025-pg-kernel-emitter-impl-plan.md) | Impl-plan | Implemented | 0024 六阶段实施计划：SSOT/静态门禁 → 全量 28 函数发射器 → 控制面接线 → `PgRpcAdapter` 复跑契约矩阵与混部并发 → `pg_tle`/Pigsty 打包 → TypeScript 零 FFI 标杆与端到端虚拟 Bash |
+| [feat/0026-pg-kernel-followup-impl-plan](./feat/0026-pg-kernel-followup-impl-plan.md) | Impl-plan | Draft | 0025 §8 Follow-up 三阶段实施计划：纯 Python 零 FFI 客户端（`holtfs-pg`）→ 纯 Go 零 FFI 客户端（`sdk-go-pg`，`CGO_ENABLED=0`）→ Rust CLI `holtfs mcp` 标准 stdio MCP Server |
 
 ### schema/
 
@@ -82,3 +83,4 @@ HoltFS 的规格说明书目录。所有 spec 供 AI 与人类共同生成/消�
 25. `feat/0023-p8-native-oss-impl-plan.md` — 0015 的实施计划（locator 迁移次序与防线复检、OSS 凭证 CI 接线、16 组合矩阵与真实凭证 smoke）
 26. `feat/0024-pg-kernel-emitter-design.md` — PG 静态函数内核编译器与零 FFI 薄客户端设计（先读 `docs/adr/0013` 与 `docs/research/spike-pg-kernel-emitter.md`）
 27. `feat/0025-pg-kernel-emitter-impl-plan.md` — 0024 的六阶段实施计划（含 D-impl-1..7 与各阶段退出判据）
+28. `feat/0026-pg-kernel-followup-impl-plan.md` — 0025 §8 Follow-up：Python/Go 零 FFI 薄客户端与 `holtfs mcp` 三阶段实施计划
