@@ -1,5 +1,7 @@
 # HoltFS
 
+English | [简体中文](README.zh-CN.md)
+
 **The Filesystem & Shell API for AI Agents — powered by a single PostgreSQL database, no VM sandbox required.**
 
 > ⚠️ **Alpha.** The PostgreSQL static-function kernel (`managed`, `bound-full`, `bound-current-only`), pure-SQL extension packages (`pg_tle` / `pgext`), zero-FFI TypeScript / Python / Go thin clients, `holtfs mcp`, Rust facade/CLI, and legacy FFI SDKs are implemented and verified against real PostgreSQL 15–17 and MinIO/S3. Validate against your target database and object store before production use.
