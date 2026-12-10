@@ -416,10 +416,11 @@ fn emit_lookup_write_result(ctx: &mut EmitCtx<'_>) -> Result<(), FsError> {
         );
     END IF;
     v_node := v_detail->'current_only_result'->'node';
-    IF v_node IS NULL THEN
+    IF v_node IS NULL
+        OR COALESCE(v_detail->'current_only_result'->>'version', '') <> '1' THEN
         PERFORM {schema_q}."_raise_fs_error"(
             'P0120', 'internal',
-            'committed current_only write is missing its result receipt',
+            'committed current_only write is missing or has an unknown result receipt',
             'the op_log idempotency record is corrupted', NULL, 'op_log_detail', false
         );
     END IF;

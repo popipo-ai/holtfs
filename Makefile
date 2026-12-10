@@ -39,6 +39,8 @@ test:
 
 test-contract:
 	@cargo test -p holtfs --test contract_matrix --all-features --locked -- --ignored --nocapture
+	@cargo test -p holtfs --test pg_kernel_mixed --all-features --locked -- --ignored --nocapture
+	@cargo test -p holtfs --test pg_kernel_versions --all-features --locked -- --ignored --nocapture
 	@cargo test -p holtfs --test layout_gates --all-features --locked -- --ignored --nocapture
 	@cargo test -p holtfs-cli --test doctor_contract --all-features --locked -- --ignored --nocapture
 	@cargo test -p holtfs-cli --test adopt_contract --all-features --locked -- --ignored --nocapture
