@@ -23,7 +23,8 @@
     "dist",
     "README.md",
     "LICENSE-APACHE",
-    "LICENSE-MIT"
+    "LICENSE-MIT",
+    "THREAT_MODEL.md"
   ],
   "engines": {
     "node": ">=20.18.1"

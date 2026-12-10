@@ -9,7 +9,7 @@ description = "Zero-FFI async Python client for the HoltFS PostgreSQL function k
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT OR Apache-2.0"
-license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+license-files = ["LICENSE-APACHE", "LICENSE-MIT", "THREAT_MODEL.md"]
 authors = [{ name = "HoltFS contributors" }]
 classifiers = [
   "Development Status :: 3 - Alpha",

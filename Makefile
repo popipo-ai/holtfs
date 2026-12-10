@@ -21,6 +21,59 @@ SDK_CLI_RELEASE := $(CURDIR)/target/release/holtfs
 SDK_VERSION := 0.2.0
 SDK_HOST_RUSTFLAGS := --remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$(HOME)=.
 SDK_CONTAINER_RUSTFLAGS := --remap-path-prefix=/io=. --remap-path-prefix=/root=.
+# 发布流水线跨 macOS（BSD coreutils）、Linux（GNU coreutils）与 Windows 运行；zip 归档统一走
+# Python 标准库（`zipfile`），避免依赖 Windows/Git Bash 未必携带的 `zip`。
+# 探测时真正执行 `-c` 而非只查 `command -v`，避免命中 Windows Store 的 `python3` 空壳别名。
+PYTHON ?= $(shell if python3 -c "import sys" >/dev/null 2>&1; then echo python3; elif python -c "import sys" >/dev/null 2>&1; then echo python; else echo python3; fi)
+# 单个 sha256 摘要（GNU sha256sum 或 BSD shasum），供跨平台清单/校验和复用。
+SDK_SHA256_EXPR = if command -v sha256sum >/dev/null 2>&1; then sha256sum "$$1" | awk '{print $$1}'; else shasum -a 256 "$$1" | awk '{print $$1}'; fi
+# CLI 归档平台标识：可在交叉打包时显式覆盖（CLI_PLATFORM=windows-amd64 make package-cli）。
+# 用 make 条件而非 `$(shell case ...)`：`case` 分支的裸 `)` 会被 make 当成函数参数闭合符。
+CLI_OS := $(shell uname -s 2>/dev/null)
+CLI_ARCH := $(shell uname -m 2>/dev/null)
+ifeq ($(CLI_OS),Linux)
+  ifneq ($(filter x86_64 amd64,$(CLI_ARCH)),)
+    CLI_PLATFORM_DETECTED := linux-amd64-glibc
+  else ifneq ($(filter aarch64 arm64,$(CLI_ARCH)),)
+    CLI_PLATFORM_DETECTED := linux-arm64-glibc
+  else
+    CLI_PLATFORM_DETECTED := unsupported-linux-$(CLI_ARCH)
+  endif
+else ifeq ($(CLI_OS),Darwin)
+  ifneq ($(filter arm64 aarch64,$(CLI_ARCH)),)
+    CLI_PLATFORM_DETECTED := darwin-arm64
+  else ifneq ($(filter x86_64 amd64,$(CLI_ARCH)),)
+    CLI_PLATFORM_DETECTED := darwin-amd64
+  else
+    CLI_PLATFORM_DETECTED := unsupported-darwin-$(CLI_ARCH)
+  endif
+else ifneq ($(filter MINGW% MSYS% CYGWIN%,$(CLI_OS)),)
+  CLI_PLATFORM_DETECTED := windows-amd64
+else
+  CLI_PLATFORM_DETECTED := unsupported-$(CLI_OS)
+endif
+CLI_PLATFORM ?= $(CLI_PLATFORM_DETECTED)
+CLI_EXE_EXT := $(if $(findstring windows,$(CLI_PLATFORM)),.exe,)
+CLI_BIN := holtfs$(CLI_EXE_EXT)
+CLI_ARCHIVE_EXT := $(if $(findstring windows,$(CLI_PLATFORM)),zip,tar.gz)
+CLI_STAGE_NAME := holtfs-cli-$(SDK_VERSION)-$(CLI_PLATFORM)
+CLI_ARCHIVE := $(SDK_PACKAGE_OUT)/$(CLI_STAGE_NAME).$(CLI_ARCHIVE_EXT)
+# 零 FFI 包的干净临时 staging 清单（共用一份，避免各目标重复且不污染 git 工作树）。
+SDK_PG_STAGE = mkdir -p "$$stage"; cp -R sdk-pg/dist "$$stage/"; \
+	cp sdk-pg/package.json sdk-pg/README.md "$$stage/"; \
+	cp LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md "$$stage/"
+SDK_PY_PG_STAGE = mkdir -p "$$stage"; cp -R sdk-py-pg/holtfs_pg "$$stage/"; \
+	cp sdk-py-pg/pyproject.toml sdk-py-pg/README.md "$$stage/"; \
+	cp LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md "$$stage/"
+SDK_PG_SMOKE_JS = import { HoltFsBash, MemoryStorage, PG_SQLSTATE_TO_CODE, createHoltfsBashTool, validateWorkspacePath } from '@holtfs/pg'; \
+	if (Object.keys(PG_SQLSTATE_TO_CODE).length !== 20) throw new Error('SQLSTATE map'); \
+	if (validateWorkspacePath('/notes/a.md') !== '/notes/a.md') throw new Error('path'); \
+	const storage = new MemoryStorage({ presign: true }); \
+	if (!storage.capabilities().presign_put) throw new Error('presign'); \
+	const bash = new HoltFsBash({ client: { read: async () => ({}) }, writeMode: 'readonly' }); \
+	const tool = createHoltfsBashTool(bash); \
+	if (!tool.inputSchema || !tool.execute) throw new Error('tool'); \
+	console.log('@holtfs/pg pack smoke: ok');
 # C/C++ 编译不吃 RUSTFLAGS；静态归档（.a）未被 strip，build script 编出的 C
 # 对象会把源码绝对路径带进符号表，sdk-artifact-audit 的泄漏扫描依赖此映射。
 SDK_HOST_CFLAGS := -ffile-prefix-map=$(CURDIR)=. -ffile-prefix-map=$(HOME)=.
@@ -276,6 +329,17 @@ release: prepare-release
 	@git diff --cached --quiet || git commit -n -m "chore: update CHANGELOG.md for v$(SDK_VERSION)"
 	@cargo release tag --execute
 	@cargo release push --execute
+	@$(MAKE) --no-print-directory release-tag-go-pg
+
+# Go module proxy 按 `sdk-go-pg/v<ver>` 子模块 tag 解析版本（零 FFI 客户端不经 cargo/npm）。
+# 幂等：tag 已存在于 origin 时跳过，重复运行发布流程不会失败。
+release-tag-go-pg:
+	@tag="sdk-go-pg/v$(SDK_VERSION)"; \
+		if git ls-remote --tags origin "refs/tags/$$tag" | grep -q .; then \
+			echo "$$tag already exists on origin; skipping"; \
+		else \
+			git tag -a "$$tag" -m "sdk-go-pg v$(SDK_VERSION)" && git push origin "$$tag"; \
+		fi
 
 $(SDK_GO_BINDGEN):
 	@mkdir -p "$(dir $(SDK_GO_BINDGEN))"
@@ -422,35 +486,33 @@ test-sdk-node: sdk-node-build
 sdk-pg-install:
 	@cd sdk-pg && npm ci
 
-test-sdk-pg: sdk-pg-install
-	@cd sdk-pg && npm run typecheck
+sdk-pg-build: sdk-pg-install
 	@cd sdk-pg && npm run build
+
+test-sdk-pg: sdk-pg-build
+	@cd sdk-pg && npm run typecheck
 	@cd sdk-pg && npm test
 	@$(MAKE) --no-print-directory sdk-pg-pack-smoke
 
-sdk-pg-pack-smoke:
-	@set -euo pipefail; \
+# 从干净临时 staging 打包（README/license/THREAT_MODEL 均在 stage 内），
+# sdk-pg/ 的 git 工作树保持零脏文件。
+sdk-pg-pack-smoke: sdk-pg-build
+	@set -eu; \
 		tmp="$$(mktemp -d)"; \
-		tgz="$$(cd sdk-pg && npm pack --silent | tail -n1)"; \
-		tgz_path="$(CURDIR)/sdk-pg/$$tgz"; \
-		cleanup() { rm -rf "$$tmp" "$$tgz_path"; }; \
+		cleanup() { rm -rf "$$tmp"; }; \
 		trap cleanup EXIT; \
-		tar -tzf "$$tgz_path" | grep -qx 'package/LICENSE-MIT'; \
-		tar -tzf "$$tgz_path" | grep -qx 'package/LICENSE-APACHE'; \
+		stage="$$tmp/package"; \
+		$(SDK_PG_STAGE); \
+		(cd "$$stage" && npm pack --silent --pack-destination "$$tmp" >/dev/null); \
+		tgz="$$tmp/holtfs-pg-$(SDK_VERSION).tgz"; \
+		test -f "$$tgz"; \
+		tar -tzf "$$tgz" | grep -qx 'package/LICENSE-MIT'; \
+		tar -tzf "$$tgz" | grep -qx 'package/LICENSE-APACHE'; \
+		tar -tzf "$$tgz" | grep -qx 'package/THREAT_MODEL.md'; \
 		cd "$$tmp"; \
 		npm init -y >/dev/null; \
-		npm install --no-audit --no-fund "$$tgz_path" >/dev/null; \
-		node --input-type=module -e "\
-			import { HoltFsBash, MemoryStorage, PG_SQLSTATE_TO_CODE, createHoltfsBashTool, validateWorkspacePath } from '@holtfs/pg'; \
-			if (Object.keys(PG_SQLSTATE_TO_CODE).length !== 20) throw new Error('SQLSTATE map'); \
-			if (validateWorkspacePath('/notes/a.md') !== '/notes/a.md') throw new Error('path'); \
-			const storage = new MemoryStorage({ presign: true }); \
-			if (!storage.capabilities().presign_put) throw new Error('presign'); \
-			const bash = new HoltFsBash({ client: { read: async () => ({}) }, writeMode: 'readonly' }); \
-			const tool = createHoltfsBashTool(bash); \
-			if (!tool.inputSchema || !tool.execute) throw new Error('tool'); \
-			console.log('@holtfs/pg pack smoke: ok'); \
-		"
+		npm install --no-audit --no-fund "$$tgz" >/dev/null; \
+		node --input-type=module -e "$(SDK_PG_SMOKE_JS)"
 
 # 真实 PostgreSQL 17 三臂（managed / bound-full / bound-current-only）端到端：
 # 共享 fixture parity、withTx 同事务提交/回滚、自动 SAVEPOINT 恢复与 Agent Bash 任务链。
@@ -470,14 +532,14 @@ test-sdk-py-pg:
 	@$(MAKE) --no-print-directory sdk-py-pg-pack-smoke
 
 sdk-py-pg-pack-smoke:
-	@set -euo pipefail; \
+	@set -eu; \
 		tmp="$$(mktemp -d)"; \
-		cleanup() { rm -rf "$$tmp" "$(CURDIR)/sdk-py-pg/dist"; }; \
+		cleanup() { rm -rf "$$tmp"; }; \
 		trap cleanup EXIT; \
-		cd sdk-py-pg; \
-		rm -rf dist; \
-		uv build --wheel >/dev/null; \
-		wheel="dist/holtfs_pg-0.2.0-py3-none-any.whl"; \
+		stage="$$tmp/holtfs_pg"; \
+		$(SDK_PY_PG_STAGE); \
+		uv build --wheel "$$stage" --out-dir "$$tmp/dist" >/dev/null; \
+		wheel="$$tmp/dist/holtfs_pg-$(SDK_VERSION)-py3-none-any.whl"; \
 		test -f "$$wheel"; \
 		case "$$wheel" in \
 			*-py3-none-any.whl) ;; \
@@ -485,7 +547,7 @@ sdk-py-pg-pack-smoke:
 		esac; \
 		uv venv --python 3.12 "$$tmp/venv" >/dev/null; \
 		uv pip install --python "$$tmp/venv/bin/python" --no-deps "$$wheel" >/dev/null; \
-		"$$tmp/venv/bin/python" tests/package_smoke.py
+		"$$tmp/venv/bin/python" sdk-py-pg/tests/package_smoke.py
 
 # 真实 PostgreSQL 17 三臂（managed / bound-full / bound-current-only）端到端：
 # 同时覆盖 psycopg 3 与 asyncpg 两个驱动（fixture parity、with_tx 同事务提交/回滚、
@@ -544,10 +606,18 @@ sdk-native-safety:
 
 test-sdk: test-sdk-go test-sdk-node test-sdk-python sdk-native-safety
 
+# tomllib 需要 CPython 3.11+；宿主自带解释器可能更旧（macOS 自带 3.9），因此 TOML/常量
+# 版本门禁改用 awk——零额外依赖，且对所有发布平台一致。
+TOML_PROJECT_VERSION = awk '/^\[project\]/{p=1;next} /^\[/{p=0} p && /^version[[:space:]]*=/{sub(/^version[[:space:]]*=[[:space:]]*"/,""); sub(/".*/,""); print; exit}'
+PY_VERSION_CONST = awk -F'"' '/^__version__ = /{print $$2; exit}'
+
 sdk-version-check:
 	@test "$$(awk '/^version = / { gsub(/"/, "", $$3); print $$3; exit }' Cargo.toml)" = "$(SDK_VERSION)"
 	@test "$$(node -p 'require("./sdk-node/package.json").version')" = "$(SDK_VERSION)"
-	@test "$$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("sdk-python/pyproject.toml").read_text())["project"]["version"])')" = "$(SDK_VERSION)"
+	@test "$$(node -p 'require("./sdk-pg/package.json").version')" = "$(SDK_VERSION)"
+	@test "$$($(TOML_PROJECT_VERSION) sdk-python/pyproject.toml)" = "$(SDK_VERSION)"
+	@test "$$($(TOML_PROJECT_VERSION) sdk-py-pg/pyproject.toml)" = "$(SDK_VERSION)"
+	@test "$$($(PY_VERSION_CONST) sdk-py-pg/holtfs_pg/__init__.py)" = "$(SDK_VERSION)"
 	@if test -n "$$RELEASE_TAG"; then \
 		test "$$RELEASE_TAG" = "v$(SDK_VERSION)"; \
 		grep -qE '^## \[$(SDK_VERSION)\]' CHANGELOG.md; \
@@ -557,7 +627,8 @@ sdk-package-reset:
 	@rm -rf -- "$(SDK_PACKAGE_OUT)"
 	@mkdir -p "$(SDK_PACKAGE_OUT)"
 
-package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist: | sdk-package-reset
+package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist \
+	package-sdk-pg package-sdk-py-pg package-kernel package-pg-release: | sdk-package-reset
 
 package-sdk-go: sdk-go-generate
 	@RUSTFLAGS='$(SDK_HOST_RUSTFLAGS)' CFLAGS='$(SDK_HOST_CFLAGS)' \
@@ -588,18 +659,101 @@ package-sdk-go-musl:
 			"$$package_container:/holtfs-sdk-go-$(SDK_VERSION)-linux-amd64-musl.tar.gz" \
 			"$(SDK_PACKAGE_OUT)/holtfs-sdk-go-$(SDK_VERSION)-linux-amd64-musl.tar.gz"
 
+# 跨平台 CLI 归档：linux-{amd64,arm64}-glibc tar.gz、darwin-{arm64,amd64} tar.gz、
+# windows-amd64 zip。平台由 CLI_PLATFORM 自动探测，可显式覆盖。
 package-cli:
+	@case "$(CLI_PLATFORM)" in \
+		linux-amd64-glibc|linux-arm64-glibc|darwin-arm64|darwin-amd64|windows-amd64) ;; \
+		*) echo "unsupported CLI platform: $(CLI_PLATFORM) (set CLI_PLATFORM=...)" >&2; exit 1 ;; \
+	esac
 	@RUSTFLAGS='$(SDK_HOST_RUSTFLAGS)' cargo build -p holtfs-cli --release --locked
 	@mkdir -p "$(SDK_PACKAGE_OUT)"
-	@package_root=$$(mktemp -d); \
+	@set -eu; \
+		package_root=$$(mktemp -d); \
 		trap 'rm -rf -- "$$package_root"' EXIT; \
-		stage="$$package_root/holtfs-cli-$(SDK_VERSION)-linux-amd64-glibc"; \
-		mkdir -p "$$stage/bin"; \
-		cp "$(SDK_CLI_RELEASE)" "$$stage/bin/holtfs"; \
-		cp LICENSE-APACHE LICENSE-MIT README.md THREAT_MODEL.md "$$stage/"; \
-		tar -C "$$package_root" -czf \
-			"$(SDK_PACKAGE_OUT)/holtfs-cli-$(SDK_VERSION)-linux-amd64-glibc.tar.gz" \
-			"holtfs-cli-$(SDK_VERSION)-linux-amd64-glibc"
+		stage="$(CLI_STAGE_NAME)"; \
+		mkdir -p "$$package_root/$$stage/bin"; \
+		cp "$(CURDIR)/target/release/$(CLI_BIN)" "$$package_root/$$stage/bin/$(CLI_BIN)"; \
+		chmod +x "$$package_root/$$stage/bin/$(CLI_BIN)"; \
+		cp LICENSE-APACHE LICENSE-MIT README.md THREAT_MODEL.md "$$package_root/$$stage/"; \
+		case "$(CLI_PLATFORM)" in \
+			windows-*) (cd "$$package_root" && \
+				$(PYTHON) -m zipfile -c "$(CLI_STAGE_NAME).zip" "$$stage" && \
+				mv "$(CLI_STAGE_NAME).zip" "$(CLI_ARCHIVE)") ;; \
+			*) tar -C "$$package_root" -czf "$(CLI_ARCHIVE)" "$$stage" ;; \
+		esac
+
+# Consumer smoke：解包后跑 `--version` + 零依赖 `demo`，Unix 上扫描二进制泄漏的
+# 构建路径/夹具秘密（Windows 无 `strings`，由 CI 的 Unix job 覆盖同一断言）。
+cli-consumer-smoke:
+	@set -eu; \
+		package_root=$$(mktemp -d); \
+		trap 'rm -rf -- "$$package_root"' EXIT; \
+		stage="$(CLI_STAGE_NAME)"; \
+		case "$(CLI_PLATFORM)" in \
+			windows-*) cp "$(CLI_ARCHIVE)" "$$package_root/archive.zip"; \
+				(cd "$$package_root" && $(PYTHON) -m zipfile -e archive.zip .) ;; \
+			*) tar -C "$$package_root" -xzf "$(CLI_ARCHIVE)" ;; \
+		esac; \
+		bin="$$package_root/$$stage/bin/$(CLI_BIN)"; \
+		test -f "$$bin"; \
+		version=$$("$$bin" --version); \
+		echo "$$version"; \
+		printf '%s\n' "$$version" | grep -q "$(SDK_VERSION)"; \
+		"$$bin" demo; \
+		case "$(CLI_PLATFORM)" in \
+			windows-*) ;; \
+			*) leaks=$$(strings "$$bin" | grep -m1 -E \
+					'^/(home|Users|root|io|source)/|^/usr/local/(cargo|rustup)/|database-secret|storage-secret|test-only bridge' \
+				|| true); \
+			   if [ -n "$$leaks" ]; then \
+				echo "CLI binary leaked a build path or fixture secret: $$leaks" >&2; exit 1; \
+			   fi ;; \
+		esac
+
+test-package-cli: package-cli cli-consumer-smoke
+
+# 零 FFI TypeScript 包：dist + package.json + README + 许可证 + THREAT_MODEL 都从
+# 干净临时目录打包，sdk-pg/ 工作树保持零脏文件。
+package-sdk-pg: sdk-pg-build
+	@mkdir -p "$(SDK_PACKAGE_OUT)"
+	@set -eu; \
+		stage_root=$$(mktemp -d); \
+		trap 'rm -rf -- "$$stage_root"' EXIT; \
+		stage="$$stage_root/package"; \
+		$(SDK_PG_STAGE); \
+		cd "$$stage" && npm pack --pack-destination "$(SDK_PACKAGE_OUT)"
+
+# 零 FFI Python 包：py3-none-any wheel + sdist；源文件（含许可证与 THREAT_MODEL）
+# 暂存到临时目录构建，sdk-py-pg/ 工作树保持零脏文件。
+package-sdk-py-pg:
+	@mkdir -p "$(SDK_PACKAGE_OUT)"
+	@set -eu; \
+		stage_root=$$(mktemp -d); \
+		trap 'rm -rf -- "$$stage_root"' EXIT; \
+		stage="$$stage_root/holtfs_pg"; \
+		$(SDK_PY_PG_STAGE); \
+		uv build --wheel --sdist "$$stage" --out-dir "$(SDK_PACKAGE_OUT)"
+
+# PostgreSQL 纯 SQL 扩展 bundle：pgext + pg_tle + manifest.json + 打包辅助文件。
+package-kernel:
+	@RUSTFLAGS='$(SDK_HOST_RUSTFLAGS)' cargo build -p holtfs-cli --release --locked
+	@mkdir -p "$(SDK_PACKAGE_OUT)"
+	@set -eu; \
+		stage_root=$$(mktemp -d); \
+		trap 'rm -rf -- "$$stage_root"' EXIT; \
+		stage="$$stage_root/holtfs-pg-kernel-$(SDK_VERSION)"; \
+		mkdir -p "$$stage"; \
+		"$(CURDIR)/target/release/$(CLI_BIN)" --database-url postgres://postgres@localhost/placeholder \
+			kernel package --version "$(SDK_VERSION)" --out "$$stage"; \
+		cp LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md "$$stage/"; \
+		mkdir -p "$$stage/pgext"; \
+		cp packaging/pgext/README.md packaging/pgext/catalog.yaml \
+			packaging/pgext/holtfs.spec.in packaging/pgext/debian.control.in \
+			packaging/pgext/Makefile "$$stage/pgext/"; \
+		tar -C "$$stage_root" -czf \
+			"$(SDK_PACKAGE_OUT)/holtfs-pg-kernel-$(SDK_VERSION).tar.gz" \
+			"holtfs-pg-kernel-$(SDK_VERSION)"
 
 # Wheel repair patches the linked extension in place. Remove every hard link to
 # that output so Cargo must relink before a repeated package build.
@@ -633,7 +787,7 @@ sdk-python-sdist: sdk-python-sync
 	@mkdir -p "$(SDK_PACKAGE_OUT)"
 	@cd sdk-python && uv build --sdist --out-dir "$(SDK_PACKAGE_OUT)"
 
-package-sdk: sdk-version-check package-cli package-sdk-go package-sdk-go-musl sdk-node-build sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist
+package-sdk: sdk-version-check package-cli package-sdk-go package-sdk-go-musl sdk-node-build sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk-pg package-sdk-py-pg package-kernel
 	@mkdir -p "$(SDK_PACKAGE_OUT)"
 	@node_stage_root=$$(mktemp -d); \
 		trap 'rm -rf -- "$$node_stage_root"' EXIT; \
@@ -645,24 +799,151 @@ package-sdk: sdk-version-check package-cli package-sdk-go package-sdk-go-musl sd
 		cd "$$stage"; \
 		npm pack --pack-destination "$(SDK_PACKAGE_OUT)"
 	@$(MAKE) --no-print-directory sdk-artifact-audit
-	@cd "$(SDK_PACKAGE_OUT)" && sha256sum *.tar.gz *.tgz *.whl ARTIFACTS.tsv > SHA256SUMS
+	@$(MAKE) --no-print-directory sdk-artifact-manifest
 
-sdk-artifact-audit:
+# 发布清单与校验和：BSD/GNU 的 stat/sha256 差异收敛到 shell 分支，macOS 原生可跑。
+sdk-artifact-manifest:
 	@set -eu; \
 		cd "$(SDK_PACKAGE_OUT)"; \
+		sha256() { $(SDK_SHA256_EXPR); }; \
 		printf 'artifact\tsha256\tcompressed_bytes\tarchive_bytes\tfile_type\n' > ARTIFACTS.tsv; \
-		for artifact in *.tar.gz *.tgz *.whl; do \
-			compressed=$$(stat -c '%s' "$$artifact"); \
+		for artifact in *.tar.gz *.tgz *.whl *.zip; do \
+			[ -f "$$artifact" ] || continue; \
+			compressed=$$(wc -c < "$$artifact" | tr -d ' '); \
 			case "$$artifact" in \
-				*.whl) archive=$$(unzip -l "$$artifact" | awk 'END { print $$1 }') ;; \
+				*.whl|*.zip) archive=$$(unzip -l "$$artifact" | awk 'END { print $$1 }') ;; \
 				*) archive=$$(gzip -cd "$$artifact" | wc -c | tr -d ' ') ;; \
 			esac; \
-			digest=$$(sha256sum "$$artifact" | awk '{ print $$1 }'); \
+			digest=$$(sha256 "$$artifact"); \
 			kind=$$(file --brief "$$artifact" | tr '\t' ' '); \
 			printf '%s\t%s\t%s\t%s\t%s\n' \
 				"$$artifact" "$$digest" "$$compressed" "$$archive" "$$kind" \
 				>> ARTIFACTS.tsv; \
+		done; \
+		: > SHA256SUMS; \
+		for artifact in *.tar.gz *.tgz *.whl *.zip ARTIFACTS.tsv; do \
+			[ -f "$$artifact" ] || continue; \
+			printf '%s  %s\n' "$$(sha256 "$$artifact")" "$$artifact" >> SHA256SUMS; \
 		done
+
+# 零 FFI + 内核制品审计：仅需 POSIX shell、tar、unzip、python3；macOS arm64 与 Linux
+# 均可原生执行，不依赖 Docker / maturin / zig。
+sdk-pg-artifact-audit:
+	@set -eu; \
+		audit_root=$$(mktemp -d); \
+		trap 'rm -rf -- "$$audit_root"' EXIT; \
+		for artifact in "$(CLI_ARCHIVE)" \
+			"$(SDK_PACKAGE_OUT)/holtfs-pg-$(SDK_VERSION).tgz" \
+			"$(SDK_PACKAGE_OUT)/holtfs_pg-$(SDK_VERSION)-py3-none-any.whl" \
+			"$(SDK_PACKAGE_OUT)/holtfs_pg-$(SDK_VERSION).tar.gz" \
+			"$(SDK_PACKAGE_OUT)/holtfs-pg-kernel-$(SDK_VERSION).tar.gz"; do \
+			test -f "$$artifact" || { echo "missing artifact: $$artifact" >&2; exit 1; }; \
+		done; \
+		cli_root="$$audit_root/cli"; \
+		mkdir -p "$$cli_root"; \
+		case "$(CLI_ARCHIVE_EXT)" in \
+			zip) cp "$(CLI_ARCHIVE)" "$$audit_root/archive.zip"; \
+				(cd "$$audit_root" && $(PYTHON) -m zipfile -e archive.zip cli) ;; \
+			*) tar -C "$$cli_root" -xzf "$(CLI_ARCHIVE)" ;; \
+		esac; \
+		stage="$$cli_root/$(CLI_STAGE_NAME)"; \
+		test -f "$$stage/bin/$(CLI_BIN)"; \
+		for f in LICENSE-APACHE LICENSE-MIT README.md THREAT_MODEL.md; do \
+			test -f "$$stage/$$f" || { echo "CLI archive missing $$f" >&2; exit 1; }; \
+		done; \
+		case "$(CLI_PLATFORM)" in \
+			windows-*) ;; \
+			*) leaks=$$(strings "$$stage/bin/$(CLI_BIN)" | grep -m1 -E \
+					'^/(home|Users|root|io|source)/|^/usr/local/(cargo|rustup)/|database-secret|storage-secret|test-only bridge' \
+				|| true); \
+			   test -z "$$leaks" || { echo "CLI binary leaked: $$leaks" >&2; exit 1; } ;; \
+		esac; \
+		tar -tzf "$(SDK_PACKAGE_OUT)/holtfs-pg-$(SDK_VERSION).tgz" > "$$audit_root/tgz.list"; \
+		for entry in package/dist/index.js package/dist/index.d.ts package/README.md \
+			package/LICENSE-APACHE package/LICENSE-MIT package/THREAT_MODEL.md; do \
+			grep -qx "$$entry" "$$audit_root/tgz.list" \
+				|| { echo "npm tgz missing $$entry" >&2; exit 1; }; \
+		done; \
+		if grep -qE '\.node$$' "$$audit_root/tgz.list"; then \
+			echo "npm tgz must not contain native addons" >&2; exit 1; \
+		fi; \
+		unzip -Z1 "$(SDK_PACKAGE_OUT)/holtfs_pg-$(SDK_VERSION)-py3-none-any.whl" > "$$audit_root/wheel.list"; \
+		grep -qx 'holtfs_pg/__init__.py' "$$audit_root/wheel.list" \
+			|| { echo "wheel missing holtfs_pg/__init__.py" >&2; exit 1; }; \
+		for license in LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md; do \
+			grep -qE "^holtfs_pg-[^/]+/licenses/$$license$$" "$$audit_root/wheel.list" \
+				|| { echo "wheel missing licenses/$$license" >&2; exit 1; }; \
+		done; \
+		if grep -qE '\.(so|dylib|pyd)$$' "$$audit_root/wheel.list"; then \
+			echo "pure-Python wheel must not contain native binaries" >&2; exit 1; \
+		fi; \
+		tar -tzf "$(SDK_PACKAGE_OUT)/holtfs_pg-$(SDK_VERSION).tar.gz" > "$$audit_root/sdist.list"; \
+		for license in LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md; do \
+			grep -qE "(^|/)$$license$$" "$$audit_root/sdist.list" \
+				|| { echo "sdist missing $$license" >&2; exit 1; }; \
+		done; \
+		kernel_bundle="$(SDK_PACKAGE_OUT)/holtfs-pg-kernel-$(SDK_VERSION).tar.gz"; \
+		tar -tzf "$$kernel_bundle" > "$$audit_root/kernel.list"; \
+		for entry in "pgext/holtfs.control" "pgext/holtfs--$(SDK_VERSION).sql" \
+			"pgext/post_install_grants.sql" "pgtle/pgtle_extension.sql" \
+			"pgtle/post_install_grants.sql" "manifest.json"; do \
+			grep -qE "(^|/)$$entry$$" "$$audit_root/kernel.list" \
+				|| { echo "kernel bundle missing $$entry" >&2; exit 1; }; \
+		done; \
+		for license in LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md; do \
+			grep -qE "(^|/)$$license$$" "$$audit_root/kernel.list" \
+				|| { echo "kernel bundle missing $$license" >&2; exit 1; }; \
+		done; \
+		mkdir -p "$$audit_root/kernel"; \
+		tar -C "$$audit_root/kernel" -xzf "$$kernel_bundle"; \
+		manifest=$$(find "$$audit_root/kernel" -name manifest.json -print -quit); \
+		test -n "$$manifest"; \
+		$(PYTHON) -c 'import json, sys; data = json.load(open(sys.argv[1], encoding="utf-8")); assert data["kernel_version"] == sys.argv[2], data["kernel_version"]; assert data["kernel_contract_version"] >= 1, data["kernel_contract_version"]' \
+			"$$manifest" "$(SDK_VERSION)"
+
+sdk-pg-consumer-smoke:
+	@set -eu; \
+		tmp="$$(mktemp -d)"; \
+		trap 'rm -rf -- "$$tmp"' EXIT; \
+		cd "$$tmp"; \
+		npm init -y >/dev/null; \
+		npm install --no-audit --no-fund "$(SDK_PACKAGE_OUT)/holtfs-pg-$(SDK_VERSION).tgz" >/dev/null; \
+		node --input-type=module -e "$(SDK_PG_SMOKE_JS)"
+
+sdk-py-pg-consumer-smoke:
+	@set -eu; \
+		tmp="$$(mktemp -d)"; \
+		trap 'rm -rf -- "$$tmp"' EXIT; \
+		uv venv --python 3.12 "$$tmp/venv" >/dev/null; \
+		uv pip install --python "$$tmp/venv/bin/python" --no-deps \
+			"$(SDK_PACKAGE_OUT)/holtfs_pg-$(SDK_VERSION)-py3-none-any.whl" >/dev/null; \
+		"$$tmp/venv/bin/python" sdk-py-pg/tests/package_smoke.py; \
+		uv build --wheel "$(SDK_PACKAGE_OUT)/holtfs_pg-$(SDK_VERSION).tar.gz" \
+			--out-dir "$$tmp/sdist-wheel" >/dev/null; \
+		test -n "$$(find "$$tmp/sdist-wheel" -maxdepth 1 -name 'holtfs_pg-*.whl' -print -quit)"
+
+sdk-kernel-consumer-smoke:
+	@set -eu; \
+		tmp=$$(mktemp -d); \
+		trap 'rm -rf -- "$$tmp"' EXIT; \
+		tar -C "$$tmp" -xzf "$(SDK_PACKAGE_OUT)/holtfs-pg-kernel-$(SDK_VERSION).tar.gz"; \
+		root=$$(find "$$tmp" -mindepth 1 -maxdepth 1 -type d -print -quit); \
+		grep -q 'pgtle.install_extension' "$$root/pgtle/pgtle_extension.sql"; \
+		grep -qE 'CREATE[^(]*FUNCTION' "$$root/pgext/holtfs--$(SDK_VERSION).sql"; \
+		$(PYTHON) -c 'import json, sys; data = json.load(open(sys.argv[1], encoding="utf-8")); assert data["kernel_version"] == sys.argv[2]; assert "pgext/holtfs.control" in data["files"]' \
+			"$$root/manifest.json" "$(SDK_VERSION)"
+
+package-pg-release: sdk-version-check package-cli package-sdk-pg package-sdk-py-pg package-kernel
+	@$(MAKE) --no-print-directory sdk-pg-artifact-audit
+	@$(MAKE) --no-print-directory sdk-artifact-manifest
+
+test-package-pg-release: package-pg-release
+	@$(MAKE) --no-print-directory cli-consumer-smoke
+	@$(MAKE) --no-print-directory sdk-pg-consumer-smoke
+	@$(MAKE) --no-print-directory sdk-py-pg-consumer-smoke
+	@$(MAKE) --no-print-directory sdk-kernel-consumer-smoke
+
+sdk-artifact-audit: sdk-pg-artifact-audit
 	@set -eu; \
 		audit_root=$$(mktemp -d); \
 		trap 'rm -rf -- "$$audit_root"' EXIT; \
@@ -695,7 +976,7 @@ sdk-artifact-audit:
 		node_invalid=$$(printf '%s\n' "$$node_exports" | \
 			grep -vE '^(napi_register_module_v1|crc_fast_[a-z0-9_]+)$$' || true); \
 		test -z "$$node_invalid"; \
-		for wheel in "$(SDK_PACKAGE_OUT)"/*.whl; do \
+		for wheel in "$(SDK_PACKAGE_OUT)"/holtfs-$(SDK_VERSION)-*.whl; do \
 			wheel_root="$$audit_root/$$(basename "$$wheel" .whl)"; \
 			mkdir -p "$$wheel_root"; \
 			unzip -q "$$wheel" -d "$$wheel_root"; \
@@ -783,5 +1064,21 @@ test-package-sdk: package-sdk
 		'python -m venv /tmp/venv && \
 		 /tmp/venv/bin/pip install --no-index --find-links=/packages holtfs==$(SDK_VERSION) >/dev/null && \
 		 /tmp/venv/bin/python /package_smoke.py'
+	@$(MAKE) --no-print-directory sdk-pg-consumer-smoke sdk-py-pg-consumer-smoke sdk-kernel-consumer-smoke
 
-.PHONY: build check test test-contract example-legacy-adoption fmt fmt-check clippy clippy-strict doc audit deny typos error-redaction-lint run changelog prepare-release release sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev test-sdk-go test-sdk-go-musl test-sdk-go-contract test-sdk-node-docker test-sdk-node-contract sdk-node-install sdk-node-build test-sdk-node sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk sdk-version-check sdk-package-reset package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist package-sdk sdk-artifact-audit test-package-sdk
+.PHONY: build check test test-contract example-legacy-adoption kernel-package test-kernel-packaging \
+	fmt fmt-check clippy clippy-strict doc audit deny typos error-redaction-lint run changelog \
+	prepare-release release release-tag-go-pg \
+	sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev \
+	test-sdk-go test-sdk-go-musl test-sdk-go-contract test-sdk-node-docker test-sdk-node-contract \
+	sdk-node-install sdk-node-build test-sdk-node \
+	sdk-pg-install sdk-pg-build test-sdk-pg sdk-pg-pack-smoke test-sdk-pg-contract \
+	sdk-py-pg-pack-smoke test-sdk-py-pg test-sdk-py-pg-contract \
+	test-sdk-go-pg test-sdk-go-pg-contract \
+	sdk-python-license-stage sdk-python-sync sdk-python-build test-sdk-python sdk-native-safety test-sdk \
+	sdk-version-check sdk-package-reset \
+	package-cli package-sdk-go package-sdk-go-musl sdk-python-wheel sdk-python-wheel-musl sdk-python-sdist \
+	package-sdk-pg package-sdk-py-pg package-kernel package-pg-release \
+	sdk-artifact-manifest sdk-pg-artifact-audit sdk-artifact-audit \
+	cli-consumer-smoke sdk-pg-consumer-smoke sdk-py-pg-consumer-smoke sdk-kernel-consumer-smoke \
+	test-package-cli test-package-sdk test-package-pg-release
