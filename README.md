@@ -228,6 +228,22 @@ Full compatibility matrix, least-privilege policies, RAM templates, and upgrade 
 
 ---
 
+## Agent Skills (direct integration by coding agents)
+
+Install HoltFS skills into Claude Code, Cursor, Codex, or any Agent Skills-compatible host:
+
+```sh
+npx skills add popipo-ai/holtfs
+```
+
+| Skill | Purpose | Entry |
+|---|---|---|
+| **`holtfs-integrate`** | Let your coding agent integrate HoltFS into your app or MCP host (fit check, PG kernel install, least-privilege role, `@holtfs/pg` / `holtfs-pg` / `sdk-go-pg` / `holtfs mcp` wiring, end-to-end checks) | [skills/holtfs-integrate/SKILL.md](skills/holtfs-integrate/SKILL.md) |
+| **`holtfs`** | Runtime workspace contract for AI agents operating inside a HoltFS workspace (commands, error recovery, recipes) | [skills/holtfs/SKILL.md](skills/holtfs/SKILL.md) |
+| **`holtfs-adoption`** | Operator workflow for taking over existing PostgreSQL file tables in place (`bound` layout) | [skills/holtfs-adoption/SKILL.md](skills/holtfs-adoption/SKILL.md) |
+
+---
+
 ## Zero-dependency local tryout (CLI & SQLite)
 
 Try HoltFS locally without PostgreSQL or Docker:
@@ -255,7 +271,7 @@ cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db mcp \
 ## Docs, ADRs & Specs
 
 - **Docs index**: [docs/index.md](docs/index.md) — SDK guide, error playbook ([docs/errors.md](docs/errors.md)), agent trust boundary, threat model ([THREAT_MODEL.md](THREAT_MODEL.md))
-- **Agent skill contract**: [skills/holtfs/SKILL.md](skills/holtfs/SKILL.md) — command reference, error recovery playbook, and copy-paste recipes
+- **Agent skills**: [holtfs-integrate](skills/holtfs-integrate/SKILL.md) (coding-agent onboarding), [holtfs](skills/holtfs/SKILL.md) (runtime workspace contract), [holtfs-adoption](skills/holtfs-adoption/SKILL.md) (legacy PG table takeover)
 - **Pure-SQL PostgreSQL packaging**: [packaging/pgext/README.md](packaging/pgext/README.md) (`pg_tle` + Pigsty `pgext`)
 - **In-place legacy table adoption**: [examples/legacy-adoption/README.md](examples/legacy-adoption/README.md)
 - **Architecture Decision Records**: [docs/adr/](docs/adr/README.md) — notably [ADR-0001](docs/adr/0001-library-not-mount.md) (library not mount), [ADR-0011](docs/adr/0011-file-graph-closure-and-fail-closed-gates.md) (column-level `bound` gates), [ADR-0012](docs/adr/0012-capability-profiles-not-migration-tools.md) (`current_only` profile), and [ADR-0013](docs/adr/0013-pg-static-function-kernel.md) (PG static function kernel + zero-FFI clients)
