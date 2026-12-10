@@ -1,6 +1,6 @@
 # 0025-pg-kernel-emitter-impl-plan —— PostgreSQL 静态函数内核与零 FFI 薄客户端实施计划
 
-Status: Draft · Owner: holtfs 团队 · Created: 2026-12-09
+Status: Implemented · Owner: holtfs 团队 · Created: 2026-12-09
 Depends on: [0024-pg-kernel-emitter-design](./0024-pg-kernel-emitter-design.md)（设计 SSOT——本计划只排期、拆模块与定退出判据，不重新设计）、[ADR-0013](../../docs/adr/0013-pg-static-function-kernel.md)、[docs/research/spike-pg-kernel-emitter.md](../../docs/research/spike-pg-kernel-emitter.md)
 
 ---

@@ -11,7 +11,16 @@ HoltFS 0.1 的 Rust facade 是唯一领域语义实现。Go、Node.js 和 Python
 | Rust facade / CLI | Rust 1.95.0，Linux x86-64 glibc | Git tag 源码；CLI tar.gz | 无 |
 | Go | Go 1.23–1.25，Linux x86-64，`CGO_ENABLED=1` | glibc / musl tar.gz，内含 staticlib | 无 |
 | Node.js | Node 20.18.1、22、24，Linux x86-64，glibc ≥ 2.30 | npm `.tgz`，内含 Node-API addon | 无 |
+| Node.js 零 FFI（`@holtfs/pg`） | Node ≥ 20.18.1，macOS arm64、Linux x64/arm64、Windows；**零原生编译**（运行时只需 Node 兼容的 `pg` driver） | npm `.tgz`，纯 TypeScript | 无 |
 | Python | CPython 3.10–3.14，Linux x86-64 glibc / musl | abi3 manylinux / musllinux wheel；sdist | 无 |
+
+### 事务能力对照
+
+| 形态 | 同事务机制 | 失败隔离 | 适用 |
+|---|---|---|---|
+| Rust（`holtfs` facade） | `OpCtx.tx: Option<&mut (dyn Any + Send)>` 注入宿主连接 | adapter 在宿主事务内自动 `SAVEPOINT`，内核错误不毒化外层事务 | 宿主本身是 Rust，直接持有 `sqlx` 事务 |
+| 零 FFI `@holtfs/pg` + PG 函数内核 | `fs.withTx(tx)` 传入 `pg.PoolClient` / Drizzle tx | 每次 `op_*` 调用前自动 `SAVEPOINT holtfs_op_<seq>`，失败先 `ROLLBACK TO` 再抛出还原的 `HoltFsError` | Node/TypeScript 宿主（含提供 Node 兼容 `pg` 的 serverless 运行时） |
+| 既有 FFI SDK（Node napi / Go cgo / Python PyO3） | 不提供宿主事务句柄；多文件原子性走 `staging` 两阶段提交 | staging commit 全有或全无；单 op 失败自身回滚 | 需要预编译原生包或非 PG 后端（SQLite）的部署 |
 
 未列出的 OS、CPU 或 libc 不是 0.1 支持目标。Go 的非 Linux/amd64、关闭 cgo，以及错误的 libc
 选择会在编译期失败；Node package metadata 也只声明实际构建过的 target。当前流水线生成 GitHub
@@ -22,6 +31,51 @@ Release 制品，不声称这些包已经发布到公共 npm、PyPI 或 Go modul
 - [Go SDK](../sdk-golang/README.md)
 - [Node.js SDK](../sdk-node/README.md)
 - [Python SDK](../sdk-python/README.md)
+- [`@holtfs/pg` 零 FFI 客户端](../sdk-pg/README.md)
+
+## `@holtfs/pg`：零 FFI TypeScript 薄客户端
+
+`@holtfs/pg` 不依赖 Node-API、原生二进制或编译钩子：整个包是 TypeScript，直接对
+PostgreSQL 静态函数内核发 `SELECT "<schema>"."op_*"(…)`。它面向 Node 20–24 以及
+macOS arm64 / Linux x64/arm64 / Windows；`npm install` 即可用（唯一运行时依赖是 Node 兼容的 `pg` driver）。
+
+```ts
+import pg from "pg";
+import { HoltFsPgClient, poolExecutor } from "@holtfs/pg";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const fs = await HoltFsPgClient.open({
+  executor: poolExecutor(pool),
+  workspaceId,
+  actor: "agent:reports/7",
+});
+
+const tx = await pool.connect();
+await tx.query("BEGIN");
+await fs.withTx(tx).write("/receipts/42.md", bytes, { mimeType: "text/markdown" });
+await tx.query("COMMIT"); // 业务行与文件同事务
+```
+
+要点：
+
+- **open 只读握手**：仅调用 `capabilities()` 校验 `kernel_contract_version === 1`，
+  永不执行 DDL；部署前用 `holtfs migrate up` 安装/刷新内核。
+- **同事务域**：`withTx(pgClient | Drizzle tx)` 对每次内核读写自动包裹
+  `SAVEPOINT holtfs_op_<seq>`；内核 `RAISE EXCEPTION` 只回滚该 savepoint，外层业务
+  事务可继续提交。
+- **错误契约**：只读 `SQLSTATE` + `DETAIL` 6 键 JSON；`57014` → 可重试 `timeout`；
+  其余原生 PG 错误脱敏为可重试 `backend`，绝不透传 `CONTEXT`/表名/SQL。
+- **存储**：`MemoryStorage`、`createS3Storage`、`createOssStorage`、
+  `createSupabaseStorage` 都实现同一 `StorageBackend`；`Managed | Borrowed`
+  locator 防线拒绝 borrowed 写/删/presignPut，managed 才叠 `managedPrefix`。
+- **可编程虚拟 Bash**：`HoltFsBash` 提供同一 18 个内建命令 + `edit` / `diff` /
+  `savepoint` / `undo --to`，`readonly | staging | direct` 三种写模式，
+  `registerCommand()` 宿主业务命令，以及 `createHoltfsBashTool()` 的
+  Vercel AI SDK / JSON-Schema 工具封装与输出预算。
+- **parity 与真实 PG 验收**：`sdk-contract/fixture-v1.json` 三臂
+  （`managed` / `bound-full` / `bound-current-only`）+ `withTx` 提交/回滚/
+  savepoint 恢复 + Agent 任务链由 `sdk-pg/test/pg-e2e.test.js` 实跑。
+
 
 ## 安装发布制品
 

@@ -111,3 +111,111 @@ What changes, and what doesn't:
 ## Error handling in every recipe
 
 Every call returns structured errors. Follow the playbook in [errors.md](errors.md): policy refusals mean "adjust the request", `conflict` means "re-read and retry", only `backend`/`timeout` are retryable as-is.
+
+## 10. Zero-FFI `@holtfs/pg`: same transaction as your business data
+
+Use the pure-TypeScript client when the host is Node/edge and already owns a
+PostgreSQL pool. `withTx` joins your transaction and wraps every kernel call in
+an automatic `SAVEPOINT`, so a filesystem refusal never poisons the business
+transaction.
+
+```ts
+import { HoltFsPgClient, poolExecutor } from "@holtfs/pg";
+
+const fs = await HoltFsPgClient.open({
+  executor: poolExecutor(pool),
+  workspaceId,
+  actor: "agent:reports/7",
+});
+
+// One checked-out connection owns the whole transaction: BEGIN, business
+// writes, HoltFS writes, COMMIT/ROLLBACK, then release.
+const tx = await pool.connect();
+try {
+  await tx.query("BEGIN");
+  await tx.query("INSERT INTO orders (id) VALUES ($1)", [orderId]);
+  const scoped = fs.withTx(tx);
+
+  await scoped.mkdir("/receipts", true);
+  await scoped.write(`/receipts/${orderId}.md`, receiptBytes, {
+    mimeType: "text/markdown",
+  });
+
+  // A kernel error is recoverable; the host transaction stays usable.
+  await scoped.read("/receipts/missing.md").catch((error) => {
+    if (error.code !== "not_found") throw error;
+  });
+
+  await scoped.write(`/receipts/${orderId}.txt`, auditBytes);
+  await tx.query("COMMIT"); // order row + receipt + audit commit together
+} catch (error) {
+  await tx.query("ROLLBACK"); // both sides disappear together
+  throw error;
+} finally {
+  tx.release();
+}
+```
+
+Key points:
+
+- `withTx` accepts a `pg.PoolClient`, a Drizzle transaction (`drizzleExecutor`),
+  or any `{ query }` object.
+- Every kernel read/write gets `SAVEPOINT holtfs_op_<seq>`; after a
+  `not_found`/`already_exists`/`conflict` the savepoint is rolled back and
+  released, and the outer transaction can keep writing.
+- `commit` / `rollback` semantics are the host's: nothing commits until you
+  commit.
+
+## 11. Agent Bash with staged approval, `edit`/`diff`, and business commands
+
+The zero-FFI client also exposes a programmable virtual Bash. Register host
+business commands and run them in the same pipelines as filesystem commands.
+
+```ts
+import { HoltFsBash, createHoltfsBashTool } from "@holtfs/pg";
+
+const bash = new HoltFsBash({ client: fs, writeMode: "staging" });
+
+bash.registerCommand("orders", {
+  description: "list host orders by status",
+  async execute({ args, stdin }) {
+    const status = args[args.indexOf("--status") + 1] ?? "open";
+    const { rows } = await pool.query(
+      "SELECT id, status, priority FROM orders WHERE status = $1 ORDER BY id",
+      [status],
+    );
+    return rows.map((row) => `${row.id}\t${row.status}\t${row.priority}`).join("\n") + "\n";
+  },
+});
+
+const tool = createHoltfsBashTool(bash, { maxOutputChars: 16000 });
+
+await tool.execute({ command: "orders --status open | grep priority" });
+await tool.execute({ command: "mkdir -p -- /reports" });
+await tool.execute({ command: "echo '# Daily report' > /reports/daily.md" });
+await tool.execute({
+  command: "edit -- /reports/daily.md '# Daily report' '# Daily report v2'",
+});
+await tool.execute({ command: "diff -- /reports/daily.md" }); // shows the staged diff
+
+// Staged writes stay invisible to external readers until the host approves.
+await fs.read("/reports/daily.md"); // not_found
+await bash.commitStaging();          // atomic publish; abortStaging() discards
+```
+
+For a risky direct-mode turn, take a savepoint first and roll the whole batch
+back with one command:
+
+```text
+token = bash.execute("savepoint")        // capture the JSON line in host code
+bash.execute('echo "oops" > /reports/mistake.md')
+bash.execute(`undo --to '${token.stdout.trim()}'`)
+# undo_to compensates every write after the token
+```
+
+The restricted grammar has no command substitution or arbitrary redirects, so
+capture the savepoint JSON in the host language and pass it back as a quoted
+literal.
+
+`writeMode: "readonly"` refuses every write before touching the database. Use it
+for retrieval-only agents.

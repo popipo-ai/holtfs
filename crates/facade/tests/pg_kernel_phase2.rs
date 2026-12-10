@@ -359,6 +359,10 @@ async fn exercise_arm(arm: &Arm, conn: &mut PgConnection, admin: &mut PgConnecti
 
     let resolved = resolve(conn, schema, ws, "/docs/a.txt").await?;
     ensure!(resolved["id"] == a["id"], "{label}: resolve");
+    ensure!(
+        resolved["parent_id"] == docs["id"] && resolved["parent_id"] != resolved["id"],
+        "{label}: resolve must report the real parent, not the node itself"
+    );
     let got: Value = sqlx::query_scalar(&format!(
         r#"SELECT "{schema}"."op_get_node"($1, $2, false)"#
     ))
@@ -367,6 +371,10 @@ async fn exercise_arm(arm: &Arm, conn: &mut PgConnection, admin: &mut PgConnecti
     .fetch_one(&mut *conn)
     .await?;
     ensure!(got["name"] == "a.txt", "{label}: get_node");
+    ensure!(
+        got["parent_id"] == docs["id"],
+        "{label}: get_node must report the real parent"
+    );
 
     let root_children: Value = sqlx::query_scalar(&format!(
         r#"SELECT "{schema}"."op_list_children"($1, NULL)"#

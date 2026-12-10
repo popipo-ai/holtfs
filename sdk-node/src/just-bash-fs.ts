@@ -80,6 +80,17 @@ export class HoltFsFileSystem implements IFileSystem {
     const normalized = normalizeAbsolute(path);
     const suffix = contentBytes(content, writeEncoding(options));
     try {
+      const capabilities = await this.#client.capabilities();
+      if (capabilities.revision_chain === "current_only") {
+        // No revision chain exists: append is read-current + whole-file overwrite.
+        // Sending a CAS base here would be rejected with `unsupported`, and the
+        // absence of a current revision must not be reported as `conflict`.
+        const current = await this.#client.read(normalized);
+        await this.#client.write(normalized, Buffer.concat([current.data, suffix]), {
+          mimeType: current.mimeType,
+        });
+        return;
+      }
       // Capture the base before reading so a concurrent write turns the final CAS into a conflict.
       const stat = await this.#client.stat(normalized);
       const current = await this.#client.read(normalized);

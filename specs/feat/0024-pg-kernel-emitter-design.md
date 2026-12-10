@@ -1,6 +1,6 @@
 # 0024-pg-kernel-emitter-design —— PostgreSQL 静态函数内核编译器与零 FFI 薄客户端契约
 
-Status: Draft · Owner: holtfs 团队 · Last updated: 2026-12-09
+Status: Implemented · Owner: holtfs 团队 · Last updated: 2026-12-09
 Depends on: [ADR-0013](../../docs/adr/0013-pg-static-function-kernel.md)、[ADR-0011](../../docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)、[ADR-0012](../../docs/adr/0012-capability-profiles-not-migration-tools.md)、[0001-holtfs-design](./0001-holtfs-design.md)、[0009-agent-output-integrity-design](./0009-agent-output-integrity-design.md)、[0013-savepoint-session-undo-design](./0013-savepoint-session-undo-design.md)、[0014-db-layout-design](./0014-db-layout-design.md)、[0015-native-oss-design](./0015-native-oss-design.md)、[0019-bound-capability-profiles-design](./0019-bound-capability-profiles-design.md)、[schema/0004-layout-control-contract](../schema/0004-layout-control-contract.md)、[schema/0005-current-only-layout-contract](../schema/0005-current-only-layout-contract.md)
 Evidence: [`docs/research/spike-pg-kernel-emitter.md`](../../docs/research/spike-pg-kernel-emitter.md)（PG 17.12 + Supabase `pg_tle 1.4.0` 实测 `GO-with-amendments`）
 
@@ -105,8 +105,8 @@ crates/schema/src/kernel/
 | **树与读** | `op_resolve_path(ws, path, include_deleted)` | `resolve_path` / `resolve_path_any` | 正常 |
 | | `op_get_node(ws, node_id, include_deleted)` | `get_node` / `get_node_any` | 正常 |
 | | `op_list_children(ws, parent_id)` | `list_children` | 正常 |
-| | `op_read_current(ws, node_id)` | `read_current`（返回两态 `JSONB` envelope：`versioned` / `unversioned`） | 返回 `unversioned` 快照 |
-| | `op_read_revision(ws, revision_id)` | `read_revision` | 抛 `P0105` (`unsupported`) |
+| | `op_read_current(node_id)` | `read_current`（返回两态 `JSONB` envelope：`versioned` / `unversioned`） | 返回 `unversioned` 快照 |
+| | `op_read_revision(revision_id)` | `read_revision` | 抛 `P0105` (`unsupported`) |
 | **写与树变更** | `op_create_node(ws, parent_id, name, kind, rev_json, ctx_json, max_nodes)` | `create_node`（单事务完成锁/配额/幂等/写树+内容/`op_log`） | 单条 INSERT 写齐树+8内容列+首次回执 |
 | | `op_write_content(ws, node_id, rev_json, ctx_json)` | `write_content`（含 `lookup_write_result` 路径无关回执预查） | 拒绝 `base_revision_id`（`P0105`）；无 base 整体覆写+首次回执 |
 | | `op_edit_text(ws, node_id, old_text, new_text, base_rev, ctx_json, max_file_size)` | **新增原子单 RTT `edit`**（inline 文本读→精确单次匹配替换→重算 hash/size→写回；解决 L2 `edit` 多 RTT 问题） | 无 CAS 覆写（同 0019 §4.1） |
@@ -121,7 +121,7 @@ crates/schema/src/kernel/
 | | `op_undo_node(ws, node_id, to_revision_id, ctx_json)` | 单节点 undo（追加指向旧内容的 committed revision） | 抛 `P0105` (`unsupported`) |
 | | `op_undo_to(ws, watermark_log_id, policy, ctx_json)` | 0013 会话级 savepoint 前滚补偿（`abort` 策略全原子，单 RTT！） | 抛 `P0105` (`unsupported`) |
 | **Staging** | `op_begin_staging(ws, ttl_ms, ctx_json)` | `begin_staging` | 正常 |
-| | `op_get_staging(ws, session_id)` | `get_staging` | 正常 |
+| | `op_get_staging(session_id)` | `get_staging` | 正常 |
 | | `op_append_staged(ws, session_id, op_id, op_json, ctx_json)` | `append_staged` | 正常 |
 | | `op_commit_staged(ws, session_id, ctx_json, max_nodes)` | `commit_staged`（全 6 种 op 类型，见 §3.2） | 正常（write 落覆写，revision 为 null） |
 | | `op_abort_staged(ws, session_id, expire_before_ts, ctx_json)` | `abort_staged` / `expire_staging` | 正常 |
@@ -129,6 +129,8 @@ crates/schema/src/kernel/
 | | `op_lease_lifecycle(action, lease_json, ctx_json)` / `op_referenced_object_keys(keys, now_ts)` | `acquire_object_lease` / `release_object_lease` / `referenced_object_keys` | `referenced_seg1` 含 tombstone（schema/0005 §4） |
 
 > 注：函数入参采用「标量核心参数 + 结构化可选 `JSONB` 参数（如 `ctx_json`、`rev_json`）」，返回 `JSONB` 或 `TABLE(...)`，兼顾 PG 参数数量限制与未来 additive 演进。`ctx_json` 固定键为 `{actor, idempotency_key}`。
+>
+> 读侧按 id 寻址的函数（`op_read_current` / `op_read_revision` / `op_get_staging` / `op_get_upload` 等）不重复携带 `p_ws`：调用方（Rust adapter 或零 FFI 客户端）必须在返回后校验对象归属当前 workspace，越界一律按 `not_found` 处理。Phase 6 的 `@holtfs/pg` 已对 revision 与 staging session 实施该归属门禁。
 
 ### 3.2 `op_commit_staged` 完整 Op 覆盖（关闭 Spike 修订 #3）
 

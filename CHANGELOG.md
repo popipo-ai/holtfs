@@ -16,6 +16,11 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### Features
 
+- PG 静态函数内核（0024/0025）：`ErrorCode` ↔ SQLSTATE `P0101..P0120` SSOT、`PgKernelEmitter` 三臂（`managed` / `bound-full` / `bound-current-only`）全量函数生成、`migrate up` 安装与 `holtfs.control['pg_kernel']` 记账、`doctor` 漂移/`SECURITY DEFINER`/`search_path` 校验、`holtfs kernel emit|package` 确定性产物
+- `PgRpcAdapter`：每个 `DbAdapter` 方法单 RTT 转为 `SELECT "<schema>"."op_*"(…)`，宿主事务内自动 `SAVEPOINT`，复跑既有 PG 三臂契约矩阵、混部并发、`layout_gates` 与 PG 15/16/17 回归
+- `pg_tle`（Supabase `database.dev`）与 Pigsty `pgext` 纯 SQL 扩展打包：非 superuser 安装、`post_install_grants.sql` 与运行时最小权限实测
+- 零 FFI TypeScript 薄客户端 `@holtfs/pg`：纯 TypeScript、零原生编译；`pg.Pool` / `withTx(pg | Drizzle)` 自动 `SAVEPOINT`；原生 S3 / OSS / Supabase / memory storage 适配器与 `Managed | Borrowed` locator 防线；`HoltFsBash`（同 18 内建 + `edit`/`diff`/`savepoint`/`undo --to`、`readonly|staging|direct` 写模式、`registerCommand`）与 `createHoltfsBashTool`（Vercel AI SDK / JSON-Schema + 提示词 + 输出预算）
+- P5 `savepoint` / `undo_to` 会话级回滚进入 PG 函数内核（`abort` 策略单事务原子）
 - 能力发现 `capabilities()`：core → facade → FFI → Go/Node/Python 四端
 - bound `current_only` 能力档位：门禁收窄、fixture、12 组合契约矩阵、doctor 分支、真实 PG 的 SDK 契约验收
 - 原生 OSS adapter（OpenDAL `services-oss`，pin `=0.58.2`）：`kind: "oss"` 配置贯穿 facade/CLI YAML/FFI/Go/Node/Python + 四端 parity fixture、双 endpoint presign（internal/public）与 STS、RAM policy 文档（managed 全动词 / borrowed 只读）
@@ -23,6 +28,8 @@ All notable changes to this project will be documented in this file. See [conven
 
 ### Bug Fixes
 
+- `sdk-node` `just-bash-fs.ts`：`HoltFsFileSystem.appendFile` 在 `current_only` 档位按 `capabilities().revision_chain` 分流，读当前内容后整体覆写且不携带 CAS base，不再因 `current_revision_id == null` 误报 `conflict`（D-impl-7）
+- PG 内核 `_try_resolve_path`：多段路径解析返回真实 `parent_id`（此前把遍历游标写回节点自身，导致 `resolve_path` 的父指针错误）
 - S3 adapter 对 borrowed key 也叠加配置 prefix：borrowed adopt + 非空 prefix 的读取必然错位（§2.5 修复——随 typed `ObjectLocator` 落地，`Managed` 叠 prefix / `Borrowed` 永不叠加；此前唯一 workaround 是 S3 prefix 置空，升级后非空 prefix 配置可直接使用）
 
 ---

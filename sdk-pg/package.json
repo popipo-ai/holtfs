@@ -1,0 +1,67 @@
+{
+  "name": "@holtfs/pg",
+  "version": "0.2.0",
+  "description": "Zero-FFI TypeScript client for the HoltFS PostgreSQL function kernel",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/popipo-ai/holtfs.git",
+    "directory": "sdk-pg"
+  },
+  "homepage": "https://github.com/popipo-ai/holtfs#readme",
+  "bugs": "https://github.com/popipo-ai/holtfs/issues",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+  ],
+  "engines": {
+    "node": ">=20.18.1"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/unit.test.js test/bash.test.js",
+    "test:pg": "node --test test/pg-e2e.test.js"
+  },
+  "peerDependencies": {
+    "@aws-sdk/client-s3": ">=3.500.0",
+    "@aws-sdk/s3-request-presigner": ">=3.500.0",
+    "@supabase/storage-js": ">=2.5.0",
+    "ali-oss": ">=6.18.0",
+    "pg": ">=8.11.0"
+  },
+  "peerDependenciesMeta": {
+    "@aws-sdk/client-s3": {
+      "optional": true
+    },
+    "@aws-sdk/s3-request-presigner": {
+      "optional": true
+    },
+    "@supabase/storage-js": {
+      "optional": true
+    },
+    "ali-oss": {
+      "optional": true
+    },
+    "pg": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.15.0",
+    "pg": "^8.23.1",
+    "typescript": "^5.8.0"
+  }
+}
