@@ -2,7 +2,7 @@
 
 **Embedded workspace filesystem for agents** — the workspace file tree as a first-class citizen in *your own* database.
 
-> ⚠️ **Early stage — P0–P8 complete, plus the PostgreSQL static-function kernel and the zero-FFI `@holtfs/pg` client.** The Rust API, restricted shell/CLI, Go, Node.js, and Python SDKs, native package matrix, release provenance pipeline, bound layout, `current_only` capability profile, native OSS, and the generated PL/pgSQL function kernel (three arms: `managed`, `bound-full`, `bound-current-only`) are implemented. `@holtfs/pg` adds a pure-TypeScript client with `withTx` + automatic `SAVEPOINT`s, native S3/OSS/Supabase storage adapters, and a programmable Agent Bash (`edit`/`diff`/`savepoint`/staging/custom commands). The project remains alpha and should be validated against your target PostgreSQL/S3-compatible deployment before production use.
+> ⚠️ **Early stage — P0–P8 complete, plus the PostgreSQL static-function kernel and the zero-FFI TypeScript/Python/Go clients and `holtfs mcp`.** The Rust API, restricted shell/CLI, Go, Node.js, and Python SDKs, native package matrix, release provenance pipeline, bound layout, `current_only` capability profile, native OSS, and the generated PL/pgSQL function kernel (three arms: `managed`, `bound-full`, `bound-current-only`) are implemented. Three zero-FFI thin clients — pure-TypeScript `@holtfs/pg`, pure-Python `holtfs-pg` (`py3-none-any`), and pure-Go `sdk-go-pg` (`CGO_ENABLED=0`) — add `withTx` / `with_tx` / `WithTx` with automatic `SAVEPOINT`s, native S3/OSS/Supabase storage adapters, and a programmable Agent Bash (`edit`/`diff`/`savepoint`/staging/custom commands). `holtfs mcp` exposes the same restricted surface as a standard stdio MCP server for Claude Code, Cursor, Codex, and any MCP host. The project remains alpha and should be validated against your target PostgreSQL/S3-compatible deployment before production use.
 
 ## What is this
 
@@ -47,6 +47,8 @@ Platform-independent: Supabase + R2, self-hosted PG + MinIO, or local SQLite + i
 - [Node.js](sdk-node/README.md): Node 20.18.1–24, Linux x86-64 with glibc ≥ 2.30, Promise API and restricted just-bash adapter
 - [Python](sdk-python/README.md): CPython 3.10–3.14 abi3, manylinux/musllinux, asyncio API
 - [`@holtfs/pg`](sdk-pg/README.md): zero-FFI TypeScript client for the PostgreSQL function kernel — Node 20–24, macOS arm64, Linux x64/arm64, Windows, no native compile; `withTx` + automatic `SAVEPOINT`s, native storage adapters, programmable Agent Bash
+- [`holtfs-pg`](sdk-py-pg/README.md): zero-FFI Python client — pure `py3-none-any` wheel over `psycopg` 3 or `asyncpg`; `with_tx` + automatic `SAVEPOINT`s, tool factories for OpenAI/Anthropic/LangGraph
+- [`sdk-go-pg`](sdk-go-pg/README.md): zero-FFI Go client — `CGO_ENABLED=0`, only `pgx/v5`; `WithTx` + automatic `SAVEPOINT`s, `pgxpool` / `pgx.Tx` / `database/sql`
 
 The [SDK and release guide](docs/sdk.md) records the exact compatibility matrix, artifact installation,
 least-privilege configuration, transaction boundary, browser upload, adopt/GC, and upgrade rules.
@@ -77,6 +79,20 @@ cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db sh --workspace "$WORKSPA
 cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db sh --workspace "$WORKSPACE_ID"
 ```
 
+Serve the same restricted surface to any MCP host over newline-delimited JSON-RPC 2.0 on stdio
+(no Node/Python runtime required):
+
+```sh
+cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db mcp \
+  --workspace "$WORKSPACE_ID" --write-mode staging
+```
+
+The six tools are `holtfs_bash`, `holtfs_edit`, `holtfs_diff`, `holtfs_savepoint`,
+`holtfs_undo_to`, and `holtfs_staging`. `readonly` refuses every write before the database;
+`staging` keeps writes invisible until the host approves a commit (opt in with
+`--allow-staging-commit`); `--max-output-chars` bounds bash/diff text output. stdout carries only JSON-RPC
+responses — diagnostics stay on stderr.
+
 `migrate`, `doctor`, and `demo` support `--json`. Shell stdout remains raw bytes so `cat` is binary-safe; shell failures always use one `FsError` JSON line on stderr and a non-zero exit code. Command-line flags override `HOLTFS_*` environment variables, which override YAML configuration. PostgreSQL deployments should provision the target schema for the runtime role before migration; `doctor` reports schema drift, endpoint failures, optional index warnings, storage behavior, and excessive privileges without exposing credentials, and for bound layouts it votes on catalog shape, contract constraints, per-column privileges, and the layout fingerprint.
 
 ## Restricted shell surface
@@ -90,7 +106,7 @@ All commands are resolved through `CommandRegistry`; HoltFS never looks at the h
 
 The grammar supports quoting, escaping, `;`, `&&`, `||`, `|`, and `echo`-only `>`/`>>`. It deliberately rejects command/parameter expansion, assignments, background jobs, compound syntax, arbitrary redirects, and every external command. Writes remain whole-file operations, `>>` is a checked read-concatenate-write, and `rm` is always a soft delete.
 
-`@holtfs/pg` ships the same restricted surface as a programmable TypeScript `HoltFsBash` (identical 18 built-ins plus `edit`/`diff`/`savepoint`/`undo --to`), with `readonly`/`staging`/`direct` write modes, host business commands via `registerCommand()`, and a ready `createHoltfsBashTool()` for Vercel AI SDK / JSON-Schema tool registries.
+`@holtfs/pg` ships the same restricted surface as a programmable TypeScript `HoltFsBash` (identical 18 built-ins plus `edit`/`diff`/`savepoint`/`undo --to`), with `readonly`/`staging`/`direct` write modes, host business commands via `registerCommand()`, and a ready `createHoltfsBashTool()` for Vercel AI SDK / JSON-Schema tool registries. `holtfs-pg` and `sdk-go-pg` provide equivalent programmable Bash clients in Python and Go, and `holtfs mcp` exposes the six-tool surface to any MCP host with the same write-mode semantics.
 
 `grep` matching is a substring match over whole-file content (no regex, no `LIKE` wildcards, so no ReDoS or escaping surprises), case-sensitive by default. `-i` folds case through the database's `LOWER()` on both sides: ASCII folding is byte-identical on PostgreSQL and SQLite, but Unicode case folding is **not** part of the contract — the database candidate gate folds ASCII only, while the per-line filter applies Unicode-aware folding, so a cross-case non-ASCII match surfaces only in files that also contain an ASCII-equivalent match of the pattern. Matching is line-oriented, so patterns containing control characters are rejected outright rather than silently never matching. Whether a hit carries a path prefix is decided by the target, not by a flag: a directory target always emits `path:…` so multi-file hits stay attributable, a single-file target emits bare lines, and `-r` is accepted for GNU familiarity without changing either (search is always subtree-wide).
 
@@ -118,7 +134,7 @@ HoltFS executes no code — it is a capability sandbox, not an execution sandbox
 
 ## Status & docs
 
-- **Current milestone**: P0–P4 complete and P6 `DbLayout` (managed/bound) implemented; Rust, Go, Node.js, and Python surfaces share the versioned SDK parity contract, and release packages pass clean-consumer tests
+- **Current milestone**: P0–P8, the PostgreSQL static-function kernel, the three zero-FFI clients (TypeScript/Python/Go), and `holtfs mcp` are implemented; Rust, Go, Node.js, and Python surfaces share the versioned SDK parity contract, and release packages pass clean-consumer tests
 - **Design spec**: [specs/feat/0001-holtfs-design.md](specs/feat/0001-holtfs-design.md) — positioning, architecture, data model, phased plan
 - **P1 implementation plan**: [specs/feat/0002-p1-core-impl-plan.md](specs/feat/0002-p1-core-impl-plan.md) — implemented deliverables and exit gates
 - **P2 implementation and verification**: [specs/feat/0003-p2-staging-cli-impl-plan.md](specs/feat/0003-p2-staging-cli-impl-plan.md), [specs/feat/0004-p2-verification-plan.md](specs/feat/0004-p2-verification-plan.md)

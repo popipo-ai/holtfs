@@ -44,6 +44,7 @@ test-contract:
 	@cargo test -p holtfs --test layout_gates --all-features --locked -- --ignored --nocapture
 	@cargo test -p holtfs-cli --test doctor_contract --all-features --locked -- --ignored --nocapture
 	@cargo test -p holtfs-cli --test adopt_contract --all-features --locked -- --ignored --nocapture
+	@cargo test -p holtfs-cli --test mcp_contract --all-features --locked -- --ignored --nocapture
 
 # 0025 Phase 5：pg_tle（Supabase）与 Pigsty pgext 纯 SQL 扩展包。纯离线、逐字节确定。
 kernel-package:

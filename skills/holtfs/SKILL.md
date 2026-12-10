@@ -14,6 +14,8 @@ You have a workspace filesystem. Files live in a database (with full version his
 | Your host gives you a single shell-style tool (e.g. `workspace_shell("ls -la /notes")`) | **Shell pass-through** — write commands from [commands.md](commands.md) |
 | Your host maps individual tools (`read`/`write`/`grep`/`move`…) | **Semantic tools** — same semantics, one call per operation |
 | Your host is Node/TypeScript and owns a PostgreSQL pool | **`@holtfs/pg` zero-FFI client** — `withTx` joins your transaction with automatic kernel `SAVEPOINT`s; `createHoltfsBashTool` gives you a ready Agent tool |
+| Your host is Python or Go and owns a PostgreSQL pool | **`holtfs-pg` / `sdk-go-pg` zero-FFI clients** — `with_tx` / `WithTx` join your transaction with automatic `SAVEPOINT`s; no native build |
+| Your MCP host (Claude Code, Cursor, Codex, …) can launch a local stdio server | **`holtfs mcp`** — no Node/Python runtime needed; same six restricted tools and `direct`/`staging`/`readonly` write modes |
 | You need host business commands in the same pipeline as filesystem commands | **`HoltFsBash.registerCommand`** — custom commands participate in `;`, `&&`, `\|\|`, and `\|` |
 | A change set needs host approval before becoming visible | **`writeMode: "staging"`** — stage writes, then `commitStaging()` or `abortStaging()` |
 | Retrieval-only turn | **`writeMode: "readonly"`** — every write is refused before touching the database |
@@ -32,6 +34,17 @@ business commands with `bash.registerCommand(name, { description, execute })`;
 tool with a condensed copy of this skill and an output character/token budget.
 See [commands.md](commands.md) for the extension surface and
 [recipes.md](recipes.md) §10–11 for same-transaction and staged-approval flows.
+
+### `holtfs mcp`
+
+The Rust CLI serves the same restricted surface over newline-delimited
+JSON-RPC 2.0 on stdio. Point any MCP host at `holtfs mcp --workspace <uuid>`
+with your usual `--database-url` / config flags; `--write-mode` selects
+`direct`, `staging`, or `readonly`. The six tools are `holtfs_bash`,
+`holtfs_edit`, `holtfs_diff`, `holtfs_savepoint`, `holtfs_undo_to`, and
+`holtfs_staging`. Staging commit is refused unless the host explicitly adds
+`--allow-staging-commit`; `--max-output-chars` bounds `holtfs_bash` / `holtfs_diff` text output.
+See [recipes.md](recipes.md) §12.
 
 ## Hard rules (never negotiable)
 

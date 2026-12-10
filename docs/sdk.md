@@ -13,6 +13,8 @@ HoltFS 0.1 的 Rust facade 是唯一领域语义实现。Go、Node.js 和 Python
 | Node.js | Node 20.18.1、22、24，Linux x86-64，glibc ≥ 2.30 | npm `.tgz`，内含 Node-API addon | 无 |
 | Node.js 零 FFI（`@holtfs/pg`） | Node ≥ 20.18.1，macOS arm64、Linux x64/arm64、Windows；**零原生编译**（运行时只需 Node 兼容的 `pg` driver） | npm `.tgz`，纯 TypeScript | 无 |
 | Python | CPython 3.10–3.14，Linux x86-64 glibc / musl | abi3 manylinux / musllinux wheel；sdist | 无 |
+| Python 零 FFI（`holtfs-pg`） | CPython ≥ 3.10，任意平台（`py3-none-any`）；**零原生编译**（运行时按 extras 选择 `psycopg` 3 或 `asyncpg`） | 纯 Python wheel `holtfs_pg-0.2.0-py3-none-any.whl` | 无 |
+| Go 零 FFI（`sdk-go-pg`） | Go ≥ 1.23，`CGO_ENABLED=0`，linux/darwin/windows × amd64/arm64；**零 cgo、零 Rust staticlib** | Go module（仅依赖纯 Go 的 `pgx/v5`） | 无 |
 
 ### 事务能力对照
 
@@ -20,6 +22,8 @@ HoltFS 0.1 的 Rust facade 是唯一领域语义实现。Go、Node.js 和 Python
 |---|---|---|---|
 | Rust（`holtfs` facade） | `OpCtx.tx: Option<&mut (dyn Any + Send)>` 注入宿主连接 | adapter 在宿主事务内自动 `SAVEPOINT`，内核错误不毒化外层事务 | 宿主本身是 Rust，直接持有 `sqlx` 事务 |
 | 零 FFI `@holtfs/pg` + PG 函数内核 | `fs.withTx(tx)` 传入 `pg.PoolClient` / Drizzle tx | 每次 `op_*` 调用前自动 `SAVEPOINT holtfs_op_<seq>`，失败先 `ROLLBACK TO` 再抛出还原的 `HoltFsError` | Node/TypeScript 宿主（含提供 Node 兼容 `pg` 的 serverless 运行时） |
+| 零 FFI `holtfs-pg`（Python）+ PG 函数内核 | `client.with_tx(conn)` 传入 `psycopg.AsyncConnection` / `asyncpg.Connection`（池亦可） | 每次内核调用自动 `SAVEPOINT holtfs_op_<n>`；内核错误只回滚该 savepoint，业务事务保持可用 | Python 异步宿主（FastAPI / LangGraph / 自研 agent） |
+| 零 FFI `sdk-go-pg`（Go）+ PG 函数内核 | `client.WithTx(tx)` 传入 `pgx.Tx` / `database/sql` 事务 | 每次内核调用自动 `SAVEPOINT holtfs_op_<n>`；`CGO_ENABLED=0` 跨平台 | Go 宿主（pgxpool / database/sql） |
 | 既有 FFI SDK（Node napi / Go cgo / Python PyO3） | 不提供宿主事务句柄；多文件原子性走 `staging` 两阶段提交 | staging commit 全有或全无；单 op 失败自身回滚 | 需要预编译原生包或非 PG 后端（SQLite）的部署 |
 
 未列出的 OS、CPU 或 libc 不是 0.1 支持目标。Go 的非 Linux/amd64、关闭 cgo，以及错误的 libc
@@ -31,7 +35,9 @@ Release 制品，不声称这些包已经发布到公共 npm、PyPI 或 Go modul
 - [Go SDK](../sdk-golang/README.md)
 - [Node.js SDK](../sdk-node/README.md)
 - [Python SDK](../sdk-python/README.md)
-- [`@holtfs/pg` 零 FFI 客户端](../sdk-pg/README.md)
+- [`@holtfs/pg` 零 FFI TypeScript 客户端](../sdk-pg/README.md)
+- [`holtfs-pg` 零 FFI Python 客户端](../sdk-py-pg/README.md)
+- [`sdk-go-pg` 零 FFI Go 客户端](../sdk-go-pg/README.md)
 
 ## `@holtfs/pg`：零 FFI TypeScript 薄客户端
 
@@ -76,6 +82,81 @@ await tx.query("COMMIT"); // 业务行与文件同事务
   （`managed` / `bound-full` / `bound-current-only`）+ `withTx` 提交/回滚/
   savepoint 恢复 + Agent 任务链由 `sdk-pg/test/pg-e2e.test.js` 实跑。
 
+
+## 零 FFI 多语言薄客户端（Python / Go）
+
+三门零 FFI 客户端（TypeScript `@holtfs/pg`、Python `holtfs-pg`、Go `sdk-go-pg`）共享同一
+PostgreSQL 函数内核与同一错误契约：open 只读校验 `kernel_contract_version`，永不执行 DDL；
+宿主事务内每次内核读写自动 `SAVEPOINT holtfs_op_<n>`；只读 `SQLSTATE` + `DETAIL` 6 键 JSON，
+`57014` → 可重试 `timeout`，其余原生 PG 错误脱敏为可重试 `backend`。
+
+```python
+# pip install "holtfs-pg[psycopg]"
+from holtfs_pg import HoltFsPgClient, MemoryStorage, psycopg_executor
+
+client = await HoltFsPgClient.open(
+    psycopg_executor(conn), workspace_id=ws, actor="agent:reports/7",
+    storage=MemoryStorage(),
+)
+scoped = client.with_tx(tx_conn)             # automatic SAVEPOINT per kernel call
+await scoped.write("/receipts/42.md", b"...", mime_type="text/markdown")
+await business_insert(tx_conn)
+```
+
+```go
+// CGO_ENABLED=0 go get github.com/popipo-ai/holtfs/sdk-go-pg
+client, err := holtfspg.Open(ctx, holtfspg.Config{
+    Executor:    holtfspg.PgxPoolExecutor(pool),
+    WorkspaceID: ws,
+    Actor:       "agent:reports/7",
+    Schema:      "holtfs",
+    Storage:     holtfspg.NewMemoryStorage(holtfspg.MemoryStorageOptions{}),
+})
+scoped := client.WithTx(holtfspg.PgxTxExecutor(tx)) // automatic SAVEPOINT per kernel call
+_, err = scoped.Write(ctx, "/receipts/42.md", []byte("..."),
+    holtfspg.WriteOptions{MimeType: "text/markdown"})
+```
+
+两门客户端都包含同一受限虚拟 Bash（18 内建命令 + `edit`/`diff`/`savepoint`/`undo --to`、
+`direct | staging | readonly` 写模式）与工具工厂（Python：OpenAI / Anthropic / LangGraph；
+Go：标准 JSON Schema），并复用 `sdk-contract/fixture-v1.json` 三臂 parity 验收。
+
+## `holtfs mcp`：标准 stdio MCP Server
+
+Rust CLI 直接提供 newline-delimited JSON-RPC 2.0 的本地 MCP Server，任意支持 stdio MCP 的
+宿主（Claude Code / Cursor / Codex 等）即插即用，无需 Node/Python 运行时：
+
+```json
+{
+  "mcpServers": {
+    "holtfs": {
+      "command": "holtfs",
+      "args": [
+        "mcp", "--workspace", "0198c511-4328-7a41-8ea2-cb554956d245",
+        "--database-url", "postgres://app@127.0.0.1/host",
+        "--write-mode", "staging"
+      ]
+    }
+  }
+}
+```
+
+- **协议面**：`initialize`（协商 `2025-11-25` / `2025-03-26` / `2024-11-05`）、
+  `notifications/initialized`、`ping`、`tools/list`、`tools/call`；stdout 只输出合法
+  JSON-RPC 响应，诊断只走 stderr。协议错误使用 `-32700` / `-32600` / `-32601` / `-32602`。
+  策略/校验拒绝返回 `result.isError: true` + 脱敏 6 键 `FsError` JSON；已执行但失败的 shell
+  命令返回 bash 载荷（`exit_code`/`stdout`/`stderr`），其中 `stderr` 是同一个 `FsError` JSON。
+- **6 个受限工具**：`holtfs_bash`、`holtfs_edit`、`holtfs_diff`、`holtfs_savepoint`、
+  `holtfs_undo_to`、`holtfs_staging`。
+- **三种写模式**：`direct` 立即写入；`staging` 把单条简单写命令（`mkdir`/`mv`/`rm`/
+  `restore`/`echo >` / `echo >>`）与 `holtfs_edit` 路由进会话级 staging session，并在
+  session 内组合同一路径的后续 append/edit，提交前对外部读者完全不可见；`readonly` 在触达
+  数据库前拒绝一切写命令。
+- **人工审批闸门**：默认只允许 `holtfs_staging(action="info"|"abort")`；`commit` 需宿主显式
+  以 `--allow-staging-commit` 启动 server。
+- **输出预算**：`--max-output-chars <N>`（默认 16000）只作用于 `holtfs_bash` / `holtfs_diff`
+  的自由文本输出，按 UTF-8 字符边界安全截断并标记 `truncated: true`；其余工具返回结构化领域
+  对象（`holtfs_diff` 的 revision 模式在 current_only 上返回 `unsupported`）。
 
 ## 安装发布制品
 

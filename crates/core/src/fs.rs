@@ -207,6 +207,42 @@ impl WorkspaceFs {
         ops::read_content(&*self.db, &*self.storage, &node, read_ctx).await
     }
 
+    /// 按 id 读取 revision 元信息，并校验其节点归属当前 workspace。
+    ///
+    /// 归属门禁（0024 §5）：按 id 寻址的读不携带 `p_ws`，因此这里必须校验归属。
+    /// 越界一律折叠为携带**调用方输入**的 `not_found`——不暴露外部 workspace 的
+    /// 节点 id、存在性或表名。软删除节点的历史仍可读取（`get_node_any`），审计与
+    /// differencing 工具因此能看到删除前的版本。
+    pub async fn revision(&self, revision_id: Uuid) -> Result<Revision, FsError> {
+        let mut read_ctx = DbReadCtx::autonomous();
+        let revision = self
+            .db
+            .read_revision(revision_id, read_ctx.reborrow())
+            .await?;
+        self.db
+            .get_node_any(self.ws, revision.node_id, read_ctx)
+            .await
+            .map_err(|_| FsError::not_found(format!("revision {revision_id}")))?;
+        Ok(revision)
+    }
+
+    /// 按 id 读取某个历史 revision 的内容（differencing 与审计工具用）。
+    ///
+    /// 归属门禁与软删除历史语义见 [`WorkspaceFs::revision`]。current_only 档位的
+    /// adapter 对 `read_revision` 返回 `unsupported`。
+    pub async fn read_revision(&self, revision_id: Uuid) -> Result<FileContent, FsError> {
+        let revision = self.revision(revision_id).await?;
+        ops::read_stored_content(
+            &*self.storage,
+            &revision.content,
+            revision.size_bytes,
+            &revision.mime_type,
+            revision.content_ownership,
+            Some(revision.node_id),
+        )
+        .await
+    }
+
     /// 读 external 文件的 presigned URL（含 TTL）。
     ///
     /// 检查顺序（信息量大者先报）：先判 inline（inline 内容该用 `read`，与后端
