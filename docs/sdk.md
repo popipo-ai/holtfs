@@ -8,7 +8,8 @@ HoltFS 0.1 的 Rust facade 是唯一领域语义实现。Go、Node.js 和 Python
 
 | Surface | 版本/平台 | 交付物 | 运行时下载 |
 |---|---|---|---|
-| Rust facade / CLI | Rust 1.95.0，Linux x86-64 glibc | Git tag 源码；CLI tar.gz | 无 |
+| Rust facade / CLI | Rust 1.95.0；CLI 覆盖 Linux x86-64/arm64 glibc、macOS arm64、Windows x86-64 | Git tag 源码；平台 CLI 归档（`linux-amd64-glibc` / `linux-arm64-glibc` / `darwin-arm64` / `windows-amd64`） | 无 |
+| PostgreSQL 纯 SQL 内核扩展（`holtfs-pg-kernel`） | PostgreSQL 15–17，managed layout；`pg_tle`（Supabase）与 Pigsty `pgext` 双形态 | `holtfs-pg-kernel-<ver>.tar.gz`（`pgext/` + `pgtle/` + `manifest.json` + 打包辅助文件） | 无 |
 | Go | Go 1.23–1.25，Linux x86-64，`CGO_ENABLED=1` | glibc / musl tar.gz，内含 staticlib | 无 |
 | Node.js | Node 20.18.1、22、24，Linux x86-64，glibc ≥ 2.30 | npm `.tgz`，内含 Node-API addon | 无 |
 | Node.js 零 FFI（`@holtfs/pg`） | Node ≥ 20.18.1，macOS arm64、Linux x64/arm64、Windows；**零原生编译**（运行时只需 Node 兼容的 `pg` driver） | npm `.tgz`，纯 TypeScript | 无 |
@@ -27,8 +28,10 @@ HoltFS 0.1 的 Rust facade 是唯一领域语义实现。Go、Node.js 和 Python
 | 既有 FFI SDK（Node napi / Go cgo / Python PyO3） | 不提供宿主事务句柄；多文件原子性走 `staging` 两阶段提交 | staging commit 全有或全无；单 op 失败自身回滚 | 需要预编译原生包或非 PG 后端（SQLite）的部署 |
 
 未列出的 OS、CPU 或 libc 不是 0.1 支持目标。Go 的非 Linux/amd64、关闭 cgo，以及错误的 libc
-选择会在编译期失败；Node package metadata 也只声明实际构建过的 target。当前流水线生成 GitHub
-Release 制品，不声称这些包已经发布到公共 npm、PyPI 或 Go module proxy。
+选择会在编译期失败；Node package metadata 也只声明实际构建过的 target。默认流水线只生成 GitHub
+Release 制品（统一 `SHA256SUMS` + attestation）；公共 npm / PyPI 发布需要显式设置
+`PUBLISH_NPM=true` / `PUBLISH_PYPI=true` 并配置 Trusted Publishing，Go 零 FFI 客户端则随
+`sdk-go-pg/v<ver>` 子模块 tag 解析。
 
 各语言的可运行 quickstart 与 API 约定见：
 
@@ -160,20 +163,40 @@ Rust CLI 直接提供 newline-delimited JSON-RPC 2.0 的本地 MCP Server，任�
 
 ## 安装发布制品
 
-每个 tag release 都包含 CLI、Go glibc/musl archives、Node package、Python wheels/sdist、
-`ARTIFACTS.tsv`（压缩/归档体积与文件类型）、`SHA256SUMS`、SPDX JSON SBOM、第三方许可证清单和 GitHub artifact attestation。各语言包本身也包含 Apache-2.0/MIT license。下载后先执行：
+每个 tag release 都包含以下 GitHub Release 资产：
+
+- **多平台 CLI**：`holtfs-cli-<ver>-linux-amd64-glibc.tar.gz`、
+  `holtfs-cli-<ver>-linux-arm64-glibc.tar.gz`、`holtfs-cli-<ver>-darwin-arm64.tar.gz`、
+  `holtfs-cli-<ver>-windows-amd64.zip`（内含 `bin/holtfs[.exe]` + license + `README.md` + `THREAT_MODEL.md`）；
+- **零 FFI 客户端**：`holtfs-pg-<ver>.tgz`（`@holtfs/pg`，纯 TypeScript、零 `.node`）、
+  `holtfs_pg-<ver>-py3-none-any.whl` + `holtfs_pg-<ver>.tar.gz`（纯 Python、零原生二进制）；
+- **纯 SQL 内核 bundle**：`holtfs-pg-kernel-<ver>.tar.gz`（`pgext/` + `pgtle/` + 确定性 `manifest.json`）；
+- **既有 FFI SDK**：Go glibc/musl archives、Node package、Python abi3/musllinux wheels 与 sdist；
+- `ARTIFACTS.tsv`（压缩/归档体积与文件类型）、`SHA256SUMS`、SPDX JSON SBOM、第三方许可证清单和 GitHub artifact attestation。
+
+各语言包本身也包含 Apache-2.0/MIT license 与 `THREAT_MODEL.md`。下载后先执行：
 
 ```sh
 sha256sum --check SHA256SUMS
 ```
 
-Go archive 本身是一个带目标 staticlib 的 module tree；选择与运行环境匹配的 libc archive。musl
-consumer 还要加 `-tags holtfs_musl`。Node 可对 `.tgz` 执行 `npm install ./holtfs-sdk-<version>.tgz`；
-Python 可对匹配平台的 wheel 执行 `python -m pip install ./holtfs-<version>-*.whl`。安装后不会联网
-获取 native library。
+零 FFI 包可直接安装：Node 用 `npm install ./holtfs-pg-<ver>.tgz`，Python 用
+`python -m pip install ./holtfs_pg-<ver>-py3-none-any.whl`；两者都无原生编译步骤。
+内核 bundle 按包内 `pgext/README.md` 以 `CREATE EXTENSION holtfs;` 安装，安装后仍需执行
+`post_install_grants.sql` 完成最小权限授权（安装扩展 ≠ 对业务角色放权）。
+
+Go 零 FFI 客户端以 **Go module 子模块 tag** 发布：release workflow 在 GitHub Release 成功后幂等创建并推送
+`sdk-go-pg/v<ver>`（本地可用 `make release-tag-go-pg`），因此
+`go get github.com/popipo-ai/holtfs/sdk-go-pg@v<ver>` 直接可用。
+
+**可选公共渠道发布（默认关闭）**：仓库变量 `PUBLISH_NPM=true` 时 release workflow 以
+`npm publish --provenance --access public` 发布 `@holtfs/pg`；`PUBLISH_PYPI=true` 时通过
+`pypa/gh-action-pypi-publish` 的 Trusted Publishing 发布 `holtfs_pg` wheel 与 sdist。两者都使用
+GitHub OIDC（`id-token: write`）；npm 同时接受仓库 secret `NPM_TOKEN`，便于未启用 Trusted
+Publishing 时回退。未设置变量时只发布 GitHub Release 资产，不触碰公共 registry。
 
 同一 tag 的同名 asset 不允许覆盖；release workflow 的重跑遇到已存在 asset 会失败。若渠道发布失败，撤销 latest/channel 指针，但保留已经生成的 release、checksum 与 attestation 供审计，再以新版本修复。
-创建 release tag 前先运行 `make prepare-release`，由 git-cliff 把对应版本写入 `CHANGELOG.md`；打包门禁同时校验 tag、Cargo、npm、Python metadata 与 changelog 标题一致。
+创建 release tag 前先运行 `make prepare-release`，由 git-cliff 把对应版本写入 `CHANGELOG.md`；打包门禁同时校验 tag、Cargo、npm、Python metadata 与 changelog 标题一致。`make release` 在 `cargo release tag/push` 之后自动执行 `make release-tag-go-pg`。
 
 ## 配置与迁移角色
 

@@ -6,21 +6,140 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
-  actions: read
-  attestations: write
-  contents: write
-  id-token: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  # 预编译生成器资产的 gh 下载认证（私有仓库）
-  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
-  release:
-    name: Build, attest, and publish release assets
+  gates:
+    name: Release-blocking source and endpoint gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      # 预编译生成器资产的 gh 下载认证（私有仓库）
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/az /opt/ghc \
+            /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+        with:
+          toolchain: nightly
+          components: rustfmt
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+        with:
+          toolchain: 1.95.0
+          components: clippy
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: sdk-golang/go.mod
+          cache-dependency-path: sdk-golang/go.mod
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            sdk-node/package-lock.json
+            sdk-pg/package-lock.json
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.14"
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.12.1"
+          enable-cache: true
+          cache-dependency-glob: |
+            sdk-python/uv.lock
+            sdk-py-pg/uv.lock
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - uses: taiki-e/install-action@13608cbb45b01feb47ef444ab1a42dc41ad56f1a # v2.79.11
+        with:
+          tool: cargo-nextest
+      - uses: taiki-e/install-action@13608cbb45b01feb47ef444ab1a42dc41ad56f1a # v2.79.11
+        with:
+          tool: cargo-audit
+      - uses: taiki-e/install-action@13608cbb45b01feb47ef444ab1a42dc41ad56f1a # v2.79.11
+        with:
+          tool: cargo-deny
+      - uses: taiki-e/install-action@13608cbb45b01feb47ef444ab1a42dc41ad56f1a # v2.79.11
+        with:
+          tool: typos-cli
+      - name: Version SSOT and release metadata
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: make sdk-version-check
+      - name: Run release-blocking Rust and policy gates
+        run: make build check test fmt-check clippy clippy-strict doc error-redaction-lint
+      - name: Run contract, packaging, and supply-chain gates
+        run: make test-contract test-kernel-packaging audit deny typos
+      - name: Run zero-FFI SDK gates
+        run: |
+          make test-sdk-pg test-sdk-pg-contract
+          make test-sdk-py-pg test-sdk-py-pg-contract
+          make test-sdk-go-pg test-sdk-go-pg-contract
+      - name: Run legacy native SDK gates
+        run: make sdk-check-generated test-sdk test-sdk-go-musl test-sdk-go-contract
+      - name: Check minimal-feature build
+        run: cargo check --workspace --all-targets --no-default-features --locked
+
+  build-cli:
+    name: CLI (${{ matrix.platform }})
+    needs: gates
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-arm64-glibc
+            os: ubuntu-24.04-arm
+          - platform: darwin-arm64
+            os: macos-14
+          - platform: windows-amd64
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+        with:
+          toolchain: 1.95.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.14"
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - name: Install GNU make and POSIX tools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install make --no-progress -y
+          # GNU make 在 Windows 上优先用 sh.exe 执行 recipe；显式把 Git for Windows 的
+          # POSIX 工具目录放到 PATH，保证 mktemp/cp/tar/chmod 与 make 的 shell 可用。
+          "C:\Program Files\Git\usr\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Package and smoke-test CLI
+        shell: bash
+        env:
+          CLI_PLATFORM: ${{ matrix.platform }}
+        run: make test-package-cli
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: cli-${{ matrix.platform }}
+          path: target/sdk-packages/holtfs-cli-*
+          if-no-files-found: error
+
+  build-packages:
+    name: Linux packages (CLI + zero-FFI + kernel + legacy FFI)
+    needs: gates
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Free runner disk space
         run: |
@@ -40,7 +159,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: sdk-node/package-lock.json
+          cache-dependency-path: |
+            sdk-node/package-lock.json
+            sdk-pg/package-lock.json
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
@@ -51,36 +172,61 @@ jobs:
         with:
           version: "0.12.1"
           enable-cache: true
-          cache-dependency-glob: sdk-python/uv.lock
+          cache-dependency-glob: |
+            sdk-python/uv.lock
+            sdk-py-pg/uv.lock
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-      - uses: taiki-e/install-action@13608cbb45b01feb47ef444ab1a42dc41ad56f1a # v2.79.11
-        with:
-          tool: cargo-nextest
-      - uses: taiki-e/install-action@13608cbb45b01feb47ef444ab1a42dc41ad56f1a # v2.79.11
-        with:
-          tool: cargo-audit
-      - uses: taiki-e/install-action@13608cbb45b01feb47ef444ab1a42dc41ad56f1a # v2.79.11
-        with:
-          tool: cargo-deny
-      - uses: taiki-e/install-action@13608cbb45b01feb47ef444ab1a42dc41ad56f1a # v2.79.11
-        with:
-          tool: typos-cli
-      - name: Run release-blocking source and endpoint gates
-        run: |
-          make build check test fmt-check clippy clippy-strict doc
-          make test-contract audit deny typos
-          make sdk-check-generated test-sdk test-sdk-go-musl test-sdk-go-contract
-          cargo check --workspace --all-targets --no-default-features --locked
-      - name: Build and test release packages
+      - name: Build and consumer-test all release packages
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: make test-package-sdk
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: sdk-packages
+          path: target/sdk-packages/
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Publish GitHub Release (SBOM, attestations, checksums)
+    needs: [build-packages, build-cli]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      attestations: write
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: sdk-packages
+          path: target/release-assets
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: cli-*
+          path: target/release-assets
+          merge-multiple: true
+      - name: Flatten and assert unique asset names
+        run: |
+          test -z "$(find target/release-assets -mindepth 2 -type f -print -quit)"
+          duplicates=$(find target/release-assets -type f -printf '%f\n' | sort | uniq -d)
+          if [ -n "$duplicates" ]; then
+            echo "duplicate release asset names:" >&2
+            printf '%s\n' "$duplicates" >&2
+            exit 1
+          fi
+          ls -l target/release-assets
+      - name: Regenerate unified artifact manifest and checksums
+        run: |
+          rm -f target/release-assets/ARTIFACTS.tsv target/release-assets/SHA256SUMS
+          make sdk-artifact-manifest SDK_PACKAGE_OUT="$PWD/target/release-assets"
       - name: Generate SPDX SBOM
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
-          path: target/sdk-packages
+          path: target/release-assets
           format: spdx-json
-          output-file: target/sdk-packages/holtfs-sdk.spdx.json
+          output-file: target/release-assets/holtfs-sdk.spdx.json
           upload-artifact: false
           upload-release-assets: false
       - name: Generate license inventory and final checksums
@@ -90,22 +236,24 @@ jobs:
             versionInfo,
             licenseConcluded,
             licenseDeclared
-          }]' target/sdk-packages/holtfs-sdk.spdx.json \
-            > target/sdk-packages/THIRD_PARTY_LICENSES.json
-          cd target/sdk-packages
-          sha256sum *.tar.gz *.tgz *.whl ARTIFACTS.tsv \
+          }]' target/release-assets/holtfs-sdk.spdx.json \
+            > target/release-assets/THIRD_PARTY_LICENSES.json
+          cd target/release-assets
+          shopt -s nullglob
+          sha256sum *.tar.gz *.tgz *.whl *.zip ARTIFACTS.tsv \
             holtfs-sdk.spdx.json THIRD_PARTY_LICENSES.json > SHA256SUMS
       - name: Attest release provenance
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
           subject-path: |
-            target/sdk-packages/*.tar.gz
-            target/sdk-packages/*.tgz
-            target/sdk-packages/*.whl
-            target/sdk-packages/ARTIFACTS.tsv
-            target/sdk-packages/SHA256SUMS
-            target/sdk-packages/holtfs-sdk.spdx.json
-            target/sdk-packages/THIRD_PARTY_LICENSES.json
+            target/release-assets/*.tar.gz
+            target/release-assets/*.tgz
+            target/release-assets/*.whl
+            target/release-assets/*.zip
+            target/release-assets/ARTIFACTS.tsv
+            target/release-assets/SHA256SUMS
+            target/release-assets/holtfs-sdk.spdx.json
+            target/release-assets/THIRD_PARTY_LICENSES.json
       - name: Publish immutable GitHub release assets
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
@@ -113,10 +261,75 @@ jobs:
           generate_release_notes: true
           overwrite_files: false
           files: |
-            target/sdk-packages/*.tar.gz
-            target/sdk-packages/*.tgz
-            target/sdk-packages/*.whl
-            target/sdk-packages/ARTIFACTS.tsv
-            target/sdk-packages/SHA256SUMS
-            target/sdk-packages/holtfs-sdk.spdx.json
-            target/sdk-packages/THIRD_PARTY_LICENSES.json
+            target/release-assets/*.tar.gz
+            target/release-assets/*.tgz
+            target/release-assets/*.whl
+            target/release-assets/*.zip
+            target/release-assets/ARTIFACTS.tsv
+            target/release-assets/SHA256SUMS
+            target/release-assets/holtfs-sdk.spdx.json
+            target/release-assets/THIRD_PARTY_LICENSES.json
+      - name: Tag Go submodule (idempotent)
+        run: |
+          tag="sdk-go-pg/${GITHUB_REF_NAME}"
+          if git ls-remote --tags origin "refs/tags/${tag}" | grep -q .; then
+            echo "${tag} already exists on origin; skipping"
+          else
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                tag -a "${tag}" -m "sdk-go-pg ${GITHUB_REF_NAME}" "${GITHUB_SHA}"
+            git push origin "${tag}"
+          fi
+
+  publish-npm:
+    name: Publish @holtfs/pg (opt-in)
+    needs: publish-github-release
+    if: vars.PUBLISH_NPM == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: sdk-packages
+          path: target/sdk-packages
+      - name: Publish zero-FFI TypeScript package
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            unset NODE_AUTH_TOKEN
+            rm -f "${NPM_CONFIG_USERCONFIG:-}"
+          fi
+          npm publish target/sdk-packages/holtfs-pg-*.tgz --provenance --access public
+
+  publish-pypi:
+    name: Publish holtfs-pg (opt-in)
+    needs: publish-github-release
+    if: vars.PUBLISH_PYPI == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: sdk-packages
+          path: target/sdk-packages
+      - name: Stage pure-Python wheel and sdist
+        run: |
+          mkdir -p target/pypi-dist
+          cp target/sdk-packages/holtfs_pg-*.whl target/pypi-dist/
+          cp target/sdk-packages/holtfs_pg-*.tar.gz target/pypi-dist/
+          ls -l target/pypi-dist
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: target/pypi-dist

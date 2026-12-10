@@ -28,6 +28,7 @@ All notable changes to this project will be documented in this file. See [conven
 - bound `current_only` 能力档位：门禁收窄、fixture、12 组合契约矩阵、doctor 分支、真实 PG 的 SDK 契约验收
 - 原生 OSS adapter（OpenDAL `services-oss`，pin `=0.58.2`）：`kind: "oss"` 配置贯穿 facade/CLI YAML/FFI/Go/Node/Python + 四端 parity fixture、双 endpoint presign（internal/public）与 STS、RAM policy 文档（managed 全动词 / borrowed 只读）
 - 契约矩阵 storage 维加 `oss` → 16 组合（db 四臂 × storage 四后端）；`HOLTFS_TEST_OSS_*` 凭证 env 驱动、无凭证显式跳过、`HOLTFS_REQUIRE_OSS=1` fail-closed；CI secrets 接线与真实凭证 smoke 清单成文
+- v0.2.0 多平台与零 FFI 发布流水线：跨平台 CLI 归档（`linux-amd64-glibc` / `linux-arm64-glibc` / `darwin-arm64` / `windows-amd64` zip）、干净临时 staging 的零 FFI `@holtfs/pg` 与 `holtfs-pg` 打包（`THREAT_MODEL.md` 入包）、纯 SQL 内核 bundle（`pgext` + `pg_tle` + `manifest.json`）、Go 子模块 tag `sdk-go-pg/v<ver>`、可选 npm/PyPI Trusted Publishing，以及统一 `ARTIFACTS.tsv` / `SHA256SUMS` / SBOM / attestation 的多 job release workflow 与 macOS+Linux 原生 CI 覆盖
 
 ### Bug Fixes
 
