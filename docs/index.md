@@ -8,7 +8,7 @@ P8 与 PG 函数内核已落地：[0023 原生 OSS 实施计划](../specs/feat/0
 
 ## Guides
 
-- [SDK 与发布指南](./sdk.md) — 平台兼容、安装、最小权限、事务边界、adopt/GC 与升级（含零 FFI `@holtfs/pg` 与 `withTx` 事务能力对照）
+- [SDK 与发布指南](./sdk.md) — 平台兼容、安装、最小权限、事务边界、adopt/GC 与升级（含零 FFI TS/Python/Go 客户端、`withTx` 事务能力对照与 `holtfs mcp`）
 - [错误码对照表](./errors.md) — 每个 code 的含义、是真故障还是策略拒绝、怎么办（0012 G5；新增 code 必须登记）
 - [Agent skill（`skills/holtfs/`）](../skills/holtfs/SKILL.md) — agent 集成契约：入口决策表、命令参考、错误自愈手册、场景配方；同步义务见 AGENTS.md「Skill 同步」
 - [威胁模型](../THREAT_MODEL.md)（仓库根目录）— 谁能搞破坏、能干什么、在哪一步被拦住、哪条测试证明（spec 0012 产物）
@@ -34,8 +34,8 @@ P8 与 PG 函数内核已落地：[0023 原生 OSS 实施计划](../specs/feat/0
 | [0012](./adr/0012-capability-profiles-not-migration-tools.md) | Accepted | 能力档位——可降级的是能力，不是安全（移除迁移工具路线） |
 | [0013](./adr/0013-pg-static-function-kernel.md) | Accepted | PostgreSQL 静态函数内核与零 FFI 薄客户端架构 |
 
-P0 架构决策已冻结；P1–P8 与 PG 函数内核均已实现。PostgreSQL 17 + MinIO testcontainers 16 组合契约矩阵、
-四语言 parity、native package consumer matrix，以及 PG 内核三臂 + `@holtfs/pg` 真实 PG 端到端测试纳入 CI。
+P0 架构决策已冻结；P1–P8、PG 函数内核、三门零 FFI 薄客户端与 `holtfs mcp` 均已实现。PostgreSQL 17 + MinIO testcontainers 16 组合契约矩阵、
+四语言 parity、native package consumer matrix，以及 PG 内核三臂 + TS/Python/Go 零 FFI 真实 PG 端到端测试与 `pg_tle`/`pgext` 容器实测均已纳入 CI。
 
 ## Research
 
