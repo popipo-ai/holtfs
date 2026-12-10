@@ -11,6 +11,9 @@
 /sdk-node/node_modules/
 /sdk-node/dist/
 /sdk-node/*.node
+/sdk-pg/node_modules/
+/sdk-pg/dist/
+/sdk-pg/*.tgz
 /sdk-node/index.d.ts
 /sdk-python/holtfs/*.so
 /sdk-python/LICENSE-APACHE

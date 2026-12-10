@@ -560,6 +560,7 @@ DECLARE
     v_segments text[];
     v_seg text;
     v_parent uuid := NULL;
+    v_seg_parent uuid := NULL;
     v_id uuid;
     v_workspace_id uuid;
     v_name text;
@@ -610,7 +611,7 @@ BEGIN
         END IF;
         IF p_include_deleted THEN
             SELECT {tree_projection}
-            INTO v_id, v_workspace_id, v_parent, v_name, v_kind,
+            INTO v_id, v_workspace_id, v_seg_parent, v_name, v_kind,
                  v_current_revision_id, v_deleted_at, v_created_at, v_modified_at
             FROM {nodes_from} n
             WHERE {n_ws} = p_ws
@@ -620,7 +621,7 @@ BEGIN
             LIMIT 1;
         ELSE
             SELECT {tree_projection}
-            INTO v_id, v_workspace_id, v_parent, v_name, v_kind,
+            INTO v_id, v_workspace_id, v_seg_parent, v_name, v_kind,
                  v_current_revision_id, v_deleted_at, v_created_at, v_modified_at
             FROM {nodes_from} n
             WHERE {n_ws} = p_ws
@@ -635,7 +636,7 @@ BEGIN
         v_parent := v_id;
     END LOOP;
     RETURN {}."_node_json"(
-        v_id, v_workspace_id, v_parent, v_name, v_kind,
+        v_id, v_workspace_id, v_seg_parent, v_name, v_kind,
         v_current_revision_id, v_deleted_at, v_created_at, v_modified_at
     );
 END;

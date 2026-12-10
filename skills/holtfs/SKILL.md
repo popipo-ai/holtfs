@@ -13,8 +13,25 @@ You have a workspace filesystem. Files live in a database (with full version his
 |---|---|
 | Your host gives you a single shell-style tool (e.g. `workspace_shell("ls -la /notes")`) | **Shell pass-through** — write commands from [commands.md](commands.md) |
 | Your host maps individual tools (`read`/`write`/`grep`/`move`…) | **Semantic tools** — same semantics, one call per operation |
+| Your host is Node/TypeScript and owns a PostgreSQL pool | **`@holtfs/pg` zero-FFI client** — `withTx` joins your transaction with automatic kernel `SAVEPOINT`s; `createHoltfsBashTool` gives you a ready Agent tool |
+| You need host business commands in the same pipeline as filesystem commands | **`HoltFsBash.registerCommand`** — custom commands participate in `;`, `&&`, `\|\|`, and `\|` |
+| A change set needs host approval before becoming visible | **`writeMode: "staging"`** — stage writes, then `commitStaging()` or `abortStaging()` |
+| Retrieval-only turn | **`writeMode: "readonly"`** — every write is refused before touching the database |
 
-Both forms execute the same restricted operation set; neither can escape the workspace.
+All forms execute the same restricted operation set; none can escape the workspace.
+
+### `@holtfs/pg` extensions
+
+The TypeScript Virtual Bash adds three command names on top of the same 18
+commands — `edit -- <path> <old> <new>` (single-round-trip kernel text edit),
+`diff [--rev A B] [--] <pathA> [pathB]` (unified line diff; staged-aware on a
+single path), and `savepoint` — plus the session form
+`undo --to <savepoint-json>`. Host code registers
+business commands with `bash.registerCommand(name, { description, execute })`;
+`createHoltfsBashTool(bash)` wraps the shell in a Vercel AI SDK / JSON-Schema
+tool with a condensed copy of this skill and an output character/token budget.
+See [commands.md](commands.md) for the extension surface and
+[recipes.md](recipes.md) §10–11 for same-transaction and staged-approval flows.
 
 ## Hard rules (never negotiable)
 

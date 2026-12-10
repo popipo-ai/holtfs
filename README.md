@@ -2,7 +2,7 @@
 
 **Embedded workspace filesystem for agents** — the workspace file tree as a first-class citizen in *your own* database.
 
-> ⚠️ **Early stage — P4 complete, P6 `DbLayout` implemented.** The Rust API, restricted shell/CLI, Go, Node.js, and Python SDKs, native package matrix, and release provenance pipeline are implemented, as is bound layout — binding the logical contract onto tables you already have in PostgreSQL. The project remains alpha and should be validated against your target PostgreSQL/S3-compatible deployment before production use.
+> ⚠️ **Early stage — P0–P8 complete, plus the PostgreSQL static-function kernel and the zero-FFI `@holtfs/pg` client.** The Rust API, restricted shell/CLI, Go, Node.js, and Python SDKs, native package matrix, release provenance pipeline, bound layout, `current_only` capability profile, native OSS, and the generated PL/pgSQL function kernel (three arms: `managed`, `bound-full`, `bound-current-only`) are implemented. `@holtfs/pg` adds a pure-TypeScript client with `withTx` + automatic `SAVEPOINT`s, native S3/OSS/Supabase storage adapters, and a programmable Agent Bash (`edit`/`diff`/`savepoint`/staging/custom commands). The project remains alpha and should be validated against your target PostgreSQL/S3-compatible deployment before production use.
 
 ## What is this
 
@@ -12,6 +12,7 @@ HoltFS is a library (not a service, not a mount) that gives your agent a workspa
 - **Bytes in your object storage** — large/binary content lives in S3-compatible storage, indexed in the DB, delivered via presigned URLs
 - **Layered API** — op primitives, semantic Rust methods (`read`/`write`/`move`/`grep`…), and a registry-dispatched restricted shell
 - **Auditable by default** — every write lands in an op log with actor (session/turn), idempotency key, and CAS conflict detection
+- **Optional zero-FFI kernel** — `holtfs migrate up` can install a generated PL/pgSQL function kernel (`managed`, `bound-full`, `bound-current-only`); `@holtfs/pg` then calls one `SELECT "<schema>"."op_*"(…)` per operation with no native addon, including inside your own transaction
 
 ## Why not just a `files` table
 
@@ -45,6 +46,7 @@ Platform-independent: Supabase + R2, self-hosted PG + MinIO, or local SQLite + i
 - [Go](sdk-golang/README.md): Go 1.23–1.25, Linux x86-64 glibc/musl, cgo, context cancellation, static native asset
 - [Node.js](sdk-node/README.md): Node 20.18.1–24, Linux x86-64 with glibc ≥ 2.30, Promise API and restricted just-bash adapter
 - [Python](sdk-python/README.md): CPython 3.10–3.14 abi3, manylinux/musllinux, asyncio API
+- [`@holtfs/pg`](sdk-pg/README.md): zero-FFI TypeScript client for the PostgreSQL function kernel — Node 20–24, macOS arm64, Linux x64/arm64, Windows, no native compile; `withTx` + automatic `SAVEPOINT`s, native storage adapters, programmable Agent Bash
 
 The [SDK and release guide](docs/sdk.md) records the exact compatibility matrix, artifact installation,
 least-privilege configuration, transaction boundary, browser upload, adopt/GC, and upgrade rules.
@@ -87,6 +89,8 @@ All commands are resolved through `CommandRegistry`; HoltFS never looks at the h
 - History: `log`, `undo`
 
 The grammar supports quoting, escaping, `;`, `&&`, `||`, `|`, and `echo`-only `>`/`>>`. It deliberately rejects command/parameter expansion, assignments, background jobs, compound syntax, arbitrary redirects, and every external command. Writes remain whole-file operations, `>>` is a checked read-concatenate-write, and `rm` is always a soft delete.
+
+`@holtfs/pg` ships the same restricted surface as a programmable TypeScript `HoltFsBash` (identical 18 built-ins plus `edit`/`diff`/`savepoint`/`undo --to`), with `readonly`/`staging`/`direct` write modes, host business commands via `registerCommand()`, and a ready `createHoltfsBashTool()` for Vercel AI SDK / JSON-Schema tool registries.
 
 `grep` matching is a substring match over whole-file content (no regex, no `LIKE` wildcards, so no ReDoS or escaping surprises), case-sensitive by default. `-i` folds case through the database's `LOWER()` on both sides: ASCII folding is byte-identical on PostgreSQL and SQLite, but Unicode case folding is **not** part of the contract — the database candidate gate folds ASCII only, while the per-line filter applies Unicode-aware folding, so a cross-case non-ASCII match surfaces only in files that also contain an ASCII-equivalent match of the pattern. Matching is line-oriented, so patterns containing control characters are rejected outright rather than silently never matching. Whether a hit carries a path prefix is decided by the target, not by a flag: a directory target always emits `path:…` so multi-file hits stay attributable, a single-file target emits bare lines, and `-r` is accepted for GNU familiarity without changing either (search is always subtree-wide).
 

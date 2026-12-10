@@ -416,6 +416,50 @@ test-sdk-node: sdk-node-build
 	@cd sdk-node && npm run typecheck
 	@cd sdk-node && npm test
 
+# 0025 Phase 6：零 FFI TypeScript 薄客户端（`@holtfs/pg`）。纯 TypeScript，
+# 无原生编译；`npm pack` 后在全新临时目录安装并导入核心 API，验证零编译安装面。
+sdk-pg-install:
+	@cd sdk-pg && npm ci
+
+test-sdk-pg: sdk-pg-install
+	@cd sdk-pg && npm run typecheck
+	@cd sdk-pg && npm run build
+	@cd sdk-pg && npm test
+	@$(MAKE) --no-print-directory sdk-pg-pack-smoke
+
+sdk-pg-pack-smoke:
+	@set -euo pipefail; \
+		tmp="$$(mktemp -d)"; \
+		tgz="$$(cd sdk-pg && npm pack --silent | tail -n1)"; \
+		tgz_path="$(CURDIR)/sdk-pg/$$tgz"; \
+		cleanup() { rm -rf "$$tmp" "$$tgz_path"; }; \
+		trap cleanup EXIT; \
+		tar -tzf "$$tgz_path" | grep -qx 'package/LICENSE-MIT'; \
+		tar -tzf "$$tgz_path" | grep -qx 'package/LICENSE-APACHE'; \
+		cd "$$tmp"; \
+		npm init -y >/dev/null; \
+		npm install --no-audit --no-fund "$$tgz_path" >/dev/null; \
+		node --input-type=module -e "\
+			import { HoltFsBash, MemoryStorage, PG_SQLSTATE_TO_CODE, createHoltfsBashTool, validateWorkspacePath } from '@holtfs/pg'; \
+			if (Object.keys(PG_SQLSTATE_TO_CODE).length !== 20) throw new Error('SQLSTATE map'); \
+			if (validateWorkspacePath('/notes/a.md') !== '/notes/a.md') throw new Error('path'); \
+			const storage = new MemoryStorage({ presign: true }); \
+			if (!storage.capabilities().presign_put) throw new Error('presign'); \
+			const bash = new HoltFsBash({ client: { read: async () => ({}) }, writeMode: 'readonly' }); \
+			const tool = createHoltfsBashTool(bash); \
+			if (!tool.inputSchema || !tool.execute) throw new Error('tool'); \
+			console.log('@holtfs/pg pack smoke: ok'); \
+		"
+
+# 真实 PostgreSQL 17 三臂（managed / bound-full / bound-current-only）端到端：
+# 共享 fixture parity、withTx 同事务提交/回滚、自动 SAVEPOINT 恢复与 Agent Bash 任务链。
+# 需要 Docker（本地 Colima：DOCKER_HOST=unix://$HOME/.colima/default/docker.sock）。
+test-sdk-pg-contract:
+	@cargo build -q -p holtfs-cli --locked
+	@cd sdk-pg && npm ci
+	@cd sdk-pg && npm run build
+	@cd sdk-pg && npm run test:pg
+
 sdk-python-license-stage:
 	@cp LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md sdk-python/
 	@cmp --silent LICENSE-APACHE sdk-python/LICENSE-APACHE

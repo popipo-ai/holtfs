@@ -8,7 +8,7 @@ const assert = require("node:assert/strict");
 const { createHash, randomUUID } = require("node:crypto");
 const test = require("node:test");
 
-const { Client, HoltFsError } = require("../dist");
+const { Client, HoltFsError, HoltFsFileSystem } = require("../dist");
 
 const databaseUrl = process.env.HOLTFS_TEST_DATABASE_URL;
 const s3Endpoint = process.env.HOLTFS_TEST_S3_ENDPOINT;
@@ -82,6 +82,14 @@ test(
 
     // 无 base 编辑与 shell 追加；公开 revision 字段恒为 null。
     await client.mkdir("/notes");
+
+    // D-impl-7: the just-bash adapter branches on capabilities().revision_chain.
+    const fsAdapter = new HoltFsFileSystem(client);
+    await fsAdapter.writeFile("/notes/fs-write.txt", "fs body\n");
+    await fsAdapter.appendFile("/notes/fs-write.txt", "fs appended\n");
+    assert.equal(await fsAdapter.readFile("/notes/fs-write.txt"), "fs body\nfs appended\n");
+    await fsAdapter.appendFile("/notes/fs-created.txt", "created by append\n");
+    assert.equal(await fsAdapter.readFile("/notes/fs-created.txt"), "created by append\n");
     const written = await client.write("/notes/a.txt", Buffer.from("alpha\n"), {
       mimeType: "text/plain",
     });

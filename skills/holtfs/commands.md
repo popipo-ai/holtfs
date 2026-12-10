@@ -69,3 +69,54 @@ find /notes -name '*.md'
 log --last 5 -- /notes/a.md
 undo -- /notes/a.md 0198c511-4328-7a41-8ea2-cb554956d245
 ```
+
+## `@holtfs/pg` TypeScript Virtual Bash extensions
+
+The zero-FFI TypeScript client ships its own programmable virtual Bash. It
+implements the **same 18 built-in commands** documented above (same restricted
+grammar, same whole-file write semantics) and adds three new command names
+(`edit`, `diff`, `savepoint`), the session form `undo --to`, write modes, and
+host command registration. These extensions are **not**
+part of the Rust `holtfs-sh` `CommandRegistry`; they exist only in
+`HoltFsBash` from `@holtfs/pg`.
+
+- `edit -- <path> <old> <new>` — replace exactly one literal fragment. On
+  inline text it calls the single-RTT kernel `op_edit_text`; zero matches is
+  `not_found`, multiple matches is `conflict`, external content falls back to
+  read + unique replace + overwrite.
+- `diff [--rev <revA> <revB>] [--] <pathA> [pathB]` — unified line diff of two
+  files, or of two revisions of one file. In `staging` mode a single-path diff
+  shows the committed content against the staged shadow.
+- `savepoint` — print the serializable savepoint token as JSON.
+- `undo --to <savepoint-json> [--on-conflict skip|abort]` — session-level
+  compensation; the single-file form `undo -- <path> <revision-id>` remains.
+
+Write modes (`HoltFsBash({ writeMode })`):
+
+- `direct` — writes land immediately, or inside the host transaction when the
+  client came from `withTx`.
+- `staging` — writes become staged operations in an automatically opened
+  `StagingSession`. Other readers cannot see them. The host calls
+  `bash.commitStaging()` to publish atomically or `bash.abortStaging()` to
+  discard; `bash.stagingInfo()` reports the session.
+- `readonly` — every write (`echo >`/`>>`, `mkdir`, `mv`, `cp`, `rm`,
+  `restore`, `edit`, `undo`) is refused with structured `unsupported`
+  (`constraint: write_mode_readonly`) before any database access.
+
+Host commands: `bash.registerCommand(name, { description, execute })` registers
+a business command that participates in `;`, `&&`, `||`, and Unix pipelines. The
+handler receives `{ args, stdin, client, writeMode }` and returns
+`{ stdout, stderr?, exitCode? }` or a string. Built-in command names and shell
+keywords are reserved.
+
+Staged visibility: in `staging` mode the Bash `cat` and single-path `diff`
+commands see the in-memory staged shadow, while `ls`/`find`/`grep` and all
+external readers see only committed state. The host commits or aborts the
+session; nothing is half-visible in the database.
+
+Tool wrapper: `createHoltfsBashTool(bash, options?)` returns an object with
+`description`, `inputSchema`, `parameters`, `jsonSchema`, and `execute`. The
+description embeds a condensed copy of this skill (current write mode, hard
+rules, command list, error mnemonic); output is bounded by `maxOutputChars`
+(default 16000, ~4000 tokens) and the result reports `truncated`,
+`writeMode`, and `outputChars`.
