@@ -273,6 +273,7 @@ cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db mcp \
 ## 文档、ADR 与设计规范
 
 - **文档索引**：[docs/index.md](docs/index.md) —— SDK 指南、错误码手册（[docs/errors.md](docs/errors.md)）、Agent 信任边界、威胁模型（[THREAT_MODEL.md](THREAT_MODEL.md)）
+- **基准测试**：[docs/benchmarks.zh-CN.md](docs/benchmarks.zh-CN.md) —— 可复现的单 PG vs 容器沙箱实测（`make benchmark-single-pg`）；[English](docs/benchmarks.md)
 - **Agent Skills**：[holtfs-integrate](skills/holtfs-integrate/SKILL.md)（编程 Agent 一键接入）、[holtfs](skills/holtfs/SKILL.md)（运行时工作区契约）、[holtfs-adoption](skills/holtfs-adoption/SKILL.md)（存量 PG 表原地接管）
 - **纯 SQL PostgreSQL 扩展打包**：[packaging/pgext/README.md](packaging/pgext/README.md)（`pg_tle` + Pigsty `pgext`）
 - **Single-PG Agent 参考示例**：[examples/single-pg-agent/README.md](examples/single-pg-agent/README.md)（`make example-single-pg-agent`）

@@ -285,6 +285,55 @@ example-single-pg-agent:
 example-single-pg-agent-down:
 	@docker compose -f examples/single-pg-agent/compose.yaml down -v --remove-orphans
 
+# Single-PG vs container-sandbox 可复现基准（P1.4）。需要 Docker 与 Node。
+# 一次性 PostgreSQL 监听 127.0.0.1:55434（与示例的 55432/55433 区分）；
+# 所有 alpine 容器都带 holtfs-bench=1 标签，EXIT/INT/TERM trap 保证异常时也清理。
+BENCH_DIR := benchmarks/single-pg-vs-sandbox
+BENCH_COMPOSE := docker compose -p holtfs-bench -f $(BENCH_DIR)/compose.yaml
+BENCH_MODE ?=
+BENCH_OUT ?= results/latest.json
+BENCH_VERIFY ?=
+
+benchmark-single-pg:
+	@set -eu; \
+	tmp=$$(mktemp -d); \
+	cleanup() { \
+		$(BENCH_COMPOSE) down -v --remove-orphans >/dev/null 2>&1 || true; \
+		docker rm -f holtfs-bench-pg >/dev/null 2>&1 || true; \
+		ids=$$(docker ps -aq --filter "label=holtfs-bench=1" 2>/dev/null || true); \
+		if [ -n "$$ids" ]; then docker rm -f $$ids >/dev/null 2>&1 || true; fi; \
+		rm -rf "$$tmp"; \
+	}; \
+	trap cleanup EXIT INT TERM; \
+	$(BENCH_COMPOSE) down -v --remove-orphans >/dev/null 2>&1 || true; \
+	if ! $(BENCH_COMPOSE) up -d --wait >/dev/null 2>&1; then $(BENCH_COMPOSE) up -d; fi; \
+	ready=0; \
+	for i in $$(seq 1 60); do \
+		count=$$($(BENCH_COMPOSE) exec -T pg psql -U postgres -tAc "SELECT count(*) FROM app.orders" 2>/dev/null || true); \
+		if [ "$$count" = "0" ]; then ready=1; break; fi; \
+		sleep 1; \
+	done; \
+	[ "$$ready" = "1" ] || { echo "benchmark PostgreSQL init did not finish" >&2; exit 1; }; \
+	cargo build -q -p holtfs-cli --locked; \
+	target/debug/holtfs migrate up --config $(BENCH_DIR)/holtfs.provision.yaml; \
+	target/debug/holtfs kernel package --config $(BENCH_DIR)/holtfs.provision.yaml \
+		--runtime-role holtfs_runtime --out "$$tmp/package" >/dev/null; \
+	$(BENCH_COMPOSE) exec -T pg psql "postgres://bench_owner:bench-only-owner@127.0.0.1:5432/postgres" \
+		-v ON_ERROR_STOP=1 -q < "$$tmp/package/pgext/post_install_grants.sql"; \
+	target/debug/holtfs doctor --config $(BENCH_DIR)/holtfs.runtime.yaml; \
+	( cd sdk-pg && npm ci --no-audit --no-fund && npm run build ); \
+	( cd $(BENCH_DIR) && npm install --no-package-lock --no-audit --no-fund ); \
+	if ! docker image inspect alpine:3.21 >/dev/null 2>&1; then docker pull -q alpine:3.21 >/dev/null; fi; \
+	( cd $(BENCH_DIR) && node src/bench.mjs $(BENCH_MODE) --out $(BENCH_OUT) ); \
+	if [ -n "$(BENCH_VERIFY)" ]; then \
+		( cd $(BENCH_DIR) && node src/bench.mjs --verify $(BENCH_OUT) ); \
+	fi; \
+	echo "benchmark-single-pg: OK"
+
+# 快速模式：小样本跑通全流程并机械校验 JSON schema 与五个 workload 均在。
+benchmark-single-pg-smoke:
+	@$(MAKE) --no-print-directory benchmark-single-pg BENCH_MODE=--quick BENCH_OUT=results/smoke.json BENCH_VERIFY=1
+
 fmt:
 	@cargo +nightly fmt
 
@@ -1109,7 +1158,7 @@ test-package-sdk: package-sdk
 		 /tmp/venv/bin/python /package_smoke.py'
 	@$(MAKE) --no-print-directory sdk-pg-consumer-smoke sdk-py-pg-consumer-smoke sdk-kernel-consumer-smoke
 
-.PHONY: build check test test-contract example-legacy-adoption example-single-pg-agent example-single-pg-agent-down kernel-package test-kernel-packaging \
+.PHONY: build check test test-contract example-legacy-adoption example-single-pg-agent example-single-pg-agent-down benchmark-single-pg benchmark-single-pg-smoke kernel-package test-kernel-packaging \
 	fmt fmt-check clippy clippy-strict doc audit deny typos error-redaction-lint run changelog \
 	prepare-release release release-tag-go-pg \
 	sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev \

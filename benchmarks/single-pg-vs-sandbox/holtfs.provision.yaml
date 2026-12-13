@@ -1,0 +1,14 @@
+# Provisioning config: `holtfs migrate up` runs as bench_owner (DDL only).
+# Runtime clients never migrate.
+db:
+  url: postgres://bench_owner:bench-only-owner@127.0.0.1:55434/postgres
+  schema: holtfs
+  pool_size: 2
+  layout:
+    mode: managed
+
+storage:
+  backend:
+    kind: memory
+
+inline_threshold: 65536
