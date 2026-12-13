@@ -1,0 +1,14 @@
+# Provisioning config: run `holtfs migrate up` as the app_owner (DDL) role.
+# This is the only role that executes DDL; runtime clients never migrate.
+db:
+  url: postgres://app_owner:example-only-owner@127.0.0.1:55433/postgres
+  schema: holtfs
+  pool_size: 2
+  layout:
+    mode: managed
+
+storage:
+  backend:
+    kind: memory
+
+inline_threshold: 65536

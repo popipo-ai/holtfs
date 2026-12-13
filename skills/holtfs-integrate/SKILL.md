@@ -66,7 +66,7 @@ Read [references/pg-provisioning.md](references/pg-provisioning.md) and pick the
 
 ## Step 3 — Wire the client, `withTx`, Virtual Bash & custom commands
 
-Read [references/sdk-wiring.md](references/sdk-wiring.md) for the exact, verified templates for the user's language or MCP host.
+Read [references/sdk-wiring.md](references/sdk-wiring.md) for the exact, verified templates for the user's language or MCP host. For a runnable starting point, see the single-PostgreSQL reference example [`examples/single-pg-agent/`](../../examples/single-pg-agent/README.md) (`make example-single-pg-agent`): one database, two pools/two roles, `withTx`, Virtual Bash + staging approval, and `holtfs mcp`.
 
 Follow these wiring patterns:
 - **Open once per workspace/actor** via `open()` — it performs a read-only `capabilities()` handshake and fails closed with `schema_missing` if the kernel is not provisioned. Never execute DDL from app startup code.

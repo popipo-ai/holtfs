@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "holtfs": {
+      "command": "holtfs",
+      "args": [
+        "mcp",
+        "--workspace",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "--database-url",
+        "postgres://holtfs_runtime:example-only-holtfs@127.0.0.1:55433/postgres",
+        "--write-mode",
+        "staging"
+      ]
+    }
+  }
+}

@@ -140,6 +140,8 @@ Full quickstart (cross-compiles with `CGO_ENABLED=0` to Linux / macOS / Windows)
 
 Exposes six restricted tools (`holtfs_bash`, `holtfs_edit`, `holtfs_diff`, `holtfs_savepoint`, `holtfs_undo_to`, `holtfs_staging`) over newline-delimited JSON-RPC 2.0 on stdio. Staging commit is refused by default unless the host explicitly passes `--allow-staging-commit`.
 
+> Run the full reference example: `make example-single-pg-agent` (see [`examples/single-pg-agent/README.md`](examples/single-pg-agent/README.md)).
+
 ---
 
 ## Why not just build your own `files` table?
@@ -273,6 +275,7 @@ cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db mcp \
 - **Docs index**: [docs/index.md](docs/index.md) — SDK guide, error playbook ([docs/errors.md](docs/errors.md)), agent trust boundary, threat model ([THREAT_MODEL.md](THREAT_MODEL.md))
 - **Agent skills**: [holtfs-integrate](skills/holtfs-integrate/SKILL.md) (coding-agent onboarding), [holtfs](skills/holtfs/SKILL.md) (runtime workspace contract), [holtfs-adoption](skills/holtfs-adoption/SKILL.md) (legacy PG table takeover)
 - **Pure-SQL PostgreSQL packaging**: [packaging/pgext/README.md](packaging/pgext/README.md) (`pg_tle` + Pigsty `pgext`)
+- **Single-PG agent reference example**: [examples/single-pg-agent/README.md](examples/single-pg-agent/README.md) (`make example-single-pg-agent`)
 - **In-place legacy table adoption**: [examples/legacy-adoption/README.md](examples/legacy-adoption/README.md)
 - **Architecture Decision Records**: [docs/adr/](docs/adr/README.md) — notably [ADR-0001](docs/adr/0001-library-not-mount.md) (library not mount), [ADR-0011](docs/adr/0011-file-graph-closure-and-fail-closed-gates.md) (column-level `bound` gates), [ADR-0012](docs/adr/0012-capability-profiles-not-migration-tools.md) (`current_only` profile), and [ADR-0013](docs/adr/0013-pg-static-function-kernel.md) (PG static function kernel + zero-FFI clients)
 - **Specs index**: [specs/README.md](specs/README.md) — [0001 anchor design](specs/feat/0001-holtfs-design.md), [0024 PG kernel design](specs/feat/0024-pg-kernel-emitter-design.md), [0025 kernel impl plan](specs/feat/0025-pg-kernel-emitter-impl-plan.md), [0026 Python/Go/MCP impl plan](specs/feat/0026-pg-kernel-followup-impl-plan.md)
