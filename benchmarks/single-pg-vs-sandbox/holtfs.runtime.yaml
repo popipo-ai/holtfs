@@ -1,0 +1,14 @@
+# Runtime config: `holtfs doctor` connects as holtfs_runtime, the same
+# least-privilege role the benchmark's agent-facing operations use.
+db:
+  url: postgres://holtfs_runtime:bench-only-holtfs@127.0.0.1:55434/postgres
+  schema: holtfs
+  pool_size: 4
+  layout:
+    mode: managed
+
+storage:
+  backend:
+    kind: memory
+
+inline_threshold: 65536

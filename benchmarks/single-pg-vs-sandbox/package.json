@@ -1,0 +1,19 @@
+{
+  "name": "holtfs-bench-single-pg-vs-sandbox",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Reproducible Single-PostgreSQL HoltFS vs container-sandbox benchmark",
+  "type": "module",
+  "engines": {
+    "node": ">=20.18.1"
+  },
+  "scripts": {
+    "bench": "node src/bench.mjs",
+    "bench:quick": "node src/bench.mjs --quick",
+    "verify": "node src/bench.mjs --verify results/latest.json"
+  },
+  "dependencies": {
+    "@holtfs/pg": "file:../../sdk-pg",
+    "pg": "^8.23.1"
+  }
+}

@@ -9,6 +9,7 @@ P8 与 PG 函数内核已落地：[0023 原生 OSS 实施计划](../specs/feat/0
 ## Guides
 
 - [SDK 与发布指南](./sdk.md) — 平台兼容、安装、最小权限、事务边界、adopt/GC 与升级（含零 FFI TS/Python/Go 客户端、`withTx` 事务能力对照与 `holtfs mcp`）
+- [基准测试：单 PG vs 容器沙箱](./benchmarks.md) — 可复现的 HoltFS 与冷/热 Docker、裸本地磁盘五组 workload 对比（[简体中文](./benchmarks.zh-CN.md)）；`make benchmark-single-pg` 一键复现，数字全部来自真实完整运行
 - [错误码对照表](./errors.md) — 每个 code 的含义、是真故障还是策略拒绝、怎么办（0012 G5；新增 code 必须登记）
 - [Agent 接入 skill（`skills/holtfs-integrate/`）](../skills/holtfs-integrate/SKILL.md) — 给编程 Agent（Claude Code / Cursor / Codex 等）直接把 HoltFS 接入业务应用或 MCP 宿主的端到端指南（PG 内核安装、最小权限角色、TS/Python/Go/Rust/MCP 模板与验收清单）
 - [Agent 运行时 skill（`skills/holtfs/`）](../skills/holtfs/SKILL.md) — 运行时 agent 集成契约：入口决策表、命令参考、错误自愈手册、场景配方；同步义务见 AGENTS.md「Skill 同步」

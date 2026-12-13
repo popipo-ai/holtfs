@@ -273,6 +273,7 @@ cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db mcp \
 ## Docs, ADRs & Specs
 
 - **Docs index**: [docs/index.md](docs/index.md) — SDK guide, error playbook ([docs/errors.md](docs/errors.md)), agent trust boundary, threat model ([THREAT_MODEL.md](THREAT_MODEL.md))
+- **Benchmarks**: [docs/benchmarks.md](docs/benchmarks.md) — reproducible Single-PG vs container-sandbox measurements (`make benchmark-single-pg`); [简体中文](docs/benchmarks.zh-CN.md)
 - **Agent skills**: [holtfs-integrate](skills/holtfs-integrate/SKILL.md) (coding-agent onboarding), [holtfs](skills/holtfs/SKILL.md) (runtime workspace contract), [holtfs-adoption](skills/holtfs-adoption/SKILL.md) (legacy PG table takeover)
 - **Pure-SQL PostgreSQL packaging**: [packaging/pgext/README.md](packaging/pgext/README.md) (`pg_tle` + Pigsty `pgext`)
 - **Single-PG agent reference example**: [examples/single-pg-agent/README.md](examples/single-pg-agent/README.md) (`make example-single-pg-agent`)

@@ -1,0 +1,19 @@
+# Disposable PostgreSQL used only by the Single-PG vs container-sandbox
+# benchmark. Port 55434 is deliberately distinct from the other repository
+# examples (55432 legacy-adoption, 55433 single-pg-agent). Every credential is
+# intentionally obvious and scoped to this throwaway database.
+services:
+  pg:
+    image: postgres:17.6-alpine
+    container_name: holtfs-bench-pg
+    environment:
+      POSTGRES_PASSWORD: bench-only-postgres
+    ports:
+      - "127.0.0.1:55434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - ./sql:/docker-entrypoint-initdb.d:ro
