@@ -1,0 +1,14 @@
+# Runtime config: `holtfs doctor` and `holtfs mcp` connect as holtfs_runtime.
+# This role has kernel EXECUTE + managed-table DML and zero privileges on app.*.
+db:
+  url: postgres://holtfs_runtime:example-only-holtfs@127.0.0.1:55433/postgres
+  schema: holtfs
+  pool_size: 4
+  layout:
+    mode: managed
+
+storage:
+  backend:
+    kind: memory
+
+inline_threshold: 65536

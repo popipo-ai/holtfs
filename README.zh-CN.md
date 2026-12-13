@@ -140,6 +140,8 @@ _ = tx.Commit(ctx)
 
 通过 stdio 换行分隔的 JSON-RPC 2.0 暴露 6 个受限工具（`holtfs_bash`、`holtfs_edit`、`holtfs_diff`、`holtfs_savepoint`、`holtfs_undo_to`、`holtfs_staging`）。默认拒绝 Agent 自行提交 staging 变更，除非宿主显式传入 `--allow-staging-commit`。
 
+> 运行完整参考示例：`make example-single-pg-agent`（见 [`examples/single-pg-agent/README.md`](examples/single-pg-agent/README.md)）。
+
 ---
 
 ## 为什么不自己建一张 `files` 表？
@@ -273,6 +275,7 @@ cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db mcp \
 - **文档索引**：[docs/index.md](docs/index.md) —— SDK 指南、错误码手册（[docs/errors.md](docs/errors.md)）、Agent 信任边界、威胁模型（[THREAT_MODEL.md](THREAT_MODEL.md)）
 - **Agent Skills**：[holtfs-integrate](skills/holtfs-integrate/SKILL.md)（编程 Agent 一键接入）、[holtfs](skills/holtfs/SKILL.md)（运行时工作区契约）、[holtfs-adoption](skills/holtfs-adoption/SKILL.md)（存量 PG 表原地接管）
 - **纯 SQL PostgreSQL 扩展打包**：[packaging/pgext/README.md](packaging/pgext/README.md)（`pg_tle` + Pigsty `pgext`）
+- **Single-PG Agent 参考示例**：[examples/single-pg-agent/README.md](examples/single-pg-agent/README.md)（`make example-single-pg-agent`）
 - **存量业务表原地接管示例**：[examples/legacy-adoption/README.md](examples/legacy-adoption/README.md)
 - **架构决策记录（ADR）**：[docs/adr/](docs/adr/README.md) —— 重点包括 [ADR-0001](docs/adr/0001-library-not-mount.md)（库形态而非挂载）、[ADR-0011](docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)（列级 `bound` 门禁）、[ADR-0012](docs/adr/0012-capability-profiles-not-migration-tools.md)（`current_only` 能力档位）以及 [ADR-0013](docs/adr/0013-pg-static-function-kernel.md)（PG 静态函数内核与零 FFI 客户端）
 - **Specs 索引**：[specs/README.md](specs/README.md) —— [0001 锚点设计](specs/feat/0001-holtfs-design.md)、[0024 PG 内核设计](specs/feat/0024-pg-kernel-emitter-design.md)、[0025 内核实施计划](specs/feat/0025-pg-kernel-emitter-impl-plan.md)、[0026 Python/Go/MCP 实施计划](specs/feat/0026-pg-kernel-followup-impl-plan.md)

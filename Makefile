@@ -242,6 +242,49 @@ example-legacy-adoption:
 	docker rm -f holtfs-legacy-example >/dev/null
 	@echo "example-legacy-adoption: OK"
 
+# Single-PG Agent 参考示例：业务库（app.orders）与 HoltFS 内核在同一个 PostgreSQL。
+# 双连接池 / 双角色：app_runtime（业务 + 继承 holtfs_runtime 以便 withTx 同事务）
+# 与 holtfs_runtime（agent 面：仅内核 EXECUTE + managed 表 DML，app.* 零授权）。
+# 覆盖同事务提交/回滚、savepoint 恢复、可编程 Virtual Bash + 宿主业务命令、
+# staging 审批、direct 模式 undo、能力沙箱与最小权限证明；最后跑 `holtfs mcp`
+# stdio JSON-RPC 冒烟。全程无 LLM key、无外网（仅拉取 postgres:17.6-alpine）。
+# 断言失败仍会执行 teardown，并以非零退出码结束。
+# 授权全部由 CLI 机械生成：`holtfs kernel package` 产出的 post_install_grants.sql
+# 一次性涵盖 schema USAGE、全部内核函数 REVOKE/EXECUTE、9 张 managed 表 DML，以及
+# control/schema_migrations 严格只读（不手写任何内核授权）。
+example-single-pg-agent:
+	@set -eu; \
+	compose="docker compose -f examples/single-pg-agent/compose.yaml"; \
+	tmp=$$(mktemp -d); \
+	cleanup() { $$compose down -v --remove-orphans >/dev/null 2>&1 || true; rm -rf "$$tmp"; }; \
+	trap cleanup EXIT; \
+	$$compose down -v --remove-orphans >/dev/null 2>&1 || true; \
+	if ! $$compose up -d --wait >/dev/null 2>&1; then $$compose up -d; fi; \
+	ready=0; \
+	for i in $$(seq 1 60); do \
+		count=$$($$compose exec -T pg psql -U postgres -tAc "SELECT count(*) FROM app.orders" 2>/dev/null || true); \
+		if [ "$$count" = "8" ]; then ready=1; break; fi; \
+		sleep 1; \
+	done; \
+	[ "$$ready" = "1" ] || { echo "PostgreSQL init did not finish (expected 8 seeded orders)" >&2; exit 1; }; \
+	cargo build -q -p holtfs-cli --locked; \
+	target/debug/holtfs migrate up --config examples/single-pg-agent/holtfs.provision.yaml; \
+	target/debug/holtfs kernel package --config examples/single-pg-agent/holtfs.provision.yaml \
+		--runtime-role holtfs_runtime --out "$$tmp/package" >/dev/null; \
+	owner_dsn="postgres://app_owner:example-only-owner@127.0.0.1:5432/postgres"; \
+	$$compose exec -T pg psql "$$owner_dsn" -v ON_ERROR_STOP=1 -q < "$$tmp/package/pgext/post_install_grants.sql"; \
+	target/debug/holtfs doctor --config examples/single-pg-agent/holtfs.runtime.yaml; \
+	( cd sdk-pg && npm ci --no-audit --no-fund && npm run build ); \
+	( cd examples/single-pg-agent && npm install --no-package-lock --no-audit --no-fund ); \
+	HOLTFS_CLI_BIN="$(CURDIR)/target/debug/holtfs"; export HOLTFS_CLI_BIN; \
+	( cd examples/single-pg-agent && node src/demo.mjs ); \
+	( cd examples/single-pg-agent && node src/mcp-smoke.mjs ); \
+	echo "example-single-pg-agent: OK"
+
+# 仅拆除 Single-PG Agent 示例的容器与数据卷。
+example-single-pg-agent-down:
+	@docker compose -f examples/single-pg-agent/compose.yaml down -v --remove-orphans
+
 fmt:
 	@cargo +nightly fmt
 
@@ -1066,7 +1109,7 @@ test-package-sdk: package-sdk
 		 /tmp/venv/bin/python /package_smoke.py'
 	@$(MAKE) --no-print-directory sdk-pg-consumer-smoke sdk-py-pg-consumer-smoke sdk-kernel-consumer-smoke
 
-.PHONY: build check test test-contract example-legacy-adoption kernel-package test-kernel-packaging \
+.PHONY: build check test test-contract example-legacy-adoption example-single-pg-agent example-single-pg-agent-down kernel-package test-kernel-packaging \
 	fmt fmt-check clippy clippy-strict doc audit deny typos error-redaction-lint run changelog \
 	prepare-release release release-tag-go-pg \
 	sdk-go-generate sdk-generate sdk-go-check-generated sdk-check-generated sdk-go-native-dev \

@@ -1,0 +1,18 @@
+{
+  "name": "holtfs-example-single-pg-agent",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Single-PostgreSQL reference example: business tables + HoltFS in one database",
+  "type": "module",
+  "engines": {
+    "node": ">=20.18.1"
+  },
+  "scripts": {
+    "demo": "node src/demo.mjs",
+    "mcp-smoke": "node src/mcp-smoke.mjs"
+  },
+  "dependencies": {
+    "@holtfs/pg": "file:../../sdk-pg",
+    "pg": "^8.23.1"
+  }
+}
