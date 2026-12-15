@@ -10,7 +10,17 @@ feature-depth = 1
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
-ignore = []
+ignore = [
+    # libsqlite3-sys 0.30.1 pinned by sqlx-sqlite 0.8.6 (CVE-2026-119375):
+    # only affects opening an untrusted local SQLite .db + mismatched -wal pair.
+    # HoltFS SQLite databases are host-owned local files; PG deployments do not
+    # use SQLite. Remove upon upgrading to sqlx 0.9+ (libsqlite3-sys >= 0.39.0).
+    { id = "RUSTSEC-2026-0459", reason = "pinned by sqlx-sqlite 0.8.6; local untrusted .db/-wal vector not exposed by host-owned SQLite or PG" },
+    # Unmaintained transitive advisories with no semver-compatible upstream fix yet:
+    { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar pulled only by dev-dependency testcontainers 0.27.3" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime pulled transitively by object_store 0.14.1" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono pulled by sqlx 0.8 and holtfs-core; tracked for jiff migration in 0.3.x" },
+]
 
 [licenses]
 # Dual MIT OR Apache-2.0 project; only permissive licenses compatible with that.

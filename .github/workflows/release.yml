@@ -102,7 +102,7 @@ jobs:
           - platform: linux-arm64-glibc
             os: ubuntu-24.04-arm
           - platform: darwin-arm64
-            os: macos-14
+            os: macos-latest
           - platform: windows-amd64
             os: windows-latest
     steps:
