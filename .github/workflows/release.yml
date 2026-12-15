@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      # 预编译生成器资产的 gh 下载认证（私有仓库）
+      # 预编译生成器资产的 gh release download 认证（避免 GitHub API 限流）
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Free runner disk space

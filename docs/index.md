@@ -16,6 +16,8 @@ P8 与 PG 函数内核已落地：[0023 原生 OSS 实施计划](../specs/feat/0
 - [Single-PG Agent 参考示例](../examples/single-pg-agent/README.md) — 一个 PostgreSQL 同时承载业务表与 HoltFS：双连接池/双角色、`withTx` 同事务、可编程 Virtual Bash + staging 审批、`holtfs mcp` stdio 冒烟；`make example-single-pg-agent` 一键验收
 - [威胁模型](../THREAT_MODEL.md)（仓库根目录）— 谁能搞破坏、能干什么、在哪一步被拦住、哪条测试证明（spec 0012 产物）
 - [Agent 信任边界](./agent-trust-boundary.md) — 元数据可信 / 内容不可信的通道分离、有界检索的失败语义、错误契约
+- [安全政策](../SECURITY.md) — 支持版本、私下漏洞报告流程（GitHub Security Advisories）与安全架构范围
+- [参与贡献](../CONTRIBUTING.md) — 架构前置阅读、工程规范、本地验证目标与 PR / 提交约定
 
 ## ADR（Architecture Decision Records）
 

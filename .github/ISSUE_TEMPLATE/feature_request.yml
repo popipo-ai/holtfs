@@ -1,0 +1,39 @@
+name: Feature Request
+description: Suggest an improvement or a new capability for HoltFS.
+title: "feat: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Before proposing a feature, please skim [docs/adr/](https://github.com/popipo-ai/holtfs/tree/main/docs/adr) and [specs/README.md](https://github.com/popipo-ai/holtfs/blob/main/specs/README.md) so the request accounts for intentional non-goals.
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use case / problem statement
+      description: What problem are you trying to solve? Describe your workload, constraints, and current workaround.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-solution
+    attributes:
+      label: Proposed solution
+      description: Describe the API, behavior, or change you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: What other approaches or workarounds did you consider, and why are they insufficient?
+    validations:
+      required: false
+  - type: checkboxes
+    id: scope-check
+    attributes:
+      label: Scope check
+      description: HoltFS is a capability sandbox and library/API/MCP surface.
+      options:
+        - label: This request aligns with HoltFS's capability-sandbox / library-API model (it does not ask for a FUSE/NFS/CSI mount, arbitrary code execution, POSIX random writes/locks, or joining host business tables).
+          required: true
