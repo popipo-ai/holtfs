@@ -280,6 +280,8 @@ cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db mcp \
 - **存量业务表原地接管示例**：[examples/legacy-adoption/README.md](examples/legacy-adoption/README.md)
 - **架构决策记录（ADR）**：[docs/adr/](docs/adr/README.md) —— 重点包括 [ADR-0001](docs/adr/0001-library-not-mount.md)（库形态而非挂载）、[ADR-0011](docs/adr/0011-file-graph-closure-and-fail-closed-gates.md)（列级 `bound` 门禁）、[ADR-0012](docs/adr/0012-capability-profiles-not-migration-tools.md)（`current_only` 能力档位）以及 [ADR-0013](docs/adr/0013-pg-static-function-kernel.md)（PG 静态函数内核与零 FFI 客户端）
 - **Specs 索引**：[specs/README.md](specs/README.md) —— [0001 锚点设计](specs/feat/0001-holtfs-design.md)、[0024 PG 内核设计](specs/feat/0024-pg-kernel-emitter-design.md)、[0025 内核实施计划](specs/feat/0025-pg-kernel-emitter-impl-plan.md)、[0026 Python/Go/MCP 实施计划](specs/feat/0026-pg-kernel-followup-impl-plan.md)
+- **参与贡献**：[CONTRIBUTING.md](CONTRIBUTING.md) —— 本地开发、验证命令与 PR / 提交规范
+- **安全政策**：[SECURITY.md](SECURITY.md) —— 支持版本、私下漏洞报告流程与安全范围
 
 ## 许可证
 

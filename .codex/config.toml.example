@@ -1,4 +1,9 @@
-# SECURITY: Access to the Docker daemon is equivalent to host root access.
+# Example Codex configuration — OPT-IN LOCAL TEMPLATE ONLY.
+#
+# This file is NOT loaded automatically. To use it, copy it to `.codex/config.toml`
+# (which is gitignored) on your own machine.
+#
+# WARNING: Access to the Docker daemon is equivalent to host root access.
 # Use this profile only for trusted code and review every Docker-backed command.
 default_permissions = "holtfs-docker"
 

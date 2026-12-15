@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 authors = ["HoltFS contributors"]
 repository = "https://github.com/popipo-ai/holtfs"
 homepage = "https://github.com/popipo-ai/holtfs"
-description = "Agent workspace filesystem: file tree in your DB, bytes in your object storage, shell-grade API"
+description = "The Filesystem & Shell API for AI Agents — powered by a single PostgreSQL database, no VM sandbox required"
 
 [workspace.lints.rust]
 missing_docs = "warn"

@@ -280,6 +280,8 @@ cargo run -p holtfs-cli -- --db sqlite:///tmp/holtfs.db mcp \
 - **In-place legacy table adoption**: [examples/legacy-adoption/README.md](examples/legacy-adoption/README.md)
 - **Architecture Decision Records**: [docs/adr/](docs/adr/README.md) — notably [ADR-0001](docs/adr/0001-library-not-mount.md) (library not mount), [ADR-0011](docs/adr/0011-file-graph-closure-and-fail-closed-gates.md) (column-level `bound` gates), [ADR-0012](docs/adr/0012-capability-profiles-not-migration-tools.md) (`current_only` profile), and [ADR-0013](docs/adr/0013-pg-static-function-kernel.md) (PG static function kernel + zero-FFI clients)
 - **Specs index**: [specs/README.md](specs/README.md) — [0001 anchor design](specs/feat/0001-holtfs-design.md), [0024 PG kernel design](specs/feat/0024-pg-kernel-emitter-design.md), [0025 kernel impl plan](specs/feat/0025-pg-kernel-emitter-impl-plan.md), [0026 Python/Go/MCP impl plan](specs/feat/0026-pg-kernel-followup-impl-plan.md)
+- **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md) — development setup, verification targets, and PR/commit conventions
+- **Security**: [SECURITY.md](SECURITY.md) — supported versions, private vulnerability reporting, and security scope
 
 ## License
 

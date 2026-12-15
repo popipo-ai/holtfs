@@ -148,7 +148,7 @@ jobs:
           cache-dependency-path: sdk-golang/go.mod
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       # 生成器经 gh 下载预编译资产（Makefile 校验固定 SHA256），不在 runner 上
-      # 源码编译——2C/8G runner 编译期反复被 SIGTERM；GH_TOKEN 访问私有仓库资产。
+      # 源码编译——2C/8G runner 编译期反复被 SIGTERM；GH_TOKEN 认证 gh release download，避免 GitHub API 限流。
       - run: make sdk-go-check-generated test-sdk-go
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -367,7 +367,7 @@ jobs:
     timeout-minutes: 90
     needs: [sdk-go, sdk-node, sdk-python]
     env:
-      # 预编译生成器资产的 gh 下载认证（私有仓库）
+      # 预编译生成器资产的 gh release download 认证（避免 GitHub API 限流）
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Free runner disk space

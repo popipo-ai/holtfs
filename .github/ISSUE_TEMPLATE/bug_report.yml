@@ -1,0 +1,71 @@
+name: Bug Report
+description: Report a reproducible bug in HoltFS, its SDKs, kernel packages, CLI, or docs.
+title: "bug: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please fill out the fields below with a minimal, reproducible example.
+
+        **Redact secrets before submitting:** remove DSNs, passwords, tokens, presigned URLs, and any host-specific identifiers. For security vulnerabilities, do **not** open a public issue — use [GitHub Security Advisories](https://github.com/popipo-ai/holtfs/security/advisories/new) instead.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface / SDK
+      description: Which component shows the bug?
+      options:
+        - "@holtfs/pg (TypeScript)"
+        - "holtfs-pg (Python)"
+        - "sdk-go-pg (Go)"
+        - "holtfs mcp"
+        - "holtfs CLI / Rust facade"
+        - "PostgreSQL kernel (pgext / pg_tle)"
+        - "Legacy FFI SDK"
+        - "Docs / Skills"
+      default: 0
+    validations:
+      required: true
+  - type: input
+    id: holtfs-version
+    attributes:
+      label: HoltFS version
+      description: Package version, crate version, CLI output of `holtfs --version`, or git commit SHA.
+      placeholder: "0.2.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Database and OS/runtime version
+      description: PostgreSQL version and layout (`managed`, `bound-full`, `bound-current-only`), storage backend, and OS/runtime/driver versions.
+      placeholder: "PostgreSQL 17.6, managed layout, memory storage, Node 24 / macOS 15"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction steps
+      description: Exact commands, code snippet, or config needed to reproduce the bug. Prefer the smallest self-contained example.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Structured HoltFsError JSON / logs
+      description: Paste the structured error JSON or relevant logs. Redact DSNs, passwords, tokens, and presigned URLs.
+      render: json
+    validations:
+      required: false
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs actual behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true

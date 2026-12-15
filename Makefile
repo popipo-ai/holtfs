@@ -435,8 +435,8 @@ release-tag-go-pg:
 
 $(SDK_GO_BINDGEN):
 	@mkdir -p "$(dir $(SDK_GO_BINDGEN))"
-	@# 优先下载与锁定 revision 对应的预编译生成器（私有仓库资产，经 gh 认证；
-	@# SHA256 固定）：CI runner（2C/8G）多次在源码编译期被 SIGTERM，本地复现
+	@# 优先下载与锁定 revision 对应的预编译生成器（经 gh 认证下载、避免
+	@# GitHub API 限流；SHA256 固定）：CI runner（2C/8G）多次在源码编译期被 SIGTERM，本地复现
 	@# 同约束容器 3.5 分钟即可完成，确认为 runner 基础设施问题。生成物完整性
 	@# 的真正锚点是 sdk-go-check-generated 的零 diff 再生成门禁；需要审计式
 	@# 重建时设 SDK_GO_BINDGEN_FROM_SOURCE=1 强制源码安装。
