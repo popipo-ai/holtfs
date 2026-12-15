@@ -1,7 +1,15 @@
-# `rsa` is present only in Cargo.lock through sqlx's optional MySQL metadata.
-# HoltFS disables sqlx default features and enables only PostgreSQL and SQLite;
-# `cargo tree -i rsa --target all` is empty. cargo-deny checks the enabled graph
-# independently and must remain green. Remove this exception if MySQL is ever
+# `rsa` (RUSTSEC-2023-0071) is present only in Cargo.lock through sqlx's optional
+# MySQL metadata. HoltFS disables sqlx default features and enables only PostgreSQL
+# and SQLite; `cargo tree -i rsa --target all` is empty. Remove if MySQL is ever
 # enabled or when the advisory has a fixed upgrade path.
+#
+# `libsqlite3-sys 0.30.1` (RUSTSEC-2026-0459 / CVE-2026-119375) is pinned by
+# `sqlx-sqlite 0.8.6`. The flaw requires opening a crafted local SQLite `.db` file
+# paired with a mismatched `-wal` file supplied by an untrusted party; HoltFS SQLite
+# files are host-owned local databases and PostgreSQL deployments never invoke SQLite.
+# Remove once HoltFS migrates to sqlx 0.9+ bundling libsqlite3-sys >= 0.39.0.
 [advisories]
-ignore = ["RUSTSEC-2023-0071"]
+ignore = [
+    "RUSTSEC-2023-0071",
+    "RUSTSEC-2026-0459",
+]
